@@ -194,8 +194,8 @@ name: site-build
 # request touches lectures/, so it is built like any other (its run waits for
 # a maintainer's approval, as that workflow notes), and so is its merge.
 #
-# PREVIEWS (QuantEcon/project-monorepo#79): on a pull request, the third job
-# deploys each site whose build kept its HTML to the site's own Cloudflare
+# PREVIEWS (QuantEcon/project-monorepo#79): on a pull request, the `preview`
+# job deploys each site whose build kept its HTML to the site's own Cloudflare
 # Pages project, qe-preview-<key>, at
 # https://pr-<number>.qe-preview-<key>.pages.dev, with QuantEcon/actions'
 # preview-cloudflare. The action comments on the pull request with the
@@ -205,22 +205,34 @@ name: site-build
 # holds no secret, and the job that holds the Cloudflare token runs none.
 # GitHub has no needs: for one leg of a matrix, so it starts when every leg
 # has finished, and a site's preview waits for the slowest site the change
-# reaches. A site whose build failed keeps no HTML and gets no preview. The
-# preview carries the HTML and the notebooks, not the PDF: Cloudflare takes
-# no file over 25 MiB, and intermediate's PDF is 68 MiB. So a preview's
-# "Book (PDF)" link answers 404, with a page the job writes to say why (and
-# so does any address the preview lacks: with no 404.html, Cloudflare would
-# answer every one with the home page); the strict PDF build is the pull request's
-# check, and the html-<key> artefact holds the PDF (the owner's choice of
-# 2026-11-28: the builds stay, the PDF stays out of the preview). A pull
-# request from a fork, or by Dependabot, gets no secrets, so no preview, and
-# the action says so in a notice. The token and the account's ID are the
-# organisation's secrets CLOUDFLARE_PAGES_TOKEN and CLOUDFLARE_QE_ACCOUNT_ID,
-# and the six projects were made on 2026-11-28, with no Git provider, so
-# Cloudflare neither builds nor comments: a site added to SITES needs its
-# project made first, with `wrangler pages project create qe-preview-<key>
-# --production-branch main` (an AI agent running wrangler 4.130 or later
-# adds --force, or wrangler makes a Workers project instead).
+# reaches. So that a comment never says an older push is ready, the
+# `preview-pending` job turns each reached site's comment to "Building…"
+# (the action's placeholder) as soon as the first job has chosen the sites,
+# with no secret, no checkout and no wait for the build; the deploy's comment
+# then replaces it. A site whose build failed, a PDF or notebook build
+# included (html-<key> is kept only when every step before it succeeded),
+# keeps no HTML and gets no preview, so its comment stays "Building…" beside
+# the red leg. A site a later push no longer reaches keeps its last preview,
+# which that push does not change. The preview carries the HTML and the
+# notebooks, not the PDF: Cloudflare takes no file over 25 MiB, and
+# intermediate's PDF is 68 MiB. So a preview's "Book (PDF)" link answers 404,
+# with a page the job writes to say why (and so does any address the preview
+# lacks: with no 404.html, Cloudflare would answer every one with the home
+# page); the strict PDF build is the pull request's check, and the html-<key>
+# artefact holds the PDF (the owner's choice of 2026-11-28: the builds stay,
+# the PDF stays out of the preview). A pull request from a fork gets no
+# secrets, so both preview jobs are skipped, and one by Dependabot deploys
+# nothing (the action says so in a notice). wrangler runs in the pull
+# request's checkout, so a functions/ folder or a wrangler.toml the pull
+# request adds would deploy with the preview: only pull requests from this
+# repository, by people who can push to it, reach the deploy. The token and
+# the account's ID are the organisation's secrets CLOUDFLARE_PAGES_TOKEN and
+# CLOUDFLARE_QE_ACCOUNT_ID, and the six projects were made on 2026-11-28,
+# with no Git provider, so Cloudflare neither builds nor comments: a site
+# added to SITES needs its project made first, with `wrangler pages project
+# create qe-preview-<key> --production-branch main` (an AI agent running
+# wrangler 4.130 or later adds --force, or wrangler makes a Workers project
+# instead).
 #
 # WHAT IT DOES NOT DO (yet): publish.
 # Later, in the second phase, after the cutovers (2026-11-27): build on
@@ -770,13 +782,42 @@ jobs:
         shell: bash -l {0}
         run: python tools/stage-site --clean "$KEY"
 
+  # PREVIEWS (above): each reached site's comment turns to "Building…" at
+  # once, before the build. No secret, no checkout: the action reads the pull
+  # request's files and the site's toc through the API. Only pull requests
+  # from this repository, as for the deploy below.
+  preview-pending:
+    name: preview pending ${{ matrix.site.key }}
+    needs: sites
+    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.sites.outputs.any == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        site: ${{ fromJSON(needs.sites.outputs.matrix) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Post the pending comment
+        uses: quantecon/actions/preview-cloudflare@v0
+        with:
+          placeholder: 'true'
+          project-name: qe-preview-${{ matrix.site.key }}
+          lectures-dir: lectures
+          toc-file: sites/${{ matrix.site.key }}/_toc.yml
+          comment-key: ${{ matrix.site.key }}
+
   # PREVIEWS (above): a pull request's sites, each from its build's HTML.
   # After every leg, green or not (!cancelled()), so that one site's failure
-  # does not stop another's preview; each leg checks its own site's HTML.
+  # does not stop another's preview; each leg checks its own site's HTML. A
+  # pull request from a fork gets no secrets, so the job is skipped rather
+  # than download every site's HTML to deploy nothing.
   preview:
     name: preview ${{ matrix.site.key }}
     needs: [sites, build]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.sites.outputs.any == 'true' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.sites.outputs.any == 'true' }}
     strategy:
       fail-fast: false
       matrix:

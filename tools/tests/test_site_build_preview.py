@@ -1,18 +1,28 @@
 """site-build.yml's previews (QuantEcon/project-monorepo#79): on a pull request,
 each site built is deployed to its own Cloudflare Pages project, with a comment
-of its own, from a job that holds the token and runs no lecture code."""
+of its own that turns to "Building…" at once, from jobs that run no lecture
+code; only the deploy step holds the token."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent.parent
+# preview-cloudflare's comment-key rule, and Cloudflare's for a Pages project's
+# name: lowercase letters and digits in words joined by single dashes, at most
+# 28 and 58 characters.
+WORDS = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+
+
+def workflow():
+    return yaml.safe_load((ROOT / ".github/workflows/site-build.yml").read_text(encoding="utf-8"))
 
 
 def jobs():
-    return yaml.safe_load((ROOT / ".github/workflows/site-build.yml").read_text(encoding="utf-8"))["jobs"]
+    return workflow()["jobs"]
 
 
 def steps():
@@ -27,15 +37,27 @@ def deploy():
     return next(s for s in steps() if s.get("id") == "preview")
 
 
-def test_the_preview_runs_on_pull_requests_after_every_leg_over_the_same_sites():
-    preview, build = jobs()["preview"], jobs()["build"]
+def pending():
+    (step,) = jobs()["preview-pending"]["steps"]
+    return step
 
-    assert preview["needs"] == ["sites", "build"]
-    assert preview["if"] == "${{ !cancelled() && github.event_name == 'pull_request' && needs.sites.outputs.any == 'true' }}"
-    assert preview["strategy"]["matrix"] == build["strategy"]["matrix"]
-    assert preview["strategy"]["fail-fast"] is False
-    assert preview["runs-on"] == "ubuntu-latest"
-    assert preview["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "write"}
+
+def test_both_preview_jobs_run_on_this_repositorys_pull_requests_over_the_sites_built():
+    build = jobs()["build"]
+    for name in ("preview-pending", "preview"):
+        job = jobs()[name]
+        for condition in ("github.event_name == 'pull_request'",
+                          "github.event.pull_request.head.repo.full_name == github.repository",
+                          "needs.sites.outputs.any == 'true'"):
+            assert condition in job["if"], (name, condition)
+        assert job["strategy"]["matrix"] == build["strategy"]["matrix"], name
+        assert job["strategy"]["fail-fast"] is False, name
+
+
+def test_the_pending_comment_waits_for_no_build_and_the_deploy_for_every_leg():
+    assert jobs()["preview-pending"]["needs"] == "sites"
+    assert jobs()["preview"]["needs"] == ["sites", "build"]
+    assert "!cancelled()" in jobs()["preview"]["if"]
 
 
 def test_only_the_deploy_step_holds_the_cloudflare_secrets():
@@ -48,19 +70,37 @@ def test_only_the_deploy_step_holds_the_cloudflare_secrets():
     assert deploy()["with"]["cloudflare-account-id"] == "${{ secrets.CLOUDFLARE_QE_ACCOUNT_ID }}"
 
 
-def test_the_build_can_neither_comment_nor_read_a_secret():
-    assert jobs()["build"]["permissions"] == {"contents": "read", "packages": "read"}
+def test_only_the_preview_jobs_can_comment_and_none_of_them_can_write_code():
+    for name, job in jobs().items():
+        permissions = job.get("permissions") or {}
+        assert permissions.get("contents") == "read", name
+        if name in ("preview-pending", "preview"):
+            assert permissions.get("pull-requests") == "write", name
+        else:
+            assert "pull-requests" not in permissions, name
 
 
-def test_each_site_previews_to_its_own_project_in_a_comment_of_its_own():
-    w = deploy()["with"]
+def test_the_pending_comment_and_the_deploy_name_the_same_project_key_and_pages():
+    w, p = deploy()["with"], pending()["with"]
 
-    assert deploy()["uses"] == "quantecon/actions/preview-cloudflare@v0"
-    assert w["project-name"] == "qe-preview-${{ matrix.site.key }}"
-    assert w["comment-key"] == "${{ matrix.site.key }}"
+    assert pending()["uses"] == deploy()["uses"] == "quantecon/actions/preview-cloudflare@v0"
+    assert p["placeholder"] == "true" and "placeholder" not in w
+    for key in ("project-name", "comment-key", "toc-file", "lectures-dir"):
+        assert p[key] == w[key], key
+    assert "matrix.site.key" in w["project-name"] and "matrix.site.key" in w["comment-key"]
     assert w["toc-file"] == "sites/${{ matrix.site.key }}/_toc.yml"
-    assert w["lectures-dir"] == "lectures"
-    assert w["build-dir"] == "_build/html"
+
+
+def test_every_site_has_a_toc_and_a_key_the_comment_and_the_project_accept():
+    keys = workflow()["env"]["SITES"].split()
+    project = deploy()["with"]["project-name"]
+
+    assert keys
+    for key in keys:
+        assert (ROOT / "sites" / key / "_toc.yml").is_file(), key
+        assert WORDS.match(key) and len(key) <= 28, key
+        name = project.replace("${{ matrix.site.key }}", key)
+        assert WORDS.match(name) and len(name) <= 58, name
 
 
 def test_the_preview_deploys_the_html_the_build_kept_without_the_pdf():
@@ -68,16 +108,18 @@ def test_the_preview_deploys_the_html_the_build_kept_without_the_pdf():
     download = named("Download the site's HTML")
     drop = named("Leave the PDF out")
 
-    assert download["with"]["name"] == upload["with"]["name"] == "html-${{ matrix.site.key }}"
-    assert download["with"]["path"] == "_build/html"
+    assert download["with"]["name"] == upload["with"]["name"]
+    assert download["with"]["path"] == deploy()["with"]["build-dir"]
     assert steps().index(download) < steps().index(drop) < steps().index(deploy())
 
 
 def test_a_site_whose_build_kept_no_html_gets_no_preview():
     first, *rest = steps()
+    upload = next(s for s in jobs()["build"]["steps"] if s.get("name") == "Keep the site's HTML")
 
     assert first["id"] == "html"
     assert "artifacts?name=html-$KEY" in first["run"]
+    assert upload["with"]["name"] == "html-${{ matrix.site.key }}"
     for step in rest:
         assert step["if"] == "${{ steps.html.outputs.found == 'true' }}", step.get("name")
 
