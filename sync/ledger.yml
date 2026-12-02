@@ -1439,6 +1439,16 @@ lectures/imp_sample.md:
   rewrites:
   - from: _admonition/gpu.md
     to: _static/_shared/_admonition/gpu.md
+lectures/inattentive_permanent_income.md:
+  canonical: intermediate
+  sources:
+  - series: intermediate
+    path: inattentive_permanent_income.md
+    digest: 24c428bb0a53029c96d19a91933690d21638ee8d9d8e0afee1826faf207ed993
+  promoted_at:
+    intermediate: 3437219d1657a0c486b61e187feceaefe06ac3bd
+  assets: []
+  rewrites: []
 lectures/induced_priors.md:
   canonical: advanced
   sources:
@@ -3081,7 +3091,7 @@ lectures/pandas_panel.md:
     digest: d5b78e21062cf1a3a89c99a6df8915a350c26eb7b4210aedc4f781e1efa825da
   promoted_at:
     programming: e59ee9a365b11db7879ca4599febb5624c6c768f
-    intermediate: eb065995c24253382613b4e3e45ff3ee97a3dcf3
+    intermediate: 3437219d1657a0c486b61e187feceaefe06ac3bd
   assets:
   - _static/pandas_panel/venn_diag.png
   rewrites:
@@ -3420,6 +3430,16 @@ lectures/qr_decomp.md:
     intermediate: 3437219d1657a0c486b61e187feceaefe06ac3bd
   assets: []
   rewrites: []
+lectures/ramsey_projection.md:
+  canonical: intermediate
+  sources:
+  - series: intermediate
+    path: ramsey_projection.md
+    digest: 5d07dc25f78e7a525d2a058323c28698ed70fa72db690665a69c55b11cf08abc
+  promoted_at:
+    intermediate: 3437219d1657a0c486b61e187feceaefe06ac3bd
+  assets: []
+  rewrites: []
 lectures/rand_resp.md:
   canonical: intermediate
   sources:
@@ -3436,6 +3456,16 @@ lectures/rational_expectations.md:
   - series: intermediate
     path: rational_expectations.md
     digest: 7121ed59d6008b7184ca0cab4a3ef913597fb61863fc9795c767533df837af98
+  promoted_at:
+    intermediate: 3437219d1657a0c486b61e187feceaefe06ac3bd
+  assets: []
+  rewrites: []
+lectures/rational_inattention.md:
+  canonical: intermediate
+  sources:
+  - series: intermediate
+    path: rational_inattention.md
+    digest: 3fa113515e1c708e5ffde42c76914651ee09e63271ca3648882cb1fb51b283f0
   promoted_at:
     intermediate: 3437219d1657a0c486b61e187feceaefe06ac3bd
   assets: []
