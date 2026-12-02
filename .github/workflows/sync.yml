@@ -16,13 +16,16 @@ name: sync
 
 on:
   schedule:
-    # Daily, 03:47 UTC (14:47 AEDT, 13:47 AEST; offset off the hour). GitHub
-    # starts a scheduled run late: usually 10 to 20 minutes, often an hour
-    # or more. From 03:47 the sync and the drift-check that follows it have
-    # normally reported by 16:00 AEDT, which leaves the maintainer the rest of
-    # the working day to settle what they open. Pin-only runs take ~11s, so
-    # daily costs nothing and surfaces upstream movement within a day.
-    - cron: '47 3 * * *'
+    # Daily, 18:47 UTC (05:47 AEDT, 04:47 AEST; offset off the hour), so a
+    # day's upstream merges are reviewed and merged the next morning (the
+    # owner's choice of 2026-11-30: "a morning review and merge step"). GitHub
+    # starts a scheduled run late: usually 10 to 20 minutes, often an hour or
+    # more. From 18:47 the sync and the drift-check that follows it have
+    # normally reported by 07:00 AEDT, before the maintainer's day starts. A
+    # merge that should reach the pool sooner is a manual run (Run workflow).
+    # Pin-only runs take ~11s, so daily costs nothing and surfaces upstream
+    # movement within a day.
+    - cron: '47 18 * * *'
   workflow_dispatch:
 
 permissions:
