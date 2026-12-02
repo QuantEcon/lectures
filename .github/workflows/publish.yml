@@ -33,8 +33,8 @@ name: publish
 # with GITHUB_TOKEN would start no workflow in the target, so its deploy would
 # never run.
 #
-# It needs publish-gh-pages' `release-repository` and `release-tag`
-# (QuantEcon/actions#354) at @v0.
+# It uses publish-gh-pages' `release-repository` and `release-tag`
+# (QuantEcon/actions#354), released in QuantEcon/actions v0.23.0, at @v0.
 
 on:
   workflow_dispatch:
@@ -96,12 +96,18 @@ jobs:
     uses: ./.github/workflows/site-build.yml
     with:
       sites: ${{ inputs.site }}
-    # A called workflow's jobs get no more than this: site-build's first job
-    # asks for actions: read, to find a push's base.
+    # A called workflow's jobs get no more than this, and GitHub checks every
+    # job's own permissions against it when the run starts, before any job's
+    # `if:` is read. site-build's first job asks for actions: read, to find a
+    # push's base; its two preview jobs ask for pull-requests: write. They run
+    # only on a pull request, so on this call they are skipped and nothing
+    # holds it; the build job, which runs the lectures' code, has its own
+    # contents: read and packages: read.
     permissions:
       contents: read
       packages: read
       actions: read
+      pull-requests: write
 
   release:
     needs: [target, build]
@@ -115,9 +121,11 @@ jobs:
           name: html-${{ inputs.site }}
           path: _build/html
 
+      # v3 prefers `client-id`, the App's client ID, which no secret holds
+      # yet; `app-id` still works, with a deprecation warning.
       - name: Mint the App's token for the target repository
         id: app
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.LECTURES_APP_ID }}
           private-key: ${{ secrets.LECTURES_APP_PRIVATE_KEY }}
