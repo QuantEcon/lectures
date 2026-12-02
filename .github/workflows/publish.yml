@@ -9,17 +9,22 @@ name: publish
 # QuantEcon/actions' reusable deploy-release workflow on the release, and rolls
 # back by dispatching that workflow at an earlier tag.
 #
-# WHERE A SITE IS RELEASED: TARGETS below. Until a site's cutover its target
-# is a test double, never the live series: dp's is QuantEcon/test-lecture-dp,
-# for the publishing rehearsal (QuantEcon/project-monorepo#27). A site with no
+# WHERE A SITE IS RELEASED: TARGETS below. Until a site's cutover its target is
+# a test double, never the live series: dp's is QuantEcon/test-lecture-dp, for
+# the publishing rehearsal (QuantEcon/project-monorepo#27). A site with no
 # entry is refused before anything is built. Nothing here runs on its own: a
-# person dispatches it. A test double is sent the site as its cutover will
-# publish it, built from the site's own _config.yml, so its pages keep the live
-# site's addresses: their canonical links (html.baseurl), their Download
-# Notebook links (download_nb_path), the addresses in the notebooks they offer
-# (tojupyter_urlpath and tojupyter_image_urlpath, for links and images), and,
-# for a site that maps itself, its intersphinx links to itself. The rehearsal
-# checks the release, the deploy and the rollback, not those links.
+# person dispatches it, from main, and a run on any other branch is refused
+# before anything is built too. That guards against a mistake, not against a
+# branch that edits it out: before a live series joins TARGETS, the App's two
+# secrets move to an environment that admits main alone
+# (QuantEcon/project-monorepo#82). A test double is sent the site as its
+# cutover will publish it, built from the site's own _config.yml, so its pages
+# keep the live site's addresses: their canonical links (html.baseurl), their
+# Download Notebook links (download_nb_path), the addresses in the notebooks
+# they offer (tojupyter_urlpath and tojupyter_image_urlpath, for links and
+# images), and, for a site that maps itself, its intersphinx links to itself.
+# The rehearsal checks the release, the deploy and the rollback, not those
+# links.
 #
 # THE TAG is `publish-<YYYY-MM-DD>`, the day in Sydney, as the series' own
 # publish tags are named; a second publish that day takes `b`, then `c` and
@@ -76,6 +81,10 @@ jobs:
         env:
           SITE: ${{ inputs.site }}
         run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::publish runs from main alone, and this run is on $GITHUB_REF"
+            exit 1
+          fi
           repository=""
           for pair in $TARGETS; do
             if [ "${pair%%=*}" = "$SITE" ]; then repository=${pair#*=}; fi
@@ -140,10 +149,10 @@ jobs:
           REPOSITORY: ${{ needs.target.outputs.repository }}
         run: |
           base="publish-$(TZ=Australia/Sydney date +%Y-%m-%d)"
-          taken=$(gh api "repos/$REPOSITORY/git/matching-refs/tags/$base" --jq '.[].ref' | sed 's#^refs/tags/##')
+          taken=$(gh api --paginate "repos/$REPOSITORY/git/matching-refs/tags/$base" --jq '.[].ref' | sed 's#^refs/tags/##')
           tag=""
           for suffix in "" b c d e f g h i j k l m n o p q r s t u v w x y z; do
-            if ! grep -qx "$base$suffix" <<< "$taken"; then
+            if ! grep -qxF "$base$suffix" <<< "$taken"; then
               tag="$base$suffix"
               break
             fi
