@@ -142,9 +142,11 @@ name: site-build
 #   - the hash of site.yml's extra_packages (tools/site-matrix);
 #   - the image hash: in a container, of the image's
 #     /etc/quantecon-container, which names the image and the time it was
-#     built. The images are built only when their Dockerfiles change
-#     (QuantEcon/actions, build-containers.yml, with no schedule), so a new
-#     hash is a new image, not a rebuild of the same one. On the GPU leg, of
+#     built. The images are built only when something under containers/
+#     changes, their Dockerfiles or their environment.yml (QuantEcon/actions,
+#     build-containers.yml, with no schedule; its Dependabot raises that
+#     environment.yml weekly), so a new hash is a new image, not a rebuild of
+#     the same one. On the GPU leg, of
 #     the RunsOn spec, which names the machine image by its AMI ID (an AMI
 #     never changes), and of _base/environment.yml's entries, the base the
 #     leg creates;

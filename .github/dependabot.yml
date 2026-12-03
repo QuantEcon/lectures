@@ -4,8 +4,9 @@
 #
 # Once a month it proposes, in one pull request, each pin in
 # _base/update/environment.yml that has a newer release at least a week old.
-# Dependabot's conda support finds only a file called environment.yml, hence
-# that folder. A pull request that changes a pin is the candidate build:
+# Dependabot's conda support finds only a file called environment.yml (or
+# .yaml), and _base/environment.yml is the GPU leg's base, hence that folder.
+# A pull request that changes a pin is the candidate build:
 # site-build builds every site from it, strict, on the CPU and GPU legs, and
 # pool-check checks the list against the lectures' install lines. A person
 # merges it only when every check is green (_base/README.md, "Raising a
