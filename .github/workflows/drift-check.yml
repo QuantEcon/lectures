@@ -172,17 +172,18 @@ jobs:
         # bib_failed turns the `bibliography` job red. It fails this job only
         # when bib-merge reported nothing at all (it could not start).
         if: success() || failure()
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set +e
           # After a sync, or on a manual run of the default branch, the
           # refresh job follows this one on the same commit and writes the
           # file again, so a citation that refresh removes is not a failure
-          # here (--refresh-follows). A pull request has no refresh job, and
-          # a manual run of another branch is refreshed from the default
-          # branch, not from what was checked: there every unresolved
+          # here (--refresh-follows). A pull request has no refresh job, nor
+          # has a manual run of another branch: there every unresolved
           # citation fails.
           follows=
-          if [ "${{ github.event_name }}" = "workflow_run" ] || { [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.ref_name }}" = "${{ github.event.repository.default_branch }}" ]; }; then
+          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ] || { [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; }; then
             follows=--refresh-follows
           fi
           uv run --script tools/bib-merge --reconstruct $follows
@@ -213,7 +214,7 @@ jobs:
     if: >-
       (needs.check.outputs.refresh_needed == 'true' || needs.check.outputs.bib_refresh == 'true') &&
       (github.event_name == 'workflow_run' ||
-       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
+       (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -293,8 +294,9 @@ jobs:
           # not a file or the command line.
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          export GIT_CONFIG_VALUE_0
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
           git config user.name  'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           # A failing promote prints its summary only after every write, the
