@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.9"
+# requires-python = ">=3.10"
 # dependencies = ["pyyaml", "pypdf==7.2.0"]
 # ///
 """tools/site-compare — compare a site the monorepo built with a series' own build.
@@ -67,15 +67,19 @@ structure, notebook or file difference not on a list. The checks:
                  code line by line with indentation; ids and other metadata
                  set aside (the monorepo's ids are content hashes, #149);
 ``pdf``          the PDF book (``_pdf/*.pdf``): its outline's parts and
-                 lectures (a section only in one build blocks), and each
-                 section's text, by its letters alone (digits, spacing, line
-                 breaks and hyphenation set aside; a chunk moved by a page
-                 break is not a change), less running headers, timings,
-                 environment paths and every line of the lecture's executed
-                 output on its HTML page (outputs are reported, not
+                 lectures in order (a section lost, added, typeset twice or
+                 moved blocks; a book with no outline is one section), and
+                 each section's text by its letters alone, any script's
+                 (digits, spacing, line breaks and hyphenation set aside; a
+                 chunk moved by a page break is not a change), less each
+                 page's running header and footer, code blocks' continuation
+                 notes, timings, memory addresses, environment paths, and
+                 every line of the lecture's executed output on its HTML
+                 pages that isn't in their prose (outputs are reported, not
                  blocking). A section's difference is on page
                  ``_pdf/<book>.pdf#<slug>``, the lecture its title names, so it
-                 can be lag; the page count is reported;
+                 can be lag; the page count is reported. The title page and
+                 contents, before the first section, aren't read;
 ``gpu``          with ``--gpu`` (a site that builds on a GPU): a page whose
                  outputs show a CPU fallback (JAX's "falling back to cpu", a
                  failed ``nvidia-smi``), or whose reference outputs show the GPU
@@ -167,14 +171,19 @@ WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|(?<![\w.])0x[0-9a-fA-F]+|(?<![
 # A CPU fallback on a GPU site: what JAX and nvidia-smi print without a GPU.
 FALLBACK = re.compile(r"falling back to cpu|no gpu/tpu found|cuda-enabled jaxlib is not installed|"
                       r"unable to initiali[sz]e backend '(?:cuda|gpu|rocm)'|cuda backend failed to initiali[sz]e|"
-                      r"nvidia-smi has failed|nvidia-smi: (?:command )?not found|no devices were found", re.I)
-# What a page's outputs show when it ran on the GPU.
-GPU_MARKER = re.compile(r"CudaDevice\(|\bcuda:\d|NVIDIA-SMI \d")
-# In the PDF: timings, continuation notes, and a chapter's or part's running
-# header ("Chapter 45. Using Newton's Method", "Part II").
-PDF_NOISE = re.compile(r"CPU times|Wall time|it/s|s/it|elapsed|object at|"
-                       r"\((?:continues on next page|continued from previous page)\)|"
-                       r"^\s*(?:Chapter|CHAPTER)\s+\d+\.?\s|^\s*(?:Part|PART)\s+[IVXLC]+\b")
+                      r"failed to initiali[sz]e nvml|nvidia-smi has failed|nvidia-smi: (?:command )?not found|"
+                      r"command not found: nvidia-smi|no devices were found", re.I)
+# What a page's outputs show when it ran on the GPU (JAX's device, new and
+# old, and nvidia-smi's table).
+GPU_MARKER = re.compile(r"CudaDevice\(|GpuDevice\(|\b(?:cuda|gpu)\(id=\d|\bcuda:\d|NVIDIA-SMI \d")
+# In the PDF, as pypdf reads it (spaces often lost): a page's running footer,
+# its last line, "82 Chapter5. Title" on an even page, "5.9. Section 83" on an
+# odd one (the header, the book's title, is found per book); a code block's
+# continuation notes; and an executed cell's timings and memory addresses.
+PDF_FOOTER = re.compile(r"^\s*\d+\s*Chapter\s*\d+\.|^\s*\d+(?:\.\d+)+\.?\s.*\s\d+\s*$")
+PDF_CONTINUED = {"continuesonnextpage", "continuedfrompreviouspage"}
+PDF_TIMING = re.compile(r"^\s*(?:CPU\s*times|Wall\s*time)\s*:|\d\s*(?:it/s|s/it)\b")
+PDF_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
 ENV_PATH = re.compile(r"(?:/home/runner|/opt/conda|/usr/share/miniconda|/__w)\S*")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
@@ -451,15 +460,24 @@ def notebook_lines(path: Path):
 
 
 def letters(text: str) -> str:
-    """Only a text's ASCII letters: what a PDF's extracted text and a page's
-    keep alike, whatever the spacing, line breaks and digits."""
-    return re.sub(r"[^A-Za-z]", "", text)
+    """Only a text's letters, any script's (maths italic and Greek included):
+    what a PDF's extracted text and a page's keep alike, whatever the
+    spacing, line breaks and digits."""
+    return "".join(ch for ch in text if ch.isalpha())
+
+
+def title_key(title: str) -> str:
+    """A section's or page's title as a key: its letters and digits, so
+    "Part 1" and "Part 2" stay apart."""
+    return "".join(ch for ch in title if ch.isalnum()).lower()
 
 
 def pdf_book(path: Path):
     """A PDF book's outline sections (its top two levels: parts and
-    lectures), by their title's letters, each with its title and its text
-    lines, and the book's page count."""
+    lectures) in order, each as (key, title, text lines), and its page count.
+    A title that comes again is keyed by its occurrence ("…#2"), so a section
+    typeset twice shows. A book with no outline is one section. The pages
+    before the first section (the title page and contents) aren't read."""
     if pypdf is None:
         raise RuntimeError("the pdf check needs pypdf: run tools/site-compare with uv")
     reader = pypdf.PdfReader(str(path))
@@ -473,40 +491,57 @@ def pdf_book(path: Path):
             else:
                 items.append((str(node.title), reader.get_destination_page_number(node)))
     walk(reader.outline, 0)
-    pages = [p.extract_text() or "" for p in reader.pages]
-    book = letters(str((reader.metadata or {}).get("/Title") or ""))
-    sections = {}
+    pages = [(p.extract_text() or "").splitlines() for p in reader.pages]
+    if not items:
+        items = [("(the whole book)", 0)]
+    # The running header is the first line most pages share.
+    firsts = Counter(letters(p[0]) for p in pages if p)
+    header = firsts.most_common(1)[0][0] if firsts and firsts.most_common(1)[0][1] > len(pages) // 2 else None
+    sections, seen = [], Counter()
     for i, (title, start) in enumerate(items):
         end = items[i + 1][1] if i + 1 < len(items) else len(pages)
         lines = []
         for page in pages[start:max(start + 1, end)]:
-            for line in page.splitlines():
-                if PDF_NOISE.search(line):
+            body = page[1:] if page and header is not None and letters(page[0]) == header else page
+            if body and PDF_FOOTER.match(body[-1]):
+                body = body[:-1]
+            for line in body:
+                if PDF_TIMING.search(line):
                     continue
-                kept = letters(ENV_PATH.sub("", line))
-                if kept and kept != book:
+                kept = letters(PDF_ADDRESS.sub("", ENV_PATH.sub("", line)))
+                if kept and kept not in PDF_CONTINUED:
                     lines.append(kept)
-        sections.setdefault(letters(title).lower(), (title, lines))
+        key = title_key(title)
+        seen[key] += 1
+        sections.append((key if seen[key] == 1 else f"{key}#{seen[key]}", title, lines))
     return sections, len(pages)
 
 
-def section_changes(x, y, outputs=()):
+def section_changes(x, y, outputs=(), prose=""):
     """What differs between two sections' lines, less layout (the same
     letters, broken differently), a chunk moved (deleted in one place and
-    inserted in another: a page break, a running header) and executed output
-    (a line found in the lecture's outputs on its HTML page)."""
+    inserted in another, each pair once: a page break, a float) and executed
+    output (a line found in the lecture's outputs on its HTML pages and not
+    in their prose)."""
     if "".join(x) == "".join(y):
         return []
 
     def output(line):
-        return len(line) >= 8 and any(line in o for o in outputs)
+        return len(line) >= 8 and line not in prose and any(line in o for o in outputs)
     ops = [o for o in difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes() if o[0] != "equal"]
-    deleted = Counter("".join(x[i1:i2]) for _, i1, i2, _, _ in ops if i2 > i1)
-    inserted = Counter("".join(y[j1:j2]) for _, _, _, j1, j2 in ops if j2 > j1)
+    # A chunk deleted in one place and inserted in another moved: each pair once.
+    deleted = Counter("".join(x[i1:i2]) for _, i1, i2, j1, j2 in ops if i2 > i1 and j2 == j1)
+    inserted = Counter("".join(y[j1:j2]) for _, i1, i2, j1, j2 in ops if j2 > j1 and i2 == i1)
+    moved = deleted & inserted
+    taken_deleted, taken_inserted = Counter(), Counter()
     out = []
     for _, i1, i2, j1, j2 in ops:
         a, b = "".join(x[i1:i2]), "".join(y[j1:j2])
-        if (a and not b and inserted[a]) or (b and not a and deleted[b]):
+        if a and not b and taken_deleted[a] < moved[a]:
+            taken_deleted[a] += 1
+            continue
+        if b and not a and taken_inserted[b] < moved[b]:
+            taken_inserted[b] += 1
             continue
         a = "".join(l for l in x[i1:i2] if not output(l))
         b = "".join(l for l in y[j1:j2] if not output(l))
@@ -562,7 +597,7 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
     ``normalise`` pattern is set aside, on its pages and checks, first.
     ``gpu``: the site builds on a GPU, so a CPU fallback blocks."""
     diffs = []
-    titles, outputs = {}, {}
+    titles, outputs, prose_of = {}, {}, {}
     normalisers = [e for e in entries if e.normalise is not None]
 
     def add(page, check, lines, never_blocks=False):
@@ -588,11 +623,14 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
         x, y = parse(ref / rel), parse(cand / rel)
         slug = slug_of(rel)
         if slug:
-            # For the PDF: a lecture by its title, and its executed output.
+            # For the PDF: a lecture by its title, its executed output and its prose.
             for p in (x, y):
-                if letters(p.h1):
-                    titles.setdefault(letters(p.h1).lower(), slug)
+                # The page's h1 starts with its chapter number ("7. "), which the outline's titles lack.
+                key = title_key(re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", p.h1))
+                if key:
+                    titles.setdefault(key, slug)
             outputs[slug] = [letters(b) for b in x.output_blocks + y.output_blocks]
+            prose_of[slug] = letters(" ".join(x.text + y.text))
         if gpu:
             add(rel, "gpu", n(rel, "gpu", fallback(y, x)))
         if x.refresh or y.refresh or x.script_target or y.script_target:
@@ -682,14 +720,16 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
         (sa, pa), (sb, pb) = pdf_book(ref / rel), pdf_book(cand / rel)
         if pa != pb:
             add(rel, "pdf", [f"pages: {pa} -> {pb}"], never_blocks=True)
-        add(rel, "pdf", n(rel, "pdf", [f"-section: {sa[k][0]}" for k in sa if k not in sb]
-                                       + [f"+section: {sb[k][0]}" for k in sb if k not in sa]))
-        for k in sb:
-            if k in sa:
-                slug = titles.get(k) or k
+        # The outline in order: a section lost, added, typed twice or moved.
+        add(rel, "pdf", [l[0] + "section: " + l[1:] for l in
+                         changed_lines(n(rel, "pdf", [t for _, t, _ in sa]), n(rel, "pdf", [t for _, t, _ in sb]))])
+        ref_sections = {k: lines for k, _, lines in sa}
+        for k, title, lines in sb:
+            if k in ref_sections:
+                slug = titles.get(k.split("#")[0]) or k.split("#")[0]
                 page = f"{rel}#{slug}"
-                add(page, "pdf", section_changes(n(page, "pdf", sa[k][1]), n(page, "pdf", sb[k][1]),
-                                                 outputs.get(slug, ())))
+                add(page, "pdf", section_changes(n(page, "pdf", ref_sections[k]), n(page, "pdf", lines),
+                                                 outputs.get(slug, ()), prose_of.get(slug, "")))
     return diffs
 
 

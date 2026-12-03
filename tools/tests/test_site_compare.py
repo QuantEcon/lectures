@@ -887,12 +887,15 @@ def make_pdf(path, pages, outline=(), title="Book"):
     path.write_bytes(bytes(out))
 
 
-LECTURE = raw_page("<h1>Lecture One<a class='headerlink' href='#x'>#</a></h1><p>Some prose.</p>"
-                   "<div class='cell_output'><pre>Iteration 25 converged at error 0.001</pre></div>")
-BOOK = [["Book", "Contents"], ["I Part One"],
-        ["Chapter 1. Lecture One", "Some prose here, about 1.5 things.", "CPU times: user 2 s"],
-        ["More prose.", "Iteration 25 converged at error 0.001"],
-        ["Bibliography", "An entry. Econometrica, September 2020."]]
+LECTURE = raw_page("<h1><span class='section-number'>1. </span>Lecture One<a class='headerlink' href='#x'>#</a></h1>"
+                   "<p>Some prose.</p><div class='cell_output'><pre>Iteration 25 converged at error 0.001</pre></div>")
+# As pypdf reads a Sphinx book: every page headed by the book's title, a content
+# page's last line its footer ("4 Chapter1. LectureOne" even, "1.2. Section 5" odd).
+H = "TheBook"
+BOOK = [[H, "Contents"], [H, "I Part One"],
+        [H, "Lecture One", "Some prose here, about 1.5 things.", "CPU times: user 2 s", "4 Chapter1. LectureOne"],
+        [H, "More prose.", "Iteration 25 converged at error 0.001", "1.2. ASection 5"],
+        [H, "Bibliography", "An entry. Econometrica, September 2020."]]
 OUTLINE = [("I Part One", 1, [("Lecture One", 2)]), ("Bibliography", 4)]
 
 
@@ -906,8 +909,17 @@ def books(tmp_path, ref_pages=BOOK, cand_pages=BOOK, ref_outline=OUTLINE, cand_o
 
 def changed(pages, page, line, new):
     out = [list(p) for p in pages]
-    out[page][line] = new
+    if new is None:
+        del out[page][line]
+    elif line is None:
+        out[page].insert(len(out[page]) - 1, new)
+    else:
+        out[page][line] = new
     return out
+
+
+def pdf_rows(report):
+    return [(d["page"], d["class"], d["lines"]) for d in report["differences"] if d["check"] == "pdf"]
 
 
 def test_two_identical_pdf_books_have_no_difference(tmp_path):
@@ -915,82 +927,163 @@ def test_two_identical_pdf_books_have_no_difference(tmp_path):
     assert res.returncode == 0 and report["differences"] == [], (res.stderr, report and classes(report))
 
 
-def test_a_lost_pdf_section_blocks(tmp_path):
-    ref, cand = books(tmp_path, cand_outline=[("I Part One", 1, [("Lecture One", 2)])])
-    res, report = run(ref, cand, tmp_path)
+@pytest.mark.parametrize("outline, line", [
+    ([("I Part One", 1, [("Lecture One", 2)])], "-section: Bibliography"),
+    # Typeset twice, or moved: the outline is compared in order.
+    (OUTLINE + [("Lecture One", 3)], "+section: Lecture One"),
+    ([("Bibliography", 4), ("I Part One", 1, [("Lecture One", 2)])], "section: Bibliography"),
+])
+def test_a_lost_added_or_moved_pdf_section_blocks(tmp_path, outline, line):
+    res, report = run(*books(tmp_path, cand_outline=outline), tmp_path)
     assert res.returncode == 1
-    [d] = [d for d in report["differences"] if d["page"] == "_pdf/book.pdf" and d["class"] == "defect"]
-    assert d["check"] == "pdf" and d["lines"] == ["-section: Bibliography"]
+    rows = [r for r in pdf_rows(report) if r[0] == "_pdf/book.pdf" and r[1] == "defect"]
+    assert rows and any(l.endswith(line) for l in rows[0][2]), rows
 
 
-def test_a_pdf_sections_changed_prose_is_on_its_lectures_page_and_can_be_lag(tmp_path):
-    ref, cand = books(tmp_path, cand_pages=changed(BOOK, 3, 0, "Other prose."))
+@pytest.mark.parametrize("change, lines", [
+    ((3, 1, "Other prose."), ["-Moreprose", "+Otherprose"]),
+    # A paragraph lost, or added, inside a section.
+    ((3, 1, None), ["-Moreprose"]),
+    ((3, None, "An extra paragraph."), ["+Anextraparagraph"]),
+    # Letters of any script are text (maths italic and Greek in a real book; é is what this writer can type).
+    ((2, 2, "Some prose here, about 1.5 things, é."), ["-Someprosehereaboutthings", "+Someprosehereaboutthingsé"]),
+])
+def test_a_pdf_sections_changed_prose_is_on_its_lectures_page_and_can_be_lag(tmp_path, change, lines):
+    ref, cand = books(tmp_path, cand_pages=changed(BOOK, *change))
     res, report = run(ref, cand, tmp_path)
-    assert res.returncode == 1 and ("_pdf/book.pdf#page", "pdf", "defect") in classes(report), classes(report)
-    [d] = [d for d in report["differences"] if d["page"] == "_pdf/book.pdf#page"]
-    assert d["lines"] == ["-Moreprose", "+Otherprose"]
+    assert res.returncode == 1 and ("_pdf/book.pdf#page", "defect", lines) in pdf_rows(report), pdf_rows(report)
     res, report = run(ref, cand, tmp_path, "--lag", "page")
-    assert res.returncode == 0 and ("_pdf/book.pdf#page", "pdf", "lag") in classes(report)
+    assert res.returncode == 0 and ("_pdf/book.pdf#page", "lag", lines) in pdf_rows(report)
+
+
+def test_a_title_that_comes_twice_is_compared_by_occurrence(tmp_path):
+    # Both books have two "Notes" sections: each is compared with its own counterpart.
+    pages = [[H, "Contents"], [H, "Notes", "First notes."], [H, "Notes", "Second notes."]]
+    outline = [("Notes", 1), ("Notes", 2)]
+    res, report = run(*books(tmp_path, ref_pages=pages, cand_pages=pages, ref_outline=outline, cand_outline=outline),
+                      tmp_path)
+    assert not pdf_rows(report), pdf_rows(report)
+
+
+def test_a_chunk_moved_once_but_lost_once_is_a_change():
+    # Two deletions of a caption and one insertion: one is a move, the other a loss.
+    module = load_tool()
+    assert module.section_changes(["Para", "Cap", "Mid", "Cap", "End"], ["Cap", "Para", "Mid", "End"]) == ["-Cap"]
+
+
+def test_same_titled_sections_are_each_compared(tmp_path):
+    # advanced's "How to Pay for a War: Part 1/2/3": a number keeps them apart.
+    pages = [[H, "Contents"], [H, "War Part 1", "First."], [H, "War Part 2", "Second."], [H, "War Part 3", "Third."]]
+    outline = [("How to Pay for a War: Part 1", 1), ("How to Pay for a War: Part 2", 2), ("How to Pay for a War: Part 3", 3)]
+    res, report = run(*books(tmp_path, ref_pages=pages, cand_pages=changed(pages, 2, 2, "Changed."),
+                             ref_outline=outline, cand_outline=outline), tmp_path)
+    assert [r[0] for r in pdf_rows(report)] == ["_pdf/book.pdf#howtopayforawarpart2"], pdf_rows(report)
 
 
 @pytest.mark.parametrize("pages", [
     # Digits, spacing and line breaks aren't the text.
-    changed(BOOK, 2, 1, "Some  prose here,about 2.7 things."),
-    [BOOK[0], BOOK[1], ["Chapter 7. Lecture One", "Some prose", "here, about 1.5 things.", "CPU times: user 2 s"],
-     BOOK[3], BOOK[4]],
-    # Timings, and a running header (the chapter's, or the book's title) a page break moves.
-    changed(BOOK, 2, 2, "CPU times: user 2 s, sys: 1 ms, total: 3 ms"),
-    [BOOK[0], BOOK[1], BOOK[2], ["Chapter 1. Lecture One"] + BOOK[3] + ["Wall time: 1.2 ms"], BOOK[4]],
-    [BOOK[0], BOOK[1], BOOK[2], ["Book"] + BOOK[3], BOOK[4]],
+    changed(BOOK, 2, 2, "Some  prose here,about 2.7 things."),
+    [BOOK[0], BOOK[1], [H, "Lecture One", "Some prose", "here, about 1.5 things.", "CPU times: user 2 s",
+                        "4 Chapter1. LectureOne"], BOOK[3], BOOK[4]],
+    # Timings, memory addresses and environment paths.
+    changed(BOOK, 2, 3, "CPU times: user 2 s, sys: 1 ms, total: 3 ms"),
+    changed(changed(BOOK, 3, None, "<Model object at 0x7f3a2b>"), 3, None, "/opt/conda/lib/x.py:1: note"),
+    # A page break more: the section runs on with the book's header, a footer and a continuation note.
+    [BOOK[0], BOOK[1], [H, "Lecture One", "Some prose here, about 1.5 things.", "6 Chapter1. LectureOne"],
+     [H, "(continuedfrompreviouspage)", "CPU times: user 2 s", "1.1. ASection 7"], BOOK[3], BOOK[4]],
     # A chunk moved, as a float's caption is by a page break.
-    [BOOK[0], BOOK[1], ["Chapter 1. Lecture One", "Fig. 1: A caption.", "Some prose here, about 1.5 things."],
-     BOOK[3], BOOK[4]],
+    [BOOK[0], BOOK[1], [H, "Lecture One", "Fig. 1: A caption.", "Some prose here, about 1.5 things.",
+                        "CPU times: user 2 s", "4 Chapter1. LectureOne"], BOOK[3], BOOK[4]],
 ])
 def test_what_isnt_a_pdf_sections_text_is_set_aside(tmp_path, pages):
-    ref_pages = [BOOK[0], BOOK[1], ["Chapter 1. Lecture One", "Some prose here, about 1.5 things.",
-                                    "Fig. 1: A caption."], BOOK[3], BOOK[4]] if "Fig. 1: A caption." in pages[2] else BOOK
+    moved = any("Fig. 1: A caption." in p for p in pages)
+    ref_pages = changed(BOOK, 2, None, "Fig. 1: A caption.") if moved else BOOK
+    if any("0x7f3a2b" in l for p in pages for l in p):
+        ref_pages = changed(changed(BOOK, 3, None, "<Model object at 0x7f00aa>"), 3, None,
+                            "/home/runner/work/lectures/x.py:1: note")
+    if len(pages) == 6:  # the page break more: the outline moves on a page
+        res, report = run(*books(tmp_path, cand_pages=pages,
+                                 cand_outline=[("I Part One", 1, [("Lecture One", 2)]), ("Bibliography", 5)]), tmp_path)
+        assert [r[1] for r in pdf_rows(report)] == ["reported"], pdf_rows(report)
+        return
     res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=pages), tmp_path)
-    assert not [d for d in report["differences"] if d["check"] == "pdf"], classes(report)
+    assert not pdf_rows(report), pdf_rows(report)
 
 
-def test_executed_output_the_html_page_shows_is_set_aside(tmp_path):
-    # Output, as the lecture's HTML pages show it, is reported there, not here; other text still blocks.
-    html = raw_page("<h1>Lecture One</h1><div class='cell_output'><pre>State: {}</pre></div>")
-    ref_html, cand_html = html.format("unemployed then employed"), html.format("employed then unemployed")
-    ref_pages, cand_pages = changed(BOOK, 3, 1, "State: unemployed then employed"), changed(BOOK, 3, 1, "State: employed then unemployed")
-    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=cand_pages, page_html=ref_html,
-                             cand_html=cand_html), tmp_path)
-    assert not [d for d in report["differences"] if d["check"] == "pdf"], classes(report)
+@pytest.mark.parametrize("ref_line, cand_line", [
+    # Lines that look like a header, a timing or a continuation are prose.
+    ("Chapter 6 of the book is its chapter on experiments.", None),
+    ("Some time has elapsed.", None),
+    ("Wall time is what a clock on the wall shows.", None),
+])
+def test_prose_that_looks_like_noise_is_compared(tmp_path, ref_line, cand_line):
+    ref_pages = changed(BOOK, 3, None, ref_line)
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=BOOK), tmp_path)
+    assert ("_pdf/book.pdf#page", "defect") in [(r[0], r[1]) for r in pdf_rows(report)], pdf_rows(report)
 
 
-def test_an_output_line_the_html_page_doesnt_show_is_text(tmp_path):
-    res, report = run(*books(tmp_path, cand_pages=changed(BOOK, 3, 1, "Iteration converged after all")), tmp_path)
-    assert ("_pdf/book.pdf#page", "pdf", "defect") in classes(report)
+def test_executed_output_the_html_page_shows_is_set_aside_unless_it_is_prose(tmp_path):
+    html = raw_page("<h1>Lecture One</h1><p>{prose}</p><div class='cell_output'><pre>{out}</pre></div>")
+    ref_pages = changed(BOOK, 3, 1, "State: unemployed then employed")
+    cand_pages = changed(BOOK, 3, 1, "State: employed then unemployed")
+    # Output, as the lecture's HTML pages show it, is reported there, not here.
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=cand_pages,
+                             page_html=html.format(prose="x", out="State: unemployed then employed"),
+                             cand_html=html.format(prose="x", out="State: employed then unemployed")), tmp_path)
+    assert not pdf_rows(report), pdf_rows(report)
+    # A line the page's prose has too is prose.
+    res, report = run(*books(tmp_path / "p", ref_pages=ref_pages, cand_pages=cand_pages,
+                             page_html=html.format(prose="State: unemployed then employed",
+                                                   out="State: unemployed then employed"),
+                             cand_html=html.format(prose="State: employed then unemployed",
+                                                   out="State: employed then unemployed")), tmp_path / "p")
+    assert ("_pdf/book.pdf#page", "defect") in [(r[0], r[1]) for r in pdf_rows(report)], pdf_rows(report)
+
+
+def test_an_output_line_the_html_page_doesnt_show_or_too_short_is_text(tmp_path):
+    res, report = run(*books(tmp_path, cand_pages=changed(BOOK, 3, 2, "Iteration converged after all")), tmp_path)
+    assert ("_pdf/book.pdf#page", "defect") in [(r[0], r[1]) for r in pdf_rows(report)]
+    # A line under eight letters isn't matched against the outputs.
+    html = raw_page("<h1>Lecture One</h1><div class='cell_output'><pre>Done ok</pre></div>")
+    res, report = run(*books(tmp_path / "s", ref_pages=changed(BOOK, 3, None, "Done ok"), page_html=html),
+                      tmp_path / "s")
+    assert ("_pdf/book.pdf#page", "defect") in [(r[0], r[1]) for r in pdf_rows(report)], pdf_rows(report)
 
 
 def test_a_pdf_page_count_is_reported(tmp_path):
-    res, report = run(*books(tmp_path, cand_pages=BOOK + [[]]), tmp_path)
+    res, report = run(*books(tmp_path, cand_pages=BOOK + [[H]]), tmp_path)
     assert res.returncode == 0 and classes(report) == [("_pdf/book.pdf", "pdf", "reported")]
     assert report["differences"][0]["lines"] == ["pages: 5 -> 6"]
+
+
+def test_a_book_with_no_outline_is_one_section(tmp_path):
+    res, report = run(*books(tmp_path, cand_pages=changed(BOOK, 3, 1, "Other prose."), ref_outline=[],
+                             cand_outline=[]), tmp_path)
+    assert ("_pdf/book.pdf#thewholebook", "defect") in [(r[0], r[1]) for r in pdf_rows(report)], pdf_rows(report)
 
 
 def test_a_pdf_section_with_no_lecture_page_is_keyed_by_its_title(tmp_path):
     expected = tmp_path / "expected.yml"
     expected.write_text("- reason: the merged bibliography\n  checks: [pdf]\n  pages: ['_pdf/*#bibliography']\n")
-    ref, cand = books(tmp_path, cand_pages=changed(BOOK, 4, 1, "An entry. Econometrica, 2020."))
+    ref, cand = books(tmp_path, cand_pages=changed(BOOK, 4, 2, "An entry. Econometrica, 2020."))
     res, report = run(ref, cand, tmp_path)
     assert ("_pdf/book.pdf#bibliography", "pdf", "defect") in classes(report)
     res, report = run(ref, cand, tmp_path, "--expected", str(expected))
     assert res.returncode == 0 and ("_pdf/book.pdf#bibliography", "pdf", "expected") in classes(report)
 
 
-def test_without_pypdf_a_pdf_book_is_a_failure_not_a_finding(tmp_path):
+def load_tool():
     import importlib.machinery
     import importlib.util
-    loader = importlib.machinery.SourceFileLoader("site_compare_nopdf", str(TOOL))
-    spec = importlib.util.spec_from_loader("site_compare_nopdf", loader)
+    loader = importlib.machinery.SourceFileLoader("site_compare_module", str(TOOL))
+    spec = importlib.util.spec_from_loader("site_compare_module", loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
+    return module
+
+
+def test_without_pypdf_a_pdf_book_is_a_failure_not_a_finding(tmp_path):
+    module = load_tool()
     module.pypdf = None
     make_pdf(tmp_path / "book.pdf", BOOK, OUTLINE)
     with pytest.raises(RuntimeError, match="pypdf"):
@@ -1005,6 +1098,18 @@ JAX_FALLBACK = ("An NVIDIA GPU may be present on this machine, but a CUDA-enable
 
 @pytest.mark.parametrize("ref_out, cand_out", [
     ("[1. 2.]", JAX_FALLBACK),
+    ("[1. 2.]", "An NVIDIA GPU may be present, but a CUDA-enabled jaxlib is not installed."),
+    ("[1. 2.]", "WARNING: Falling back to cpu."),
+    ("[1. 2.]", "No GPU/TPU found."),
+    ("NVIDIA-SMI 580.105.08 Driver Version: 580.105.08", "[1. 2.]"),
+    ("[1. 2.]", "RuntimeError: Unable to initialize backend 'cuda': no GPU"),
+    ("[1. 2.]", "E external/xla: CUDA backend failed to initialize: no driver"),
+    ("[1. 2.]", "Failed to initialize NVML: Driver/library version mismatch"),
+    ("[1. 2.]", "No devices were found"),
+    ("[1. 2.]", "zsh: command not found: nvidia-smi"),
+    ("[cuda(id=0)]", "[cpu(id=0)]"),
+    ("[GpuDevice(id=0)]", "[CpuDevice(id=0)]"),
+    ("device: cuda:0", "device: cpu"),
     ("[1. 2.]", "No GPU/TPU found, falling back to CPU."),
     ("NVIDIA-SMI 580.105.08 Driver Version: 580.105.08", "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."),
     ("[1. 2.]", "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."),
