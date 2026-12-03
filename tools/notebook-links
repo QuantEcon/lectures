@@ -22,12 +22,19 @@ path into the same path at the site's own address (``site.yml``'s ``url``):
 * a markdown link, ``[text](_static/x/notes.pdf)``.
 
 The site serves the file at that address: the HTML build copies
-``lectures/_static/`` into the site's ``_static/``. Nothing else changes: an
-absolute link, a link elsewhere, and code cells are left as they are, and
-the file is written back the way nbformat writes it (one-space indent,
-sorted keys), so a notebook with no such link is left byte for byte as it
-was. site-build.yml runs it before tools/stable-notebooks, whose cell ids
-then hash the rewritten source.
+``lectures/_static/`` into the site's ``_static/``. An absolute link, a link
+elsewhere and code cells are left as they are. A markdown cell is rewritten
+as text, so inline code or a code block in it that holds such a link is
+rewritten too (none does in the pool today). A notebook with nothing to
+rewrite is not written; one that is, is written the way nbformat writes it
+(one-space indent, sorted keys). site-build.yml runs it before
+tools/stable-notebooks, whose cell ids then hash the rewritten source.
+
+**A warning, for what it can't rewrite.** A relative ``_static/`` reference
+left in a markdown cell (a form not listed above, such as ``../_static/``),
+or in a code cell (promote's rule 7 makes a QuantEcon address in code
+relative too, and a notebook reading one fails in Colab), is reported as a
+``::warning::`` naming the notebook and the reference. The build goes on.
 
 Usage
 -----
@@ -90,6 +97,18 @@ def dumps(nb):
     return json.dumps(nb, indent=1, sort_keys=True, ensure_ascii=False)
 
 
+LEFT_OVER = re.compile(r"""(?<![\w/.:])(?:\.\.?/)*_static/[^\s"'<>)\]]+""")
+
+
+def left_over(nb):
+    """The relative _static/ references left in the notebook's cells, by kind."""
+    found = []
+    for cell in nb["cells"]:
+        for ref in LEFT_OVER.findall(source_text(cell)):
+            found.append((cell.get("cell_type", "?"), ref))
+    return found
+
+
 def rewrite(path, url):
     """Rewrite one notebook file; return whether its bytes changed."""
     try:
@@ -102,7 +121,11 @@ def rewrite(path, url):
         raise ValueError(f"{path}: not JSON ({e})") from None
     if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
         raise ValueError(f"{path}: not a notebook (no cells list)")
-    if not rewrite_notebook(nb, url):
+    changed = rewrite_notebook(nb, url)
+    for kind, ref in left_over(nb):
+        print(f"::warning::notebook-links: {path}: a relative link in a {kind} cell is left as it is, "
+              f"and won't reach the file in Colab or downloaded: {ref}")
+    if not changed:
         return False
     path.write_text(dumps(nb), encoding="utf-8")
     return True
@@ -131,10 +154,10 @@ def main(argv=None):
     except ValueError as e:
         print(f"notebook-links: {e}", file=sys.stderr)
         return 2
-    if not re.match(r"https?://[^/\s]+/", url):
+    url = url.rstrip("/") + "/"
+    if not re.match(r"https://[^/\s]+/\S*$", url):
         print(f"notebook-links: {url!r} is not a site's address (https://host/...)", file=sys.stderr)
         return 2
-    url = url.rstrip("/") + "/"
     read = changed = 0
     for root in args.dirs:
         if not root.is_dir():

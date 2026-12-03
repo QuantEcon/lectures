@@ -52,6 +52,10 @@ def sources(path):
     ('<a href="_static/x/notes.pdf">notes</a>', '<a href="https://python.quantecon.org/_static/x/notes.pdf">notes</a>'),
     ("<img src='./_static/x/fig.png'>", "<img src='https://python.quantecon.org/_static/x/fig.png'>"),
     ("[these notes](_static/x/notes.pdf)", "[these notes](https://python.quantecon.org/_static/x/notes.pdf)"),
+    ("[n](./_static/x/n.pdf)", "[n](https://python.quantecon.org/_static/x/n.pdf)"),
+    # brackets in a download link's text: only the address changes
+    ("<a href=_static/x/n.pdf download>notes [PDF]</a>",
+     "<a href=https://python.quantecon.org/_static/x/n.pdf download>notes [PDF]</a>"),
 ])
 def test_a_relative_link_to_the_sites_files_is_written_in_full(tmp_path, before, after):
     nb = write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", before)))
@@ -67,6 +71,9 @@ def test_a_relative_link_to_the_sites_files_is_written_in_full(tmp_path, before,
     '<a href="#section">here</a>',
     "[data](https://example.org/_static/data.csv)",
     "a path in prose: _static/x/notes.pdf",
+    '<a href="https://example.org/_static/x.pdf">x</a>',
+    '<img src="foo/_static/x.png">',
+    '<img xsrc="_static/x.png">',
 ])
 def test_anything_else_is_left_byte_for_byte(tmp_path, text):
     nb = write(tmp_path / "nbs" / "page.ipynb", None, raw=json.dumps(notebook(("markdown", text)), indent=2))
@@ -129,3 +136,34 @@ def test_a_file_that_is_not_a_notebook_exits_1(tmp_path):
     write(tmp_path / "nbs" / "bad.ipynb", None, raw="not json")
     res = run("--url", URL, tmp_path / "nbs")
     assert res.returncode == 1 and "::error::notebook-links:" in res.stderr
+
+
+def test_an_address_without_its_last_slash_is_given_one(tmp_path):
+    nb = write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", "[n](_static/x/n.pdf)")))
+    run("--url", "https://quantecon.github.io/lecture-dp", tmp_path / "nbs")
+    assert sources(nb) == ["[n](https://quantecon.github.io/lecture-dp/_static/x/n.pdf)"]
+
+
+def test_a_notebook_in_a_folder_is_rewritten_too(tmp_path):
+    nb = write(tmp_path / "nbs" / "sub" / "page.ipynb", notebook(("markdown", "[n](_static/x/n.pdf)")))
+    run("--url", URL, tmp_path / "nbs")
+    assert sources(nb) == ["[n](https://python.quantecon.org/_static/x/n.pdf)"]
+
+
+def test_what_it_cannot_rewrite_is_a_warning_and_the_build_goes_on(tmp_path):
+    write(tmp_path / "nbs" / "page.ipynb", notebook(
+        ("code", 'pd.read_csv("_static/x/data.csv")'),
+        ("markdown", "[n](../_static/x/n.pdf)"),
+        ("markdown", "[ok](_static/x/n.pdf) and [ok](https://python.quantecon.org/_static/x/n.pdf)")))
+    res = run("--url", URL, tmp_path / "nbs")
+    assert res.returncode == 0
+    warnings = [l for l in res.stdout.splitlines() if l.startswith("::warning::")]
+    assert len(warnings) == 2, res.stdout
+    assert "code cell" in warnings[0] and "_static/x/data.csv" in warnings[0]
+    assert "markdown cell" in warnings[1] and "../_static/x/n.pdf" in warnings[1]
+
+
+def test_a_clean_notebook_gives_no_warning(tmp_path):
+    write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", "[n](https://python.quantecon.org/_static/x/n.pdf)")))
+    res = run("--url", URL, tmp_path / "nbs")
+    assert "::warning::" not in res.stdout
