@@ -73,12 +73,20 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 # Prefixes the pool still accepts besides the series keys (tools/pool-check).
 OLD_PREFIXES = ("dynam", "pyprog", "tools")
-# What a change in each kind of source line can reach.
+# What a change in each kind of source line can reach. Front matter (the
+# kernel is compared on its own) and % comments reach none.
 CHECKS_BY_KIND = {
     "code-cell": ["code", "structure", "figures"],
     "code-block": ["code"],
     "prose": ["text", "links", "structure", "figures"],
+    "front-matter": [],
+    "comment": [],
 }
+# The notebook cells a change in each kind reaches (a static block is in a
+# markdown cell).
+CELLS_BY_KIND = {"code-cell": "code", "code-block": "markdown", "prose": "markdown"}
+# Directives whose body is code, not prose.
+CODE_DIRECTIVES = {"{code-block}", "{code}", "{sourcecode}", "{literalinclude}"}
 LABEL_DEFS = re.compile(r"^\(([^()\s]+)\)=\s*$|^\s*:(?:label|name):\s*(\S+)\s*$", re.M)
 DOC_LINK = re.compile(r"\{doc\}`(?:[^`<]*<)?([^`<>]+)>?`")
 DIRECTIVE = re.compile(r"^(`{3,}|~{3,})\{(solution|exercise)(?:-start)?\}")
@@ -95,7 +103,6 @@ def normalise(text: str, prefixes) -> str:
     text = re.sub(r"/?_static/lecture_specific/", "_static/", text)
     text = re.sub(r"/?_static/_shared/", "_static/", text)
     text = re.sub(r"(?<![\w/])/?_admonition/", "_static/_admonition/", text)
-    text = text.replace("_static/_static/", "_static/")
     alt = "|".join(re.escape(p) for p in prefixes)
     return re.sub(rf"([`<])(?:{alt}):", r"\1", text)
 
@@ -110,22 +117,36 @@ def doc_targets(text: str, prefixes):
 
 
 def regions(text: str):
-    """For each line, the kind of source it is: a code cell's, a static code
-    block's, or prose (a directive's body, such as a figure's or an
+    """For each line, the kind of source it is: the front matter, a code
+    cell's, a static code block's (``{code-block}`` and the like too), a %
+    comment, or prose (a directive's body, such as a figure's or an
     exercise's, is prose)."""
+    lines = text.splitlines()
     kinds, stack = [], []
-    for line in text.splitlines():
-        if stack and line.strip() == stack[-1][0]:
+    front = 0
+    if lines and lines[0].strip() == "---":
+        front = next((i + 1 for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
+    for i, line in enumerate(lines):
+        if i < front:
+            kinds.append("front-matter")
+            continue
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})\s*(\S*)", line)
+        if stack and m and not m.group(2) and m.group(1)[0] == stack[-1][0][0] \
+                and len(m.group(1)) >= len(stack[-1][0]):
+            # A closing fence: the same character, at least as long.
             kinds.append(stack[-1][1])
             stack.pop()
             continue
-        m = re.match(r"^(`{3,}|~{3,})\s*(\S*)", line)
         in_code = bool(stack) and stack[-1][1] != "prose"
-        if m and not in_code and (m.group(2) or not stack):
+        if m and not in_code and (m.group(2) or not stack or len(m.group(1)) < len(stack[-1][0])):
             info = m.group(2)
-            kind = "code-cell" if info == "{code-cell}" else "prose" if info.startswith("{") else "code-block"
+            kind = ("code-cell" if info == "{code-cell}" else "code-block" if info in CODE_DIRECTIVES
+                    else "prose" if info.startswith("{") else "code-block")
             stack.append((m.group(1), kind))
             kinds.append(kind)
+            continue
+        if not stack and line.lstrip().startswith("%"):
+            kinds.append("comment")
             continue
         kinds.append(stack[-1][1] if stack else "prose")
     return kinds
@@ -201,6 +222,18 @@ def toc_files(path: Path):
     return str(toc.get("root", "")).split("/")[-1].removesuffix(".md"), found, simple
 
 
+def addresses(key: str, root: Path):
+    """The site's own address (site.yml's url) and each series prefix's
+    (sites/<key>/_config.yml's intersphinx_mapping)."""
+    site = yaml.safe_load((root / "sites" / key / "site.yml").read_text(encoding="utf-8")) or {} \
+        if (root / "sites" / key / "site.yml").is_file() else {}
+    config = root / "sites" / key / "_config.yml"
+    mapping = ((((yaml.safe_load(config.read_text(encoding="utf-8")) or {}).get("sphinx") or {}).get("config")
+                or {}).get("intersphinx_mapping") or {}) if config.is_file() else {}
+    by_prefix = {p: (v[0] if isinstance(v, (list, tuple)) and v else v) for p, v in mapping.items()}
+    return site.get("url"), {p: u for p, u in by_prefix.items() if isinstance(u, str)}
+
+
 def pages(slug):
     return [f"{slug}.html", f"_notebooks/{slug}.ipynb"]
 
@@ -220,7 +253,8 @@ def entries(key: str, root: Path = ROOT, warn=lambda message: None):
     site_root, site_files, site_simple = toc_files(site_toc)
     _, series_files, series_simple = toc_files(series_toc)
     own = {p.stem for p in (root / "sites" / key).glob("*.md")}
-    out, lost_labels, auto_labels = [], set(), []
+    site_url, prefix_urls = addresses(key, root)
+    out, lost_labels, auto_labels, lagging = [], set(), [], []
 
     for slug in site_files:
         if slug in own:
@@ -232,38 +266,58 @@ def entries(key: str, root: Path = ROOT, warn=lambda message: None):
         if a == b:
             continue
         na, nb = normalise(a, prefixes), normalise(b, prefixes)
-        if na != nb:
-            kinds = changed_kinds(na, nb)
-            checks = [c for c in ["text", "code", "structure", "links", "figures"]
-                      if any(c in CHECKS_BY_KIND[k] for k in kinds)]
-            kernels_differ = kernelspec(a) != kernelspec(b)
-            out.append({
-                "reason": f"{key}'s copy of {slug} lags the pool's, its home series' current copy, in its "
-                          f"{', '.join(sorted(kinds))}: {key} republishes the lecture as it stood when it "
-                          "copied it.",
-                "checks": checks + (["notebooks"] if kernels_differ else []),
-                "pages": pages(slug)[:1] if not kernels_differ else pages(slug),
-            })
-            if not kernels_differ:
+        # Front matter and comments reach no check (the kernel is compared below).
+        kinds = {k for k in (changed_kinds(na, nb) if na.splitlines() != nb.splitlines() else set())
+                 if CHECKS_BY_KIND[k]}
+        checks = [c for c in ["text", "code", "links", "figures"] if any(c in CHECKS_BY_KIND[k] for k in kinds)]
+        cells = sorted({CELLS_BY_KIND[k] for k in kinds if k in CELLS_BY_KIND})
+        if kinds:
+            lagging.append(slug)
+            what = ", ".join(sorted(kinds))
+            reason = (f"{key}'s copy of {slug} lags the pool's, its home series' current copy, in its {what}: "
+                      f"{key} republishes the lecture as it stood when it copied it.")
+            if checks:
+                out.append({"reason": reason, "checks": checks, "pages": pages(slug)[:1]})
+            if "prose" in kinds:
+                out.append({"reason": reason, "checks": ["structure"], "pages": pages(slug)[:1]})
+            elif "code-cell" in kinds:
+                # A code cell's change reaches the outputs, maths and tables it
+                # makes, not the page's exercises or admonitions.
+                out.append({"reason": reason, "checks": ["structure"], "pages": pages(slug)[:1],
+                            "lines": r"^(?:cell_output|math|table):"})
+            if cells and kernelspec(a) == kernelspec(b):
                 out.append({
-                    "reason": f"{slug}'s notebook follows its lagging copy; its kernel does not.",
+                    "reason": f"{slug}'s notebook follows its lagging copy, in its {' and '.join(cells)} cells.",
                     "checks": ["notebooks"],
                     "pages": pages(slug)[1:],
-                    "lines": r"^(?!\[kernelspec\])",
+                    "lines": f"^\\[(?:{'|'.join(cells)})\\]",
                 })
             lost_labels |= labels(a) - labels(b)
             ua, ub = unlabelled(a), unlabelled(b)
             auto_labels += [f"{re.escape(slug.lower())}-{kind}-\\d+" for kind in ua if ua[kind] != ub[kind]]
-        moved_prefix = {t for _, t in doc_targets(a, prefixes) ^ doc_targets(b, prefixes)}
-        if moved_prefix:
+        if kernelspec(a) != kernelspec(b):
+            out.append({"reason": f"{key}'s copy of {slug} declares another kernel than the pool's, so its "
+                                  "notebook differs throughout.",
+                        "checks": ["notebooks"], "pages": pages(slug)[1:]})
+        # A link whose series prefix differs and that one side resolves within
+        # the site: it goes to the site's own page in one build and the
+        # prefix's site in the other. (Where neither side resolves within the
+        # site, both go to the same home site, and the links agree.)
+        moved = {}
+        for prefix, target in doc_targets(a, prefixes) ^ doc_targets(b, prefixes):
+            if target in site_files and prefix:
+                moved.setdefault(target, set()).add(prefix)
+        for target, its_prefixes in sorted(moved.items()):
+            hosts = ["^"] + [re.escape(u) for u in [site_url] + [prefix_urls.get(p) for p in sorted(its_prefixes)] if u]
             out.append({
-                "reason": f"{slug} links {', '.join(sorted(moved_prefix))} with a series prefix in one copy "
-                          "and not the other, so the link's site differs; it must still name the same lecture.",
+                "reason": f"{slug} links {target} with a series prefix in one copy ({', '.join(sorted(its_prefixes))}) "
+                          "and not the other, so one build links the site's own page and the other the prefix's "
+                          "site; the link must still name the same lecture at one of those two addresses.",
                 "checks": ["links", "notebooks"],
                 "pages": pages(slug),
-                # site-compare sets a match aside as `~`: a link with no address
-                # (the series' own page) matches at its start.
-                "normalise": f"(?:^|https?://[^\\s)\\]\"'<>]*/)(?=(?:{alternation(moved_prefix)})\\.html)",
+                # site-compare sets a match aside as `~`: the site's own page,
+                # linked with no address, matches at the start of the link.
+                "normalise": f"(?:{'|'.join(hosts)})(?={re.escape(target)}\\.html)",
             })
     if lost_labels or auto_labels:
         alts = [alternation(lost_labels)] if lost_labels else []
@@ -302,7 +356,7 @@ def entries(key: str, root: Path = ROOT, warn=lambda message: None):
                 "pages": [f"_notebooks/{site_root}.ipynb"],
                 "lines": r"^\[markdown\] # .* - \[",
             })
-    if added or removed or lost_labels or out:
+    if added or removed or lagging:
         out.append({
             "reason": "The general index lists the sources' index entries, some of them titled after a "
                       "lecture, which follow the copies.",

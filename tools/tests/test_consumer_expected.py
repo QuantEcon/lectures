@@ -51,6 +51,10 @@ def repo(tmp_path, series=("a", "b", "c"), site=("a", "b", "c"), pool=None, copi
     (tmp_path / "sites" / "dp").mkdir(parents=True)
     (tmp_path / "sites" / "dp" / "_toc.yml").write_text(toc(*site, numbered=numbered))
     (tmp_path / "sites" / "dp" / "intro.md").write_text("# Intro\n")
+    (tmp_path / "sites" / "dp" / "site.yml").write_text("url: https://quantecon.github.io/lecture-dp/\n")
+    (tmp_path / "sites" / "dp" / "_config.yml").write_text(yaml.safe_dump({"sphinx": {"config": {
+        "intersphinx_mapping": {"intro": ["https://intro.quantecon.org/", None],
+                                "intermediate": ["https://python.quantecon.org/", None]}}}}))
     mirror = tmp_path / "mirror" / "dp" / "lectures"
     mirror.mkdir(parents=True)
     (mirror / "_toc.yml").write_text(toc(*series, numbered=numbered))
@@ -70,52 +74,87 @@ def test_identical_copies_and_contents_need_no_entry(tmp_path):
     assert CE.entries("dp", repo(tmp_path)) == []
 
 
-def test_a_difference_only_in_the_pools_asset_layout_is_no_lag(tmp_path):
-    root = repo(tmp_path, copies={"b": lecture("b", "```{figure} /_static/lecture_specific/b/fig.png\n```\n"
-                                               "```{include} _admonition/gpu.md\n```\n")},
-                pool={"b": lecture("b", "```{figure} _static/b/fig.png\n```\n```{include} _static/_admonition/gpu.md\n```\n")})
+@pytest.mark.parametrize("series, pool", [
+    # the forms the pool really uses (ifp_discrete, amss, short_path)
+    ("```{include} _admonition/gpu.md\n```\n", "```{include} _static/_shared/_admonition/gpu.md\n```\n"),
+    (":load: _static/lecture_specific/opt_tax_recur/crra.py\n", ":load: _static/_shared/opt_tax_recur/crra.py\n"),
+    ("```{figure} /_static/lecture_specific/b/fig.png\n```\n", "```{figure} _static/b/fig.png\n```\n"),
+    # a front matter or comment change, and line endings, reach no check
+    ("---\njupytext_version: 1.0\n---\n", "---\njupytext_version: 1.1\n---\n"),
+    ("% old note\n", "% new note\n"),
+    ("Text.\n", "Text.\r\n"),
+])
+def test_a_difference_the_monorepo_makes_or_no_build_shows_is_no_lag(tmp_path, series, pool):
+    root = repo(tmp_path, copies={"b": series + lecture("b")}, pool={"b": pool + lecture("b")})
     assert CE.entries("dp", root) == []
 
 
-def test_a_difference_only_in_a_cross_references_prefix_sets_the_links_site_aside(tmp_path):
-    root = repo(tmp_path, copies={"b": lecture("b", "See {doc}`the lecture <short_path>`.\n")},
-                pool={"b": lecture("b", "See {doc}`the lecture <intro:short_path>`.\n")})
+def test_an_unknown_prefix_is_not_set_aside():
+    prefixes = ("intro", "intermediate")
+    assert CE.normalise("{doc}`x <foo:bar>`", prefixes) == "{doc}`x <foo:bar>`"
+    assert CE.normalise("{doc}`x <intro:bar>`", prefixes) == "{doc}`x <bar>`"
+
+
+def test_a_prefix_on_a_link_the_site_carries_sets_aside_its_two_addresses_only(tmp_path):
+    # dp's copy links c, which the site carries; the pool's links intro:c.
+    root = repo(tmp_path, copies={"b": lecture("b", "See {doc}`the lecture <c>`.\n")},
+                pool={"b": lecture("b", "See {doc}`the lecture <intro:c>`.\n")})
     found = CE.entries("dp", root)
-    [entry] = found[:1]
+    [entry] = found
     assert "series prefix" in entry["reason"] and entry["checks"] == ["links", "notebooks"]
     assert entry["pages"] == ["b.html", "_notebooks/b.ipynb"]
     n = re.compile(entry["normalise"])
-    seen = {n.sub("~", s) for s in ("short_path.html", "https://intro.quantecon.org/short_path.html",
-                                    "https://quantecon.github.io/lecture-dp/short_path.html")}
-    assert seen == {"~short_path.html"}
+    seen = {n.sub("~", s) for s in ("c.html", "https://intro.quantecon.org/c.html",
+                                    "https://quantecon.github.io/lecture-dp/c.html")}
+    assert seen == {"~c.html"}
+    # the wrong series, or another lecture, is still a difference
+    assert n.sub("~", "https://python.quantecon.org/c.html") == "https://python.quantecon.org/c.html"
     assert n.sub("~", "https://intro.quantecon.org/other.html") == "https://intro.quantecon.org/other.html"
-    assert not by_reason(found, "lags")
 
 
-@pytest.mark.parametrize("change, checks", [
-    ("```{code-cell} ipython3\nx = 2\n```\n", ["code", "structure", "figures"]),
-    ("Other prose.\n", ["text", "structure", "links", "figures"]),
-    ("```python\nstatic = 2\n```\n", ["code"]),
+def test_a_prefix_on_a_link_the_site_doesnt_carry_needs_no_entry(tmp_path):
+    # Both builds send it to the same home site.
+    root = repo(tmp_path, copies={"b": lecture("b", "See {doc}`x <intermediate:elsewhere>`.\n")},
+                pool={"b": lecture("b", "See {doc}`x <elsewhere>`.\n")})
+    assert CE.entries("dp", root) == []
+
+
+@pytest.mark.parametrize("change, checks, structure, cells", [
+    ("```{code-cell} ipython3\nx = 2\n```\n", ["code", "figures"], "cell_output", "code"),
+    ("Other prose.\n", ["text", "links", "figures"], "all", "markdown"),
+    ("```python\nstatic = 2\n```\n", ["code"], None, "markdown"),
+    ("```{code-block} python\nstatic = 2\n```\n", ["code"], None, "markdown"),
 ])
-def test_a_lagging_copy_is_covered_on_the_checks_its_change_reaches(tmp_path, change, checks):
+def test_a_lagging_copy_is_covered_on_the_checks_its_change_reaches(tmp_path, change, checks, structure, cells):
     root = repo(tmp_path, copies={"b": lecture("b", "Text.\n" + change.replace("2", "1").replace("Other", "Old"))},
                 pool={"b": lecture("b", "Text.\n" + change)})
     found = CE.entries("dp", root)
-    [entry] = by_reason(found, "lags")
-    assert sorted(entry["checks"]) == sorted(checks) and entry["pages"] == ["b.html"]
-    for blocking in ("warnings", "inventory", "targets", "canonical", "redirects", "source-link", "launch-links"):
-        assert blocking not in entry["checks"]
-    [nb] = by_reason(found, "kernel does not")
+    lag = by_reason(found, "lags")
+    [main] = [e for e in lag if e["checks"] != ["structure"] and e["checks"] != ["notebooks"]]
+    assert sorted(main["checks"]) == sorted(checks) and main["pages"] == ["b.html"]
+    for entry in found:
+        for blocking in ("warnings", "inventory", "targets", "canonical", "redirects", "source-link", "launch-links"):
+            assert blocking not in entry["checks"]
+    shape = [e for e in lag if e["checks"] == ["structure"]]
+    if structure is None:
+        assert not shape
+    elif structure == "all":
+        assert shape == [{"reason": shape[0]["reason"], "checks": ["structure"], "pages": ["b.html"]}]
+    else:
+        assert re.search(shape[0]["lines"], "cell_output: 1 -> 2") and not re.search(shape[0]["lines"], "dropdown: 1 -> 0")
+    [nb] = by_reason(found, "notebook follows")
     assert nb["pages"] == ["_notebooks/b.ipynb"]
-    assert not re.search(nb["lines"], "[kernelspec] python3 python3") and re.search(nb["lines"], "[code] x = 1")
+    assert not re.search(nb["lines"], "[kernelspec] python3 python3")
+    assert bool(re.search(nb["lines"], "[code] x = 1")) == (cells == "code")
+    assert bool(re.search(nb["lines"], "[markdown] Some prose.")) == (cells == "markdown")
 
 
 def test_a_kernel_the_copies_declare_differently_is_covered(tmp_path):
     front = "---\nkernelspec:\n  name: {}\n---\n"
     root = repo(tmp_path, copies={"b": front.format("python3") + lecture("b", "Old.\n")},
                 pool={"b": front.format("julia") + lecture("b", "New.\n")})
-    [entry] = by_reason(CE.entries("dp", root), "lags")
-    assert "notebooks" in entry["checks"] and entry["pages"] == ["b.html", "_notebooks/b.ipynb"]
+    [nb] = by_reason(CE.entries("dp", root), "another kernel")
+    assert nb["checks"] == ["notebooks"] and nb["pages"] == ["_notebooks/b.ipynb"] and "lines" not in nb
 
 
 def test_only_the_labels_the_lagging_copy_alone_defines_are_expected(tmp_path):
@@ -126,7 +165,7 @@ def test_only_the_labels_the_lagging_copy_alone_defines_are_expected(tmp_path):
     assert pattern.search("std:label a.b") and pattern.search("std:label amss_foc;a")
     assert pattern.search("std:label b-solution-1") and pattern.search("std:label b-solution-12")
     for kept in ("std:label sec-b", "std:label axb", "std:label b-solutionx-1", "std:label bb-solution-1",
-                 "std:label a.b.c", "std:label x a.b"):
+                 "std:label a.b.c", "std:label x a.b", "std:label b-solution-x"):
         assert not pattern.search(kept), kept
 
 
@@ -163,6 +202,7 @@ def test_an_added_lecture_moves_the_chapters_after_it(tmp_path):
     r = re.compile(refs["normalise"])
     assert r.sub("~", "see (3.2) and (4.1)") == "see (~.2) and (~.1)"
     assert r.sub("~", "(1.2)") == "(1.2)" and r.sub("~", "a 3.2 value") == "a 3.2 value"
+    assert r.sub("~", "3.2)") == "3.2)"
 
 
 def test_a_lecture_the_site_drops_is_in_the_inventory_too(tmp_path):
@@ -176,6 +216,34 @@ def test_the_sites_own_pages_are_left_alone(tmp_path):
     (root / "lectures" / "intro.md").write_text("# Pool's\n")
     (root / "mirror" / "dp" / "lectures" / "intro.md").write_text("# Series'\n")
     assert CE.entries("dp", root) == []
+
+
+def test_a_toc_with_sections_gets_no_numbering(tmp_path):
+    root = repo(tmp_path, series=("a", "b"), site=("a", "new", "b"))
+    toc_data = yaml.safe_load((root / "sites" / "dp" / "_toc.yml").read_text())
+    toc_data["parts"][0]["chapters"][0]["sections"] = [{"file": "a_part"}]
+    (root / "sites" / "dp" / "_toc.yml").write_text(yaml.safe_dump(toc_data))
+    warnings = []
+    found = CE.entries("dp", root, warn=warnings.append)
+    assert not by_reason(found, "is chapter") and warnings
+
+
+def test_the_header_names_the_pin(tmp_path):
+    root = repo(tmp_path)
+    (root / "sync" / "state.yml").write_text("dp:\n  sha: abc123\n")
+    assert CE.provenance("dp", root) == ("unknown", "abc123")
+
+
+@pytest.mark.parametrize("text, kinds", [
+    ("---\na: 1\n---\nProse.", ["front-matter"] * 3 + ["prose"]),
+    ("% note\nProse.", ["comment", "prose"]),
+    ("```{code-cell} ipython3\nx\n````\nAfter.", ["code-cell"] * 3 + ["prose"]),
+    ("````{exercise}\n```python\nz\n```\n````", ["prose", "code-block", "code-block", "code-block", "prose"]),
+    ("```{literalinclude} f.py\n```", ["code-block", "code-block"]),
+    ("  ```python\n  x\n  ```", ["code-block"] * 3),
+])
+def test_regions(text, kinds):
+    assert CE.regions(text) == kinds
 
 
 def test_a_toc_that_isnt_numbered_throughout_gets_no_numbering(tmp_path):
