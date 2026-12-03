@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.9"
-# dependencies = ["pyyaml"]
+# requires-python = ">=3.10"
+# dependencies = ["pyyaml", "pypdf==7.2.0"]
 # ///
 """tools/site-compare — compare a site the monorepo built with a series' own build.
 
@@ -65,7 +65,25 @@ structure, notebook or file difference not on a list. The checks:
                  is reported;
 ``notebooks``    each notebook's kernel, and its cells: markdown by text,
                  code line by line with indentation; ids and other metadata
-                 set aside (the monorepo's ids are content hashes, #149).
+                 set aside (the monorepo's ids are content hashes, #149);
+``pdf``          the PDF book (``_pdf/*.pdf``): its outline's parts and
+                 lectures in order (a section lost, added, typeset twice or
+                 moved blocks; a book with no outline is one section), and
+                 each section's text by its letters alone, any script's
+                 (digits, spacing, line breaks and hyphenation set aside; a
+                 chunk moved by a page break is not a change), less each
+                 page's running header and footer, code blocks' continuation
+                 notes, timings, memory addresses, environment paths, and
+                 every line of the lecture's executed output on its HTML
+                 pages that isn't in their prose (outputs are reported, not
+                 blocking). A section's difference is on page
+                 ``_pdf/<book>.pdf#<slug>``, the lecture its title names, so it
+                 can be lag; the page count is reported. The title page and
+                 contents, before the first section, aren't read;
+``gpu``          with ``--gpu`` (a site that builds on a GPU): a page whose
+                 outputs show a CPU fallback (JAX's "falling back to cpu", a
+                 failed ``nvidia-smi``), or whose reference outputs show the GPU
+                 and its own none. Never lag.
 
 An expected-list file is a YAML list of entries::
 
@@ -84,7 +102,7 @@ An entry with neither ``lines`` nor ``normalise`` covers the whole difference.
 Usage
 -----
     python tools/site-compare REFERENCE CANDIDATE --site KEY [--expected FILE ...]
-        [--lag SLUG,SLUG] [--out DIR]
+        [--lag SLUG,SLUG] [--gpu] [--out DIR]
 
 REFERENCE and CANDIDATE are the two builds' HTML folders. Writes
 ``report.json`` and ``report.md`` to ``--out`` (default ``site-compare-<KEY>``)
@@ -113,13 +131,20 @@ try:
     import yaml
 except ImportError:  # run without its dependency: a failure, not a finding
     yaml = None
+try:
+    import pypdf
+except ImportError:  # needed only when both builds have a PDF book
+    pypdf = None
+else:
+    import logging
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 CHECKS = ("inventory", "text", "code", "structure", "links", "canonical", "targets", "launch-links", "source-link",
-          "redirects", "warnings", "figures", "figure-bytes", "outputs", "labels", "notebooks")
+          "redirects", "warnings", "figures", "figure-bytes", "outputs", "labels", "notebooks", "pdf", "gpu")
 # Never blocking: two of a series' own builds differ here.
 REPORTED = {"outputs", "figure-bytes"}
 # Never lag: these block whatever moved upstream.
-NEVER_LAG = {"warnings", "inventory", "targets", "canonical"}
+NEVER_LAG = {"warnings", "inventory", "targets", "canonical", "gpu"}
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 KINDS = {"exercise", "solution", "proof", "theorem", "lemma", "definition", "corollary", "proposition",
@@ -129,16 +154,51 @@ KINDS = {"exercise", "solution", "proof", "theorem", "lemma", "definition", "cor
 # ids for unlabelled equations), long hex hashes and cache-busting strings.
 BUILD_IDS = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{16,}\b|\?v=[0-9a-f]+")
 # In outputs, dates and durations change from run to run too.
-OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?\b|"
+OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?\b|"
                           r"\b\d+(\.\d+)? ?(s|sec|seconds|ms|µs|us|ns|min)\b")
 # In a warning's message, also every number, memory address, temporary path
 # and time of day: a run's values are reported, not blocking (the owner's rule).
 # A whole number only, where one starts: digits inside a name (float64, log10,
 # h5py, utf-8, 2D) are part of the message, and so is a version (1.10.0), kept
 # whole. A full stop may follow (a value that ends a sentence), and so may a
-# size or factor unit (512MB, 2.5x), which goes with the number.
-WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|0x[0-9a-fA-F]+|(?:/tmp|/var/folders|/private/var)/\S+|"
-                        r"(?<![\w.])(?<!\w-)[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?(?:[KMGTP]i?B|B|x)?(?!\w|\.\d)")
+# size, factor, frequency, time or rate unit (512MB, 2.5x, 3GHz, 1.2h, it/s),
+# which goes with the number. An address starts a token, and a size
+# (1000x800) is two values, which may end a sentence too.
+WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|(?<![\w.])0x[0-9a-fA-F]+|(?<![\w.])\d+x\d+(?!\w|\.\d)|"
+                        r"(?:/tmp|/var/folders|/private/var)/\S+|"
+                        r"(?<![\w.])(?<!\w-)[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
+                        r"(?:[kKMGTP]i?B|B|x|[kMG]?Hz|[KMG]|h|min|ms|[µμu]s|ns|s|it/s)?(?!\w|\.\d)")
+# A CPU fallback on a GPU site: what JAX and nvidia-smi print without a GPU.
+FALLBACK = re.compile(r"falling back to cpu|no gpu/tpu found|cuda-enabled jaxlib is not installed|"
+                      r"unable to initiali[sz]e backend '(?:cuda|gpu|rocm)'|cuda backend failed to initiali[sz]e|"
+                      r"failed to initiali[sz]e nvml|nvidia-smi has failed|nvidia-smi: (?:command )?not found|"
+                      r"command not found: nvidia-smi|no devices were found", re.I)
+# What a page's outputs show when it ran on the GPU (JAX's device, new and
+# old, nvidia-smi's table, and "JAX backend: gpu", which back_prop and the
+# status pages print).
+GPU_MARKER = re.compile(r"CudaDevice\(|GpuDevice\(|\b(?:cuda|gpu)\(id=\d|\bcuda:\d|NVIDIA-SMI \d|JAX backend: gpu\b")
+# In the PDF, as pypdf reads it (spaces often lost): a page's running footer,
+# its last line, "82 Chapter5. Title" on an even page, "5.9. Section 83" on an
+# odd one (the header, the book's title, is found per book); a code block's
+# continuation notes; and an executed cell's timings and memory addresses.
+PDF_FOOTER = re.compile(r"^\s*\d+\s*Chapter\s*\d+\.|^\s*\d+(?:\.\d+)+\.?\s.*\s\d+\s*$")
+# The same footer glued onto the page's last line of text, as pypdf can give
+# it ("init).block_until_ready()46 Chapter4. Title"): only straight after a
+# character that is neither a space nor a digit, so prose ending in a number
+# is still prose.
+PDF_GLUED_FOOTER = re.compile(r"(?<=[^\s\d])(?:\d+\s*Chapter\s*\d+\.\s*\S.*|\d+(?:\.\d+)+\.\s*\S.*\s\d+\s*)$")
+PDF_CONTINUED = {"continuesonnextpage", "continuedfrompreviouspage"}
+PDF_TIMING = re.compile(r"^\s*(?:CPU\s*times|Wall\s*time)\s*:|\d\s*(?:it/s|s/it)\b")
+# A line that is a date and time and nothing else, as nvidia-smi's first line
+# is ("Mon Nov 9 03:15:37 2026"): too few letters for the output rule.
+PDF_DATE = re.compile(r"^\s*(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+                      r"\s*\d{1,2}\s*\d{1,2}:\d\d(?::\d\d)?\s*\d{4}\s*$")
+# An address goes wherever it starts, since pypdf glues words to it
+# ("at0x7f3a2b"), except straight after a digit, where "0x800" is the end
+# of a size (1000x800) and its x is text; an address glued to a number
+# still goes when it is a full one, 8 hex digits or more.
+PDF_ADDRESS = re.compile(r"0x[0-9a-fA-F]{8,}|(?<!\d)0x[0-9a-fA-F]+")
+ENV_PATH = re.compile(r"(?:/home/runner|/opt/conda|/usr/share/miniconda|/__w)\S*")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
@@ -163,6 +223,7 @@ class Page(HTMLParser):
         self.refresh = None
         self.script_target = None
         self.canonical = None
+        self.h1 = ""
 
     def flags(self):
         f = set()
@@ -175,6 +236,8 @@ class Page(HTMLParser):
                 f.add("output")
             if tag == "pre":
                 f.add("pre")
+            if tag == "h1":
+                f.add("h1")
             if attrs.get("role") == "main" or tag in ("main", "article"):
                 f.add("main")
         return f
@@ -229,6 +292,8 @@ class Page(HTMLParser):
             if m and self.script_target is None and re.search(r"location\.(?:replace|assign)\(\s*target\b|location(?:\.href)?\s*=\s*target\b", data):
                 self.script_target = m.group(1)
             return
+        if "h1" in f and "main" in f:
+            self.h1 += data
         if "output" in f:
             if self.output_blocks:
                 self.output_blocks[-1] += data
@@ -319,6 +384,15 @@ def site_base(canonical, page_rel):
     return (host_of(parts), path.rsplit("/", 1)[0] + "/")
 
 
+def netloc(href):
+    """A link's host part, or "" when it has none; a malformed address
+    (``http://[``) has none either, and names no file of the build."""
+    try:
+        return urlsplit(href).netloc
+    except ValueError:
+        return ""
+
+
 def host_of(parts):
     """A URL's host, lower case, without its scheme's default port."""
     host = parts.netloc.lower()
@@ -399,6 +473,116 @@ def notebook_lines(path: Path):
     return out
 
 
+def letters(text: str) -> str:
+    """Only a text's letters, any script's (maths italic and Greek included):
+    what a PDF's extracted text and a page's keep alike, whatever the
+    spacing, line breaks and digits."""
+    return "".join(ch for ch in text if ch.isalpha())
+
+
+def title_key(title: str) -> str:
+    """A section's or page's title as a key: its letters and digits, so
+    "Part 1" and "Part 2" stay apart."""
+    return "".join(ch for ch in title if ch.isalnum()).lower()
+
+
+def pdf_book(path: Path):
+    """A PDF book's outline sections (its top two levels: parts and
+    lectures) in order, each as (key, title, text lines), and its page count.
+    A title that comes again is keyed by its occurrence ("…#2"), so a section
+    typeset twice shows. A book with no outline is one section. The pages
+    before the first section (the title page and contents) aren't read."""
+    if pypdf is None:
+        raise RuntimeError("the pdf check needs pypdf: run tools/site-compare with uv")
+    reader = pypdf.PdfReader(str(path))
+    items = []
+
+    def walk(nodes, depth):
+        for node in nodes:
+            if isinstance(node, list):
+                if depth < 1:
+                    walk(node, depth + 1)
+            else:
+                items.append((str(node.title), reader.get_destination_page_number(node)))
+    walk(reader.outline, 0)
+    pages = [(p.extract_text() or "").splitlines() for p in reader.pages]
+    if not items:
+        items = [("(the whole book)", 0)]
+    # The running header is the first line most pages share.
+    firsts = Counter(letters(p[0]) for p in pages if p)
+    header = firsts.most_common(1)[0][0] if firsts and firsts.most_common(1)[0][1] > len(pages) // 2 else None
+    sections, seen = [], Counter()
+    for i, (title, start) in enumerate(items):
+        end = items[i + 1][1] if i + 1 < len(items) else len(pages)
+        lines = []
+        for page in pages[start:max(start + 1, end)]:
+            body = page[1:] if page and header is not None and letters(page[0]) == header else page
+            if body and PDF_FOOTER.match(body[-1]):
+                body = body[:-1]
+            elif body:
+                body = body[:-1] + [PDF_GLUED_FOOTER.sub("", body[-1])]
+            for line in body:
+                if PDF_TIMING.search(line) or PDF_DATE.match(line):
+                    continue
+                kept = letters(PDF_ADDRESS.sub("", ENV_PATH.sub("", line)))
+                if kept and kept not in PDF_CONTINUED:
+                    lines.append(kept)
+        key = title_key(title)
+        seen[key] += 1
+        sections.append((key if seen[key] == 1 else f"{key}#{seen[key]}", title, lines))
+    return sections, len(pages)
+
+
+def section_changes(x, y, outputs=(), prose=""):
+    """What differs between two sections' lines, less layout (the same
+    letters, broken differently), a chunk moved (deleted in one place and
+    inserted in another, each pair once: a page break, a float) and executed
+    output (a line found in the lecture's outputs on its HTML pages and not
+    in their prose). Output lines are set aside before the lines are
+    aligned, so one can't anchor the alignment and split the same prose
+    into a change."""
+    if "".join(x) == "".join(y):
+        return []
+
+    def output(line):
+        return len(line) >= 8 and line not in prose and any(line in o for o in outputs)
+    x = [line for line in x if not output(line)]
+    y = [line for line in y if not output(line)]
+    if "".join(x) == "".join(y):
+        return []
+    ops = [o for o in difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes() if o[0] != "equal"]
+    # A chunk deleted in one place and inserted in another moved: each pair once.
+    deleted = Counter("".join(x[i1:i2]) for _, i1, i2, j1, j2 in ops if i2 > i1 and j2 == j1)
+    inserted = Counter("".join(y[j1:j2]) for _, i1, i2, j1, j2 in ops if j2 > j1 and i2 == i1)
+    moved = deleted & inserted
+    taken_deleted, taken_inserted = Counter(), Counter()
+    out = []
+    for _, i1, i2, j1, j2 in ops:
+        a, b = "".join(x[i1:i2]), "".join(y[j1:j2])
+        if a and not b and taken_deleted[a] < moved[a]:
+            taken_deleted[a] += 1
+            continue
+        if b and not a and taken_inserted[b] < moved[b]:
+            taken_inserted[b] += 1
+            continue
+        if a != b:
+            out += (["-" + a[:200]] if a else []) + (["+" + b[:200]] if b else [])
+    return out
+
+
+def fallback(page: "Page", reference: "Page"):
+    """The signs that a page ran on the CPU on a GPU site."""
+    out = []
+    for block in page.output_blocks:
+        for line in block.splitlines():
+            if FALLBACK.search(line):
+                out.append("fell back to the CPU: " + WARN_NOISE.sub("#", re.sub(r"\s+", " ", line).strip())[:160])
+    shown = sum(len(GPU_MARKER.findall(b)) for b in reference.output_blocks)
+    if shown and not any(GPU_MARKER.search(b) for b in page.output_blocks):
+        out.append(f"the reference's outputs show the GPU ({shown} time(s)), the candidate's don't")
+    return list(dict.fromkeys(out))
+
+
 class Entry:
     def __init__(self, raw: dict, origin: str):
         if not isinstance(raw, dict) or not raw.get("reason") or not raw.get("checks"):
@@ -428,10 +612,12 @@ def load_expected(paths):
     return entries
 
 
-def compare(ref: Path, cand: Path, entries=()):
+def compare(ref: Path, cand: Path, entries=(), gpu=False):
     """Every difference between the two builds, unclassified. An entry's
-    ``normalise`` pattern is set aside, on its pages and checks, first."""
+    ``normalise`` pattern is set aside, on its pages and checks, first.
+    ``gpu``: the site builds on a GPU, so a CPU fallback blocks."""
     diffs = []
+    titles, outputs, prose_of = {}, {}, {}
     normalisers = [e for e in entries if e.normalise is not None]
 
     def add(page, check, lines, never_blocks=False):
@@ -455,6 +641,18 @@ def compare(ref: Path, cand: Path, entries=()):
 
     for rel in sorted(r for r in fa & fb if r.endswith(".html") and not ignored(r)):
         x, y = parse(ref / rel), parse(cand / rel)
+        slug = slug_of(rel)
+        if slug:
+            # For the PDF: a lecture by its title, its executed output and its prose.
+            for p in (x, y):
+                # The page's h1 starts with its chapter number ("7. "), which the outline's titles lack.
+                key = title_key(re.sub(r"^\s*\d+(?:\.\d+)*\.?\s*", "", p.h1))
+                if key:
+                    titles.setdefault(key, slug)
+            outputs[slug] = [letters(b) for b in x.output_blocks + y.output_blocks]
+            prose_of[slug] = letters(" ".join(x.text + y.text))
+        if gpu:
+            add(rel, "gpu", n(rel, "gpu", fallback(y, x)))
         if x.refresh or y.refresh or x.script_target or y.script_target:
             add(rel, "redirects", multiset_diff(n(rel, "redirects", [x.refresh or "", x.script_target or ""]),
                                                 n(rel, "redirects", [y.refresh or "", y.script_target or ""])))
@@ -493,7 +691,7 @@ def compare(ref: Path, cand: Path, entries=()):
         missing = []
         for s in fig_b:
             # A figure at an absolute address is targets' to compare.
-            t = None if urlsplit(s).netloc else resolve(rel, s, base)
+            t = None if netloc(s) else resolve(rel, s, base)
             if t and not (cand / t).is_file():
                 missing.append(f"-{s}")
         add(rel, "figures", missing)
@@ -537,12 +735,29 @@ def compare(ref: Path, cand: Path, entries=()):
                 urls = re.findall(r"https?://[^\s)\]\"'<>\\]+", text)
                 return {t for u in urls if (t := resolve("", u, nb_base)) and not (root / t).is_file()}
             add(rel, "targets", [f"+broken: {t}" for t in sorted(named(cand) - named(ref))])
+
+    for rel in sorted(r for r in fa & fb if r.startswith("_pdf/") and r.endswith(".pdf")):
+        (sa, pa), (sb, pb) = pdf_book(ref / rel), pdf_book(cand / rel)
+        if pa != pb:
+            add(rel, "pdf", [f"pages: {pa} -> {pb}"], never_blocks=True)
+        # The outline in order: a section lost, added, typed twice or moved.
+        add(rel, "pdf", [l[0] + "section: " + l[1:] for l in
+                         changed_lines(n(rel, "pdf", [t for _, t, _ in sa]), n(rel, "pdf", [t for _, t, _ in sb]))])
+        ref_sections = {k: lines for k, _, lines in sa}
+        for k, title, lines in sb:
+            if k in ref_sections:
+                slug = titles.get(k.split("#")[0]) or k.split("#")[0]
+                page = f"{rel}#{slug}"
+                add(page, "pdf", section_changes(n(page, "pdf", ref_sections[k]), n(page, "pdf", lines),
+                                                 outputs.get(slug, ()), prose_of.get(slug, "")))
     return diffs
 
 
 def slug_of(page: str):
     """The lecture a page or notebook is of: a top-level page or a notebook
-    under _notebooks/, by its file name."""
+    under _notebooks/, by its file name; a PDF section, by what follows #."""
+    if "#" in page:
+        return page.split("#", 1)[1]
     p = Path(page)
     return p.stem if str(p.parent) in (".", "_notebooks") else None
 
@@ -615,6 +830,8 @@ def main(argv=None):
     ap.add_argument("--site", required=True)
     ap.add_argument("--expected", action="append", default=[], help="an expected-difference list (repeatable)")
     ap.add_argument("--lag", default="", help="comma-separated lecture slugs changed since the reference's commit")
+    ap.add_argument("--gpu", action="store_true",
+                    help="the site builds on a GPU: a page whose outputs show a CPU fallback blocks")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args(argv)
     if yaml is None:
@@ -632,7 +849,7 @@ def main(argv=None):
         return 2
     lag = {s.strip() for s in args.lag.split(",") if s.strip()}
     try:
-        diffs = classify(compare(args.reference, args.candidate, entries), entries, lag)
+        diffs = classify(compare(args.reference, args.candidate, entries, gpu=args.gpu), entries, lag)
         out = args.out or Path(f"site-compare-{args.site}")
         summary = write_report(diffs, out, args.site, args.reference, args.candidate, entries)
     except Exception:

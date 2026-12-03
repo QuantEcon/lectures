@@ -25,6 +25,13 @@
   pages: [zreferences.html, _notebooks/zreferences.ipynb]
 
 - reason: >-
+    The PDF book typesets the same merged bibliography in its own
+    Bibliography chapter, so its months are dropped and its entries
+    corrected there too.
+  checks: [pdf]
+  pages: ["_pdf/*#bibliography"]
+
+- reason: >-
     The status page reports this build's own times and cache use.
   checks: [text, outputs, structure, notebooks]
   pages: [status.html, _notebooks/status.ipynb]
