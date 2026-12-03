@@ -89,7 +89,6 @@ The repository is organised around three layers.
 │   ├── site-matrix   # reads each built site's site.yml into the build workflow's matrix
 │   ├── execution-report # after a build: what it executed or took from the cache, page by page
 │   ├── stable-notebooks # after a build: each notebook's cell ids from its content, no build date
-│   ├── site-compare  # a site built here against the series' own build, every difference classified
 │   ├── site-compare  # a monorepo site build against a series' own build, every difference classified
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
@@ -97,7 +96,7 @@ The repository is organised around three layers.
     ├── drift-check.yml  # runs after sync: drift issues, refresh PR (pool and bibliography), red on a pool edit or a refused refresh; the assets report
     ├── pool-check.yml   # runs tools/pool-check and the _shared/ index check on pull requests that touch the pool or the sites
     ├── publish.yml      # by hand: builds one site with site-build.yml and releases it in its target repository with the App's token (a test double until the site's cutover)
-    ├── site-build.yml   # builds the sites it names (all six) from the pool, strict: HTML, notebooks and, for five, the PDF; keeps them and the execution report; previews each site on a pull request; publishes nothing itself (publish.yml calls it)
+    ├── site-build.yml   # builds the sites it names (all six) from the pool, strict: HTML, notebooks and, for five, the PDF; keeps them and the execution report; previews each site on a pull request from this repository (a fork's gets none); publishes nothing itself (publish.yml calls it)
     └── tests.yml        # runs tools/tests on pull requests
 ```
 
@@ -258,7 +257,7 @@ The move is planned in ten stages: reorganise first on today's toolchain (Jupyte
 9. **mystmd, after the cutovers**: every site built on mystmd, publishing nothing, as the second phase's first step (2026-11-27; it was "mystmd builds alongside", from stage 3).
 10. **One engine switch** for all series and editions together, after full testing: the end of the second phase.
 
-As of 2026-12-03, stage 3, the publishing pathway, is complete. Every site builds from the pool in CI on Jupyter Book 1, with its notebooks and, for the five that publish one, its PDF, and each pull request previews the sites it reaches. [`publish.yml`](.github/workflows/publish.yml) publishes a site through a release in its target repository, rehearsed with a rollback on the test double. Stage 4, the shadow builds, is under way: a site built here is compared with the series' own build, every difference classified (QuantEcon/project-monorepo#26).
+As of 2026-12-03, stage 3, the publishing pathway, is complete. Every site builds from the pool in CI on Jupyter Book 1, with its notebooks and, for the five that publish one, its PDF, and each pull request from this repository previews the sites it reaches (a fork's gets none). [`publish.yml`](.github/workflows/publish.yml) publishes a site through a release in its target repository, rehearsed with a rollback on the test double. Stage 4, the shadow builds, is under way: a site built here is compared with the series' own build, every difference classified (QuantEcon/project-monorepo#26).
 
 ## Licence
 
