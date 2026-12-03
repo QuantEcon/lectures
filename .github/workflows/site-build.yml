@@ -51,9 +51,9 @@ name: site-build
 #     update in the image's environment). Both images run as root, so a
 #     container leg, in either environment, sets PIP_ROOT_USER_ACTION=ignore:
 #     without it every install cell's output carries pip's root-user warning,
-#     which the series' own builds (not root) do not print. It also builds matplotlib's font cache
-#     before the build, so no lecture's first plot prints that it is building
-#     it.
+#     which the series' own builds (not root) do not print. A container leg
+#     in the base environment also builds matplotlib's font cache before the
+#     build, so no lecture's first plot prints that it is building it.
 #
 # THE GPU LEG (the g4dn.2xlarge class: programming, intermediate and jax) runs
 # on a RunsOn machine with one NVIDIA T4, from QuantEcon's GPU machine image
