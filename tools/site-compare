@@ -163,8 +163,8 @@ OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\
 # whole. A full stop may follow (a value that ends a sentence), and so may a
 # size, factor, frequency, time or rate unit (512MB, 2.5x, 3GHz, 1.2h, it/s),
 # which goes with the number. An address starts a token, and a size
-# (1000x800) is two values.
-WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|(?<![\w.])0x[0-9a-fA-F]+|(?<![\w.])\d+x\d+(?![\w.])|"
+# (1000x800) is two values, which may end a sentence too.
+WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|(?<![\w.])0x[0-9a-fA-F]+|(?<![\w.])\d+x\d+(?!\w|\.\d)|"
                         r"(?:/tmp|/var/folders|/private/var)/\S+|"
                         r"(?<![\w.])(?<!\w-)[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
                         r"(?:[kKMGTP]i?B|B|x|[kMG]?Hz|[KMG]|h|min|ms|[µμu]s|ns|s|it/s)?(?!\w|\.\d)")
@@ -193,7 +193,11 @@ PDF_TIMING = re.compile(r"^\s*(?:CPU\s*times|Wall\s*time)\s*:|\d\s*(?:it/s|s/it)
 # is ("Mon Nov 9 03:15:37 2026"): too few letters for the output rule.
 PDF_DATE = re.compile(r"^\s*(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
                       r"\s*\d{1,2}\s*\d{1,2}:\d\d(?::\d\d)?\s*\d{4}\s*$")
-PDF_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+# An address goes wherever it starts, since pypdf glues words to it
+# ("at0x7f3a2b"), except straight after a digit, where "0x800" is the end
+# of a size (1000x800) and its x is text; an address glued to a number
+# still goes when it is a full one, 8 hex digits or more.
+PDF_ADDRESS = re.compile(r"0x[0-9a-fA-F]{8,}|(?<!\d)0x[0-9a-fA-F]+")
 ENV_PATH = re.compile(r"(?:/home/runner|/opt/conda|/usr/share/miniconda|/__w)\S*")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
@@ -534,12 +538,18 @@ def section_changes(x, y, outputs=(), prose=""):
     letters, broken differently), a chunk moved (deleted in one place and
     inserted in another, each pair once: a page break, a float) and executed
     output (a line found in the lecture's outputs on its HTML pages and not
-    in their prose)."""
+    in their prose). Output lines are set aside before the lines are
+    aligned, so one can't anchor the alignment and split the same prose
+    into a change."""
     if "".join(x) == "".join(y):
         return []
 
     def output(line):
         return len(line) >= 8 and line not in prose and any(line in o for o in outputs)
+    x = [line for line in x if not output(line)]
+    y = [line for line in y if not output(line)]
+    if "".join(x) == "".join(y):
+        return []
     ops = [o for o in difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes() if o[0] != "equal"]
     # A chunk deleted in one place and inserted in another moved: each pair once.
     deleted = Counter("".join(x[i1:i2]) for _, i1, i2, j1, j2 in ops if i2 > i1 and j2 == j1)
@@ -555,8 +565,6 @@ def section_changes(x, y, outputs=(), prose=""):
         if b and not a and taken_inserted[b] < moved[b]:
             taken_inserted[b] += 1
             continue
-        a = "".join(l for l in x[i1:i2] if not output(l))
-        b = "".join(l for l in y[j1:j2] if not output(l))
         if a != b:
             out += (["-" + a[:200]] if a else []) + (["+" + b[:200]] if b else [])
     return out

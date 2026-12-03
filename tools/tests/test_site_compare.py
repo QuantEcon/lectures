@@ -1024,6 +1024,15 @@ def test_a_chunk_moved_once_but_inserted_twice_shows_the_second():
     assert module.section_changes(x, y) == ["+Cap"]
 
 
+def test_an_output_line_cannot_anchor_the_alignment():
+    # Copilot on #140: set aside after alignment, the output line split the same prose into a change.
+    module = load_tool()
+    x, y = ["Intro", "Stateemployed", "Conclusion"], ["IntroConclusion", "Stateemployed"]
+    assert module.section_changes(x, y, outputs=["Stateemployed"], prose="IntroConclusion") == []
+    assert module.section_changes(x, ["IntroEnd", "Stateemployed"], outputs=["Stateemployed"],
+                                  prose="IntroConclusion") == ["-IntroConclusion", "+IntroEnd"]
+
+
 def test_only_the_outlines_top_two_levels_are_sections(tmp_path):
     # A lecture's own sections, the third level, are its text, not sections: retitling one is no difference.
     ref = [("I Part One", 1, [("Lecture One", 2, [("A Section", 3)])]), ("Bibliography", 4)]
@@ -1131,6 +1140,20 @@ def test_letters_glued_to_a_memory_address_are_text(tmp_path):
     cand_pages = changed(BOOK, 3, 1, "Its <Model object at 0x7f00a1where we read>.")
     res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=cand_pages), tmp_path)
     assert [(r[0], r[1]) for r in pdf_rows(report)] == [("_pdf/book.pdf#page", "defect")], pdf_rows(report)
+
+
+@pytest.mark.parametrize("ref_line, cand_line", [
+    # Copilot on #140: a size's x is text, not the start of an address ("0x800").
+    ("A figure of size 1000x800 here.", "A figure of size 1024x768 here."),
+    ("<Figuresize1000x800with1Axes>", "<Figuresize1920x1080with1Axes>"),
+    # A full address glued to a number still goes.
+    ("Its object 1400x7f3a2b1c00 here.", "Its object 1400x7f00aa11bb here."),
+])
+def test_a_size_in_the_pdf_is_values_and_a_full_address_still_goes(tmp_path, ref_line, cand_line):
+    ref_pages = changed(BOOK, 3, 1, ref_line)
+    cand_pages = changed(BOOK, 3, 1, cand_line)
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=cand_pages), tmp_path)
+    assert not pdf_rows(report), pdf_rows(report)
 
 
 @pytest.mark.parametrize("ref_last, cand_last", [
@@ -1389,6 +1412,7 @@ def test_a_malformed_figure_address_is_no_failure(tmp_path):
 
 @pytest.mark.parametrize("before, after", [
     ("UserWarning: figure 1000x800 is large", "UserWarning: figure 1024x768 is large"),
+    ("UserWarning: figure is 1000x800.", "UserWarning: figure is 1024x768."),
     ("UserWarning: read 12kB", "UserWarning: read 15kB"),
     ("UserWarning: clock 3.1GHz", "UserWarning: clock 2.9GHz"),
     ("UserWarning: took 1.2h", "UserWarning: took 0.8h"),
