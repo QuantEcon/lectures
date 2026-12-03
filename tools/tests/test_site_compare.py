@@ -609,10 +609,11 @@ def test_a_notebook_url_inside_an_html_attribute_is_checked(tmp_path):
     ("Warning: stopped at 500 iterations with error 1.2e-05", "Warning: stopped at 512 iterations with error 9.8e-06"),
     ("UserWarning: cache written to /tmp/tmpab12cd/x.npz at 10:41:07", "UserWarning: cache written to /tmp/tmpzz99yy/x.npz at 11:02:59"),
     # A value that ends a sentence, or carries a unit.
-    ("UserWarning: Failed to converge, error = 3.2e-05.", "UserWarning: Failed to converge, error = 4.1e-05."),
-    ("OptimizeWarning: maxfev = 600.", "OptimizeWarning: maxfev = 800."),
+    ("UserWarning: Failed to converge, error = 3.2e-05.", "UserWarning: Failed to converge, error = 3.2e-06."),
+    ("OptimizeWarning: maxfev = 600.", "OptimizeWarning: maxfev = 601."),
     ("ResourceWarning: allocation of 512MB exceeds 10% of free memory", "ResourceWarning: allocation of 1024MB exceeds 10% of free memory"),
-    ("UserWarning: finished at 12:34:56.", "UserWarning: finished at 12:35:07."),
+    ("UserWarning: finished at 12:34:56.", "UserWarning: finished at 12:34:57."),
+    ("UserWarning: took -3.5 units at 45% load", "UserWarning: took -3.4 units at 46% load"),
 ])
 def test_a_warnings_values_addresses_and_paths_are_not_a_new_message(tmp_path, before, after):
     a = raw_page(f'<div class="cell_output"><pre>{before}</pre></div>')
@@ -738,6 +739,11 @@ def test_plotlys_bundle_is_not_a_redirect_script(tmp_path):
     ("ImportWarning: 'h5py' is slow", "ImportWarning: 'h6py' is slow"),
     # A version is kept whole.
     ("DeprecationWarning: removed in 1.2.3", "DeprecationWarning: removed in 1.9.3"),
+    ("DeprecationWarning: removed in 1.10.0", "DeprecationWarning: removed in 1.20.0"),
+    ("UserWarning: numpy 1.26.4 found", "UserWarning: numpy 2.16.4 found"),
+    ("UserWarning: Expected 2D array, got 1D array", "UserWarning: Expected 2D array, got 3D array"),
+    ("UnicodeWarning: 'utf-8' codec", "UnicodeWarning: 'utf-16' codec"),
+    ("UserWarning: needs a 64bit build", "UserWarning: needs a 32bit build"),
 ])
 def test_digits_inside_a_name_in_a_warning_are_part_of_its_message(tmp_path, before, after):
     a = raw_page(f'<div class="cell_output"><pre>{before}</pre></div>')
@@ -804,3 +810,10 @@ def test_a_port_is_a_default_only_for_its_own_scheme(tmp_path):
     add_file(ref, "_static/notes.pdf", b"%PDF")
     res, report = run(ref, cand, tmp_path)
     assert not any(d["check"] == "targets" for d in report["differences"]), classes(report)
+
+
+def test_a_figure_at_an_absolute_address_missing_from_both_builds_is_no_difference(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    img = '<img src="https://python.quantecon.org/_images/remote.png">'
+    res, report = run(*two(tmp_path, raw_page(img, head=canon), raw_page(img, head=canon)), tmp_path)
+    assert res.returncode == 0 and report["differences"] == [], classes(report)

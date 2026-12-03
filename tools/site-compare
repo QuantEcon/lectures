@@ -133,11 +133,12 @@ OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\
                           r"\b\d+(\.\d+)? ?(s|sec|seconds|ms|µs|us|ns|min)\b")
 # In a warning's message, also every number, memory address, temporary path
 # and time of day: a run's values are reported, not blocking (the owner's rule).
-# A number only where one starts: digits inside a name (float64, log10, h5py)
-# are part of the message. A unit may follow (512MB, 2.5x) and so may a full
-# stop (a value that ends a sentence); a version (1.2.3) is kept whole.
+# A whole number only, where one starts: digits inside a name (float64, log10,
+# h5py, utf-8, 2D) are part of the message, and so is a version (1.10.0), kept
+# whole. A full stop may follow (a value that ends a sentence), and so may a
+# size or factor unit (512MB, 2.5x), which goes with the number.
 WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|0x[0-9a-fA-F]+|(?:/tmp|/var/folders|/private/var)/\S+|"
-                        r"(?<![\w.])[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?(?!\.\d)")
+                        r"(?<![\w.])(?<!\w-)[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?(?:[KMGTP]i?B|B|x)?(?!\w|\.\d)")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
@@ -491,7 +492,8 @@ def compare(ref: Path, cand: Path, entries=()):
         fig_b = [s for s in y.main_imgs if "_images/" in s]
         missing = []
         for s in fig_b:
-            t = resolve(rel, s, base)
+            # A figure at an absolute address is targets' to compare.
+            t = None if urlsplit(s).netloc else resolve(rel, s, base)
             if t and not (cand / t).is_file():
                 missing.append(f"-{s}")
         add(rel, "figures", missing)
