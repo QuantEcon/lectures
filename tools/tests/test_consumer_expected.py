@@ -216,6 +216,11 @@ def test_a_generated_name_both_copies_give_still_blocks(tmp_path):
     old, new = lecture("b", "Old.\n" + one), lecture("b", "New.\n" + one + two)
     assert CE.generated_names(old, "b") == {"b-solution-1"}
     assert CE.generated_names(new, "b") == {"b-solution-1", "b-solution-3"}
+    # sphinx-proof's statements share the serial number, a proof doesn't take one, and a colon fence counts
+    # (dp's os_stochastic: a theorem, then a labelled exercise, makes its solution os_stochastic-solution-2).
+    proof = "```{prf:theorem}\nT.\n```\n\n```{prf:proof}\nP.\n```\n\n"
+    assert CE.generated_names(lecture("b", proof + one), "b") == {"b-solution-2"}
+    assert CE.generated_names(lecture("b", ":::{exercise}\n:::\n\n" + one), "b") == {"b-exercise-0", "b-solution-2"}
     assert not by_reason(CE.entries("dp", repo(tmp_path, copies={"b": old}, pool={"b": new})), "labels")
 
 
@@ -269,7 +274,7 @@ def test_an_added_lecture_moves_the_chapters_after_it(tmp_path):
     [refs] = by_reason(found, "reference to an equation")
     r = re.compile(refs["normalise"])
     assert r.sub("~", "(3.2)") == "(~.2)" and r.sub("~", "[(4.1)](#equation-x)") == "[(~.1)](#equation-x)"
-    for kept in ("(1.2)", "a 3.2 value", "3.2)", "see (3.2) and", "(3.2) and"):
+    for kept in ("(1.2)", "a 3.2 value", "3.2)", "see (3.2) and", "(3.2) and", "see (3.2)"):
         assert r.sub("~", kept) == kept, kept
 
 
@@ -301,6 +306,18 @@ def test_index_terms():
     for term in ("Title, with a comma", "Bellman equation", "Models", "On-the-Job Search", "A", "B", "BNF", "grammar"):
         assert terms[term], term
     assert not terms["Title"] and not terms[":name: x"] and not terms["single"]
+    # Sphinx splits a single entry once: the rest is one sub-entry.
+    three = CE.index_terms("```{index} single: Hyperinflation; Cagan model; Rational expectations\n```\n")
+    assert set(three) == {"Hyperinflation", "Cagan model; Rational expectations"}
+
+
+def test_an_added_or_dropped_lectures_index_terms_are_set_aside(tmp_path):
+    entry = "(sec-{0})=\n# {{index}}`Lecture {0} <single: Lecture {0}>`\n\nText.\n"
+    found = CE.entries("dp", repo(tmp_path, series=("a", "gone", "b"), site=("a", "new", "b"),
+                                  copies={"gone": entry.format("gone")}, pool={"new": entry.format("new")}))
+    [index] = by_reason(found, "general index")
+    for line, hit in (("Lecture gone", True), ("Lecture new", True), ("L", True), ("Lecture a", False)):
+        assert bool(re.search(index["lines"], line)) == hit, line
 
 
 def test_a_lecture_the_site_drops_is_in_the_inventory_too(tmp_path):
