@@ -37,7 +37,8 @@ structure, notebook or file difference not on a list. The checks:
 ``links``        a page's links (internal and external as one list), with
                  hashed asset paths set aside;
 ``canonical``    a page's canonical link (its address on the live site), which
-                 the site's configuration sets: never lag;
+                 the site's configuration sets: never lag (a lecture that
+                 became a redirect stub loses it, and that blocks too);
 ``targets``      a link or image the candidate's page names whose file the
                  candidate lacks, where the reference's page had no such
                  broken link (a file the candidate lost);
@@ -132,10 +133,11 @@ OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\
                           r"\b\d+(\.\d+)? ?(s|sec|seconds|ms|µs|us|ns|min)\b")
 # In a warning's message, also every number, memory address, temporary path
 # and time of day: a run's values are reported, not blocking (the owner's rule).
-# Numbers only as whole tokens: digits inside a name (float64, log10, h5py)
-# are part of the message.
+# A number only where one starts: digits inside a name (float64, log10, h5py)
+# are part of the message. A unit may follow (512MB, 2.5x) and so may a full
+# stop (a value that ends a sentence); a version (1.2.3) is kept whole.
 WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|0x[0-9a-fA-F]+|(?:/tmp|/var/folders|/private/var)/\S+|"
-                        r"(?<![\w.])[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?(?![\w.])")
+                        r"(?<![\w.])[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?(?!\.\d)")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
@@ -307,21 +309,21 @@ def site_base(canonical, page_rel):
         return None
     path = unquote(parts.path)
     # A directory-style canonical (.../sub/) names sub/index.html too.
-    names = [page_rel] + ([page_rel[:-len("index.html")]] if page_rel.endswith("index.html") else [])
+    names = [page_rel]
+    if page_rel == "index.html" or page_rel.endswith("/index.html"):
+        names.append(page_rel[:-len("index.html")])
     for name in names:
-        if name == "" and path.endswith("/"):
-            return (host_of(parts), path)
         if name and path.endswith("/" + name):
             return (host_of(parts), path[:len(path) - len(name)])
     return (host_of(parts), path.rsplit("/", 1)[0] + "/")
 
 
 def host_of(parts):
-    """A URL's host, lower case, without a default port."""
+    """A URL's host, lower case, without its scheme's default port."""
     host = parts.netloc.lower()
-    for default in (":443", ":80"):
-        if host.endswith(default):
-            host = host[:-len(default)]
+    default = {"https": ":443", "http": ":80"}.get(parts.scheme)
+    if default and host.endswith(default):
+        host = host[:-len(default)]
     return host
 
 
@@ -347,7 +349,7 @@ def resolve(page_rel: str, href: str, base=None):
     elif path.startswith("/"):
         # From the root of the site, which may sit under a path; a path
         # outside it names no file of this build.
-        if base and base[1] != "/":
+        if base:
             if not path.startswith(base[1]):
                 return None
             target = path[len(base[1]):].lstrip("/")
@@ -489,13 +491,13 @@ def compare(ref: Path, cand: Path, entries=()):
         fig_b = [s for s in y.main_imgs if "_images/" in s]
         missing = []
         for s in fig_b:
-            t = resolve(rel, s)
+            t = resolve(rel, s, base)
             if t and not (cand / t).is_file():
                 missing.append(f"-{s}")
         add(rel, "figures", missing)
         if len(fig_a) == len(fig_b) and not missing:
             def sha(root, s):
-                t = resolve(rel, s)
+                t = resolve(rel, s, base)
                 p = root / t if t else None
                 return hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p and p.is_file() else None
             add(rel, "figure-bytes", [f"figure {i + 1} of {len(fig_a)}" for i, (u, v) in enumerate(zip(fig_a, fig_b))
