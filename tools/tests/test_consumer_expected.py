@@ -95,6 +95,36 @@ def test_an_unknown_prefix_is_not_set_aside():
     assert CE.normalise("{doc}`x <intro:bar>`", prefixes) == "{doc}`x <bar>`"
 
 
+def test_a_prefix_is_set_aside_in_doc_and_ref_roles_only():
+    prefixes = ("intro", "programming")
+    assert CE.normalise("{doc}`intro:bar` {ref}`here <programming:lab>`", prefixes) == "{doc}`bar` {ref}`here <lab>`"
+    for code in ('value = "<intro:bar>"', "`intro:bar`", "<programming:lab>"):
+        assert CE.normalise(code, prefixes) == code
+
+
+def test_a_prefix_changed_in_code_is_a_code_difference(tmp_path):
+    cell = '```{{code-cell}} ipython3\nvalue = "<{}bar>"\n```\n'
+    root = repo(tmp_path, copies={"b": lecture("b", cell.format("intro:"))}, pool={"b": lecture("b", cell.format(""))})
+    [main] = [e for e in by_reason(CE.entries("dp", root), "lags") if "code" in e["checks"]]
+    assert "code-cell" in main["reason"]
+
+
+def test_a_link_taking_a_prefix_the_lecture_already_uses_is_seen(tmp_path):
+    # c and intro:c become intro:c twice: a set of (prefix, target) wouldn't show it.
+    old = lecture("b", "See {doc}`c` and {doc}`intro:c`.\n")
+    new = lecture("b", "See {doc}`intro:c` and {doc}`intro:c`.\n")
+    [entry] = by_reason(CE.entries("dp", repo(tmp_path, copies={"b": old}, pool={"b": new})), "series prefix")
+    assert "(intro)" in entry["reason"] and entry["pages"] == ["b.html", "_notebooks/b.ipynb"]
+
+
+def test_addresses_end_in_a_slash(tmp_path):
+    root = repo(tmp_path)
+    (root / "sites" / "dp" / "site.yml").write_text("url: https://quantecon.github.io/lecture-dp\n")
+    (root / "sites" / "dp" / "_config.yml").write_text(yaml.safe_dump({"sphinx": {"config": {
+        "intersphinx_mapping": {"intro": "https://intro.quantecon.org"}}}}))
+    assert CE.addresses("dp", root) == ("https://quantecon.github.io/lecture-dp/", {"intro": "https://intro.quantecon.org/"})
+
+
 def test_a_prefix_on_a_link_the_site_carries_sets_aside_its_two_addresses_only(tmp_path):
     # dp's copy links c, which the site carries; the pool's links intro:c.
     root = repo(tmp_path, copies={"b": lecture("b", "See {doc}`the lecture <c>`.\n")},
@@ -155,9 +185,13 @@ def test_a_kernel_the_copies_declare_differently_is_covered(tmp_path):
                 pool={"b": front.format("julia") + lecture("b", "New.\n")})
     found = CE.entries("dp", root)
     [nb] = by_reason(found, "another kernel")
-    assert nb["checks"] == ["notebooks"] and nb["pages"] == ["_notebooks/b.ipynb"] and "lines" not in nb
-    # The whole notebook is covered, so no narrower entry by kind of cell as well.
-    assert not by_reason(found, "notebook follows")
+    assert nb["checks"] == ["notebooks"] and nb["pages"] == ["_notebooks/b.ipynb"]
+    # Only the kernel line: a dropped or changed cell still blocks, unless the copies' cells
+    # of that kind differ, which the entry by kind of cell covers.
+    assert re.search(nb["lines"], "[kernelspec] python3 julia")
+    assert not re.search(nb["lines"], "[markdown] New.") and not re.search(nb["lines"], "[code] x = 1")
+    [by_kind] = by_reason(found, "notebook follows")
+    assert re.search(by_kind["lines"], "[markdown] New.") and not re.search(by_kind["lines"], "[code] x = 1")
 
 
 def test_only_the_labels_the_lagging_copy_alone_defines_are_expected(tmp_path):
@@ -166,10 +200,32 @@ def test_only_the_labels_the_lagging_copy_alone_defines_are_expected(tmp_path):
     [labels] = by_reason(CE.entries("dp", repo(tmp_path, copies={"b": old}, pool={"b": new})), "labels")
     pattern = re.compile(labels["lines"])
     assert pattern.search("std:label a.b") and pattern.search("std:label amss_foc;a")
-    assert pattern.search("std:label b-solution-1") and pattern.search("std:label b-solution-12")
-    for kept in ("std:label sec-b", "std:label axb", "std:label b-solutionx-1", "std:label bb-solution-1",
-                 "std:label a.b.c", "std:label x a.b", "std:label b-solution-x"):
+    # dp's copy leaves its one solution unlabelled, the pool's labels it: sphinx-exercise's
+    # name for it, counting from 0, is the one name expected to go.
+    assert pattern.search("std:label b-solution-0")
+    for kept in ("std:label sec-b", "std:label axb", "std:label b-solutionx-0", "std:label bb-solution-0",
+                 "std:label a.b.c", "std:label x a.b", "std:label b-solution-1", "std:label b-solution-01"):
         assert not pattern.search(kept), kept
+
+
+def test_a_generated_name_both_copies_give_still_blocks(tmp_path):
+    # The pool's copy adds a second unlabelled solution: b-solution-1 is in both builds, so
+    # losing it is a defect, and nothing is lost by the change itself.
+    ex = "```{exercise}\n:label: b_exN\n```\n\n```{solution-start} b_exN\n:class: dropdown\n```\n"
+    one, two = ex.replace("N", "1"), ex.replace("N", "2")
+    old, new = lecture("b", "Old.\n" + one), lecture("b", "New.\n" + one + two)
+    assert CE.generated_names(old, "b") == {"b-solution-1"}
+    assert CE.generated_names(new, "b") == {"b-solution-1", "b-solution-3"}
+    assert not by_reason(CE.entries("dp", repo(tmp_path, copies={"b": old}, pool={"b": new})), "labels")
+
+
+def test_a_lecture_the_site_drops_takes_its_labels_with_it(tmp_path):
+    gone = lecture("gone", "(gone-eq)=\n\n```{solution-start} gone_ex1\n```\n")
+    found = CE.entries("dp", repo(tmp_path, series=("a", "gone", "b"), site=("a", "b"), copies={"gone": gone}))
+    [labels] = by_reason(found, "labels")
+    for name in ("std:label sec-gone", "std:label gone-eq", "std:doc gone", "std:label gone-solution-0"):
+        assert re.search(labels["lines"], name), name
+    assert not re.search(labels["lines"], "std:label sec-a")
 
 
 def test_no_unlabelled_name_when_the_copies_leave_the_same_number_unlabelled(tmp_path):
@@ -194,18 +250,57 @@ def test_an_added_lecture_moves_the_chapters_after_it(tmp_path):
     [nb] = by_reason(found, "each part's lectures")
     assert re.search(nb["lines"], "[markdown] # Part - [Lecture a](https://x/a.html)")
     assert not re.search(nb["lines"], "[markdown] Some prose.")
-    assert by_reason(found, "general index")[0] == {"reason": by_reason(found, "general index")[0]["reason"],
-                                                   "checks": ["text"], "pages": ["genindex.html"]}
+    assert not by_reason(found, "general index")  # no index entries in these copies
     moved = {e["pages"][0]: e["normalise"] for e in by_reason(found, "is chapter")}
     assert set(moved) == {"b.html", "c.html"}  # a keeps chapter 1
     b = re.compile(moved["b.html"])
-    assert b.sub("~", "2.1.") == "~.1." and b.sub("~", "3.1.") == "~.1." and b.sub("~", "(3.7)") == "(~.7)"
-    assert b.sub("~", "4.1.") == "4.1." and b.sub("~", "0.25") == "0.25" and b.sub("~", "12.3") == "12.3"
+    # Where a chapter's number shows: a section number's line, an equation's, its tag or link in
+    # the notebook, a caption.
+    for one, other in (("2.1.", "3.1."), ("2.", "3."), ("2.1.4.", "3.1.4."), ("(2.7)", "(3.7)"),
+                       ("[(2.7)](#equation-x)", "[(3.7)](#equation-x)"), ("$$ x \\tag{2.7} $$", "$$ x \\tag{3.7} $$"),
+                       ("Fig. 2.1 shows", "Fig. 3.1 shows"), ("**Theorem 2.1** If", "**Theorem 3.1** If"),
+                       ("Exercise 2.2", "Exercise 3.2")):
+        assert b.sub("~", one) == b.sub("~", other), (one, other)
+    # Never a number in prose or code, nor another chapter's.
+    for one, other in (("The value is 2.5.", "The value is 3.5."), ("[code] x = 2.5", "[code] x = 3.5"),
+                       ("2.5 is", "3.5 is"), ("see (2.7) above", "see (3.7) above"), ("4.1.", "2.1.")):
+        assert b.sub("~", one) != b.sub("~", other), (one, other)
+    assert b.sub("~", "0.25") == "0.25" and b.sub("~", "12.3") == "12.3"
     [refs] = by_reason(found, "reference to an equation")
     r = re.compile(refs["normalise"])
-    assert r.sub("~", "see (3.2) and (4.1)") == "see (~.2) and (~.1)"
-    assert r.sub("~", "(1.2)") == "(1.2)" and r.sub("~", "a 3.2 value") == "a 3.2 value"
-    assert r.sub("~", "3.2)") == "3.2)"
+    assert r.sub("~", "(3.2)") == "(~.2)" and r.sub("~", "[(4.1)](#equation-x)") == "[(~.1)](#equation-x)"
+    for kept in ("(1.2)", "a 3.2 value", "3.2)", "see (3.2) and", "(3.2) and"):
+        assert r.sub("~", kept) == kept, kept
+
+
+def test_a_reordered_contents_covers_the_root_page(tmp_path):
+    found = CE.entries("dp", repo(tmp_path, series=("a", "b"), site=("b", "a")))
+    assert by_reason(found, "numbered contents") and by_reason(found, "each part's lectures")
+    assert not by_reason(found, "navigation") and not by_reason(found, "the site lists it")
+
+
+def test_the_general_index_sets_aside_only_the_terms_that_differ(tmp_path):
+    title = "# {{index}}`Job Search {} <single: Job Search {}>`\n\n```{{index}} single: Models; Career Choice\n```\n"
+    old, new = "(sec-b)=\n" + title.format("VII", "VII") + "Old.\n", "(sec-b)=\n" + title.format("VIII", "VIII") + "New.\n"
+    found = CE.entries("dp", repo(tmp_path, copies={"b": old}, pool={"b": new}))
+    [index] = by_reason(found, "general index")
+    assert index["pages"] == ["genindex.html"] and index["checks"] == ["text"]
+    for line, hit in (("Job Search VII", True), ("Job Search VIII", True), ("J", True), ("Career Choice", False),
+                      ("Models", False), ("C", False), ("Job Search VII and more", False)):
+        assert bool(re.search(index["lines"], line)) == hit, line
+    # A lagging copy whose index entries agree gets no entry.
+    same = "(sec-b)=\n" + title.format("VII", "VII")
+    assert not by_reason(CE.entries("dp", repo(tmp_path / "x", copies={"b": same + "Old.\n"},
+                                                pool={"b": same + "New.\n"})), "general index")
+
+
+def test_index_terms():
+    text = ("# {index}`Title, with a comma <single: Title, with a comma>`\n\n{index}`Bellman equation`\n\n"
+            "```{index} single: Models; On-the-Job Search\n```\n\n```{index}\n:name: x\npair: A; B\nBNF, grammar\n```\n")
+    terms = CE.index_terms(text)
+    for term in ("Title, with a comma", "Bellman equation", "Models", "On-the-Job Search", "A", "B", "BNF", "grammar"):
+        assert terms[term], term
+    assert not terms["Title"] and not terms[":name: x"] and not terms["single"]
 
 
 def test_a_lecture_the_site_drops_is_in_the_inventory_too(tmp_path):
@@ -244,6 +339,8 @@ def test_the_header_names_the_pin(tmp_path):
     ("````{exercise}\n```python\nz\n```\n````", ["prose", "code-block", "code-block", "code-block", "prose"]),
     ("```{literalinclude} f.py\n```", ["code-block", "code-block"]),
     ("  ```python\n  x\n  ```", ["code-block"] * 3),
+    # A cell magic inside a code cell is code, not a % comment.
+    ("```{code-cell} ipython3\n%%time\nx\n```", ["code-cell"] * 4),
     # A shorter fence, or the other fence character, doesn't close a block.
     ("````{code-cell} ipython3\n```\nx\n````\nAfter.", ["code-cell"] * 4 + ["prose"]),
     ("```{code-cell} ipython3\n~~~\nx\n```\nAfter.", ["code-cell"] * 4 + ["prose"]),
