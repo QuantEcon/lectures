@@ -1,0 +1,210 @@
+"""tools/site-compare: a monorepo site build against a series' own build,
+every difference classified (QuantEcon/project-monorepo#26).
+
+The fixtures are two small HTML builds written here: pages with prose, cell
+outputs, figures, links and a "View Source" link; an objects.inv; a redirects
+file; notebooks. Each test plants one difference in the candidate and checks
+how it is classified. No build is run.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+import pytest
+
+from conftest import TOOLS_DIR
+
+TOOL = TOOLS_DIR / "site-compare"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+def page(prose=("A paragraph.", "Another paragraph."), outputs=("[1. 2. 3.]",), figures=1,
+         links=("other.html",), ext=("https://example.org/",),
+         source="https://github.com/QuantEcon/lecture-dp/blob/main/lectures/page.md"):
+    body = "".join(f"<p>{p}</p>" for p in prose)
+    body += "".join(f'<div class="cell_output"><pre>{o}</pre></div>' for o in outputs)
+    body += "".join(f'<img src="_images/fig{i}.png">' for i in range(figures))
+    body += "".join(f'<a class="reference internal" href="{l}">x</a>' for l in links)
+    body += "".join(f'<a class="reference external" href="{l}">y</a>' for l in ext)
+    header = f'<header><a href="{source}">View Source</a></header>' if source else ""
+    return f"<html><body>{header}<main><article>{body}</article></main></body></html>"
+
+
+def objects_inv(labels):
+    head = b"# Sphinx inventory version 2\n# Project: x\n# Version: \n# The remainder of this file is compressed using zlib.\n"
+    body = "".join(f"{l} std:label -1 page.html#{l} {l}\n" for l in labels).encode()
+    return head + zlib.compress(body)
+
+
+def notebook(*sources):
+    cells = [{"cell_type": "code", "id": f"{i:08x}", "metadata": {}, "source": [s], "outputs": [],
+              "execution_count": None} for i, s in enumerate(sources)]
+    return json.dumps({"cells": cells, "metadata": {"date": 1.0}, "nbformat": 4, "nbformat_minor": 5})
+
+
+def build(root: Path, pages=None, labels=("a", "b", "c"), redirects=None, notebooks=None, figure_bytes=PNG):
+    root.mkdir(parents=True)
+    for name, html in (pages if pages is not None else {"page.html": page(), "other.html": page(figures=0)}).items():
+        (root / name).write_text(html, encoding="utf-8")
+    (root / "_images").mkdir()
+    for i in range(3):
+        (root / "_images" / f"fig{i}.png").write_bytes(figure_bytes)
+    (root / "objects.inv").write_bytes(objects_inv(labels))
+    (root / "_rediraffe_redirected.json").write_text(json.dumps(redirects if redirects is not None else {"old.md": "page.md"}))
+    (root / "_notebooks").mkdir()
+    for name, nb in (notebooks if notebooks is not None else {"page.ipynb": notebook("x = 1", "print(x)")}).items():
+        (root / "_notebooks" / name).write_text(nb, encoding="utf-8")
+    return root
+
+
+def run(ref, cand, tmp_path, *extra):
+    out = tmp_path / "out"
+    res = subprocess.run([sys.executable, str(TOOL), str(ref), str(cand), "--site", "dp", "--out", str(out), *extra],
+                         capture_output=True, text=True)
+    report = json.loads((out / "report.json").read_text()) if (out / "report.json").exists() else None
+    return res, report
+
+
+def classes(report):
+    return sorted((d["page"], d["check"], d["class"]) for d in report["differences"])
+
+
+def test_two_identical_builds_have_no_difference(tmp_path):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b"), tmp_path)
+    assert res.returncode == 0, res.stderr
+    assert report["differences"] == []
+
+
+def test_ids_and_metadata_of_a_notebook_are_set_aside(tmp_path):
+    nb = json.loads(notebook("x = 1", "print(x)"))
+    nb["metadata"]["date"] = 2.0
+    for i, c in enumerate(nb["cells"]):
+        c["id"] = f"content{i}"
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", notebooks={"page.ipynb": json.dumps(nb)}), tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+
+
+@pytest.mark.parametrize("planted, check", [
+    ({"pages": {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}}, "text"),
+    ({"pages": {"page.html": page(figures=0), "other.html": page(figures=0)}}, "figures"),
+    ({"pages": {"page.html": page(links=("missing.html",)), "other.html": page(figures=0)}}, "links"),
+    ({"notebooks": {}}, "inventory"),
+    ({"labels": ("a", "b")}, "labels"),
+    ({"pages": {"page.html": page(outputs=("UserWarning: something",)), "other.html": page(figures=0)}}, "warnings"),
+    ({"redirects": {"elsewhere.md": "page.md"}}, "redirects"),
+    ({"notebooks": {"page.ipynb": notebook("x = 2", "print(x)")}}, "notebooks"),
+    ({"pages": {"page.html": page(source="https://github.com/QuantEcon/lectures/blob/main/page.md"),
+                "other.html": page(figures=0)}}, "source-link"),
+])
+def test_each_planted_defect_is_a_defect(tmp_path, planted, check):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", **planted), tmp_path)
+    assert res.returncode == 1
+    assert any(d["check"] == check and d["class"] == "defect" for d in report["differences"]), classes(report)
+    assert "::error::site-compare dp: defect" in res.stdout
+
+
+def test_the_view_source_repository_is_normalised_but_the_path_is_not(tmp_path):
+    same_path = {"page.html": page(source="https://github.com/QuantEcon/lectures/blob/main/lectures/page.md"),
+                 "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=same_path), tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+
+
+def test_output_values_and_figure_pixels_are_reported_not_blocking(tmp_path):
+    pages = {"page.html": page(outputs=("[1. 2. 3.0000001]",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages, figure_bytes=PNG + b"x"), tmp_path)
+    assert res.returncode == 0, classes(report)
+    assert classes(report) == [("page.html", "figure-bytes", "reported"), ("page.html", "outputs", "reported")]
+
+
+def test_a_new_label_is_reported_and_a_lost_one_blocks(tmp_path):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", labels=("a", "b", "c", "d")), tmp_path)
+    assert res.returncode == 0
+    assert classes(report) == [("objects.inv", "labels", "reported")]
+
+
+def test_an_expected_entry_classifies_a_difference_with_its_reason(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: dp's copy says one paragraph less\n  checks: [text]\n  pages: ['page.html']\n")
+    pages = {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages), tmp_path, "--expected", str(expected))
+    assert res.returncode == 0
+    [d] = report["differences"]
+    assert d["class"] == "expected" and d["reason"] == "dp's copy says one paragraph less"
+    assert d["entry"].endswith("expected.yml#1")
+
+
+def test_an_entry_with_a_lines_pattern_covers_only_matching_lines(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: renumbered\n  checks: [text]\n  lines: '^(1|2)\\. '\n")
+    a = {"page.html": page(prose=("1. Job Search", "Text.")), "other.html": page(figures=0)}
+    renumbered = {"page.html": page(prose=("2. Job Search", "Text.")), "other.html": page(figures=0)}
+    reworded = {"page.html": page(prose=("2. Job Search", "Other text.")), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a), build(tmp_path / "b", pages=renumbered), tmp_path,
+                      "--expected", str(expected))
+    assert res.returncode == 0 and classes(report) == [("page.html", "text", "expected")]
+    res, report = run(build(tmp_path / "c", pages=a), build(tmp_path / "d", pages=reworded), tmp_path,
+                      "--expected", str(expected))
+    # The renumbering is expected; the reworded line is classified on, as a defect.
+    assert res.returncode == 1
+    assert classes(report) == [("page.html", "text", "defect"), ("page.html", "text", "expected")]
+    defect = next(d for d in report["differences"] if d["class"] == "defect")
+    assert defect["lines"] == ["-Text.", "+Other text."]
+
+
+def test_a_normalise_entry_sets_a_pattern_aside_and_is_counted(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: the merged bibliography numbers its anchors\n"
+                        "  checks: [links, notebooks]\n  normalise: 'zreferences\\.html#id\\d+'\n")
+    a = {"page.html": page(links=("zreferences.html#id12",)), "other.html": page(figures=0)}
+    b = {"page.html": page(links=("zreferences.html#id99",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a, notebooks={"page.ipynb": notebook("see zreferences.html#id12")}),
+                      build(tmp_path / "b", pages=b, notebooks={"page.ipynb": notebook("see zreferences.html#id99")}),
+                      tmp_path, "--expected", str(expected))
+    assert res.returncode == 0 and report["differences"] == []
+    [n] = report["normalised"]
+    assert n["pages"] == 2 and n["reason"] == "the merged bibliography numbers its anchors"
+
+
+def test_iteration_messages_are_not_warnings(tmp_path):
+    a = {"page.html": page(outputs=("Error at iteration 10 is 0.1",)), "other.html": page(figures=0)}
+    b = {"page.html": page(outputs=("Error at iteration 11 is 0.01",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a), build(tmp_path / "b", pages=b), tmp_path)
+    assert res.returncode == 0
+    assert classes(report) == [("page.html", "outputs", "reported")]
+
+
+def test_a_traceback_in_an_output_is_a_defect(tmp_path):
+    b = {"page.html": page(outputs=("Traceback (most recent call last):", "ValueError: bad")),
+         "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=b), tmp_path)
+    assert res.returncode == 1
+    assert ("page.html", "warnings", "defect") in classes(report)
+
+
+def test_a_page_whose_lecture_moved_since_the_reference_is_lag(tmp_path):
+    pages = {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages), tmp_path, "--lag", "page,unrelated")
+    assert res.returncode == 0
+    assert classes(report) == [("page.html", "text", "lag")]
+
+
+@pytest.mark.parametrize("text", ["- checks: [text]\n", "- reason: x\n  checks: [nonsense]\n", "a: mapping\n"])
+def test_a_bad_expected_list_is_a_usage_error(tmp_path, text):
+    expected = tmp_path / "expected.yml"
+    expected.write_text(text)
+    res, _ = run(build(tmp_path / "a"), build(tmp_path / "b"), tmp_path, "--expected", str(expected))
+    assert res.returncode == 2
+    assert "site-compare:" in res.stderr
+
+
+def test_the_report_is_written_as_markdown_too(tmp_path):
+    pages = {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}
+    res, _ = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages), tmp_path)
+    md = (tmp_path / "out" / "report.md").read_text()
+    assert "| defect | 1 |" in md and "`page.html` · text" in md
