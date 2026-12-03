@@ -108,9 +108,15 @@ DOC_LINK = re.compile(r"\{doc\}`(?:[^`<]*<)?([^`<>]+)>?`")
 # sphinx-exercise's directives, and sphinx-proof's, which share its counter (any fence).
 DIRECTIVE = re.compile(r"^ {0,3}(`{3,}|~{3,}|:{3,})\{(solution|exercise|prf:[a-z]+)(?:-start)?\}", re.I)
 INDEX_ROLE = re.compile(r"\{index\}`([^`]*)`")
-INDEX_DIRECTIVE = re.compile(r"^ {0,3}(`{3,}|~{3,})\{index\}[ \t]*(.*)$")
+# At the top level, a fence indented four spaces is code, not a directive (in a
+# list item it can be one; no lecture has that).
+INDEX_DIRECTIVE = re.compile(r"^ {0,3}(`{3,}|~{3,}|:{3,})\{index\}[ \t]*(.*)$")
 # How many times Sphinx splits each type of index entry on ";".
 INDEX_SPLITS = {"single": 1, "pair": 1, "double": 1, "triple": 2, "see": 1, "seealso": 1}
+# Types Sphinx still reads, as a pair of the type and the value (deprecated).
+PAIR_TYPES = ("module", "keyword", "operator", "object", "exception", "statement", "builtin")
+# A role's explicit target, as Sphinx finds one: text, then <target> at the very end.
+EXPLICIT = re.compile(r"^(.+?)\s*(?<!\x00)<([^<]*?)>$", re.S)
 # The words before a numbered caption: figures, tables, sphinx-exercise and sphinx-proof.
 # Not "Section": dp's prose cites other books' sections ("Section 12.2 of [EDTC]").
 CAPTIONS = ("Fig.", "Figure", "Table", "Exercise", "Solution", "Algorithm", "Assumption",
@@ -240,10 +246,10 @@ def index_terms(text: str):
     is one) and directive."""
     values = []
     for m in INDEX_ROLE.finditer(text):
-        inner = re.search(r"<([^<>]*)>\s*$", m.group(1))
+        inner = EXPLICIT.match(m.group(1))
         if inner:
             # A role's explicit target is read as a full entry.
-            values += index_entry(inner.group(1))
+            values += index_entry(inner.group(2))
         else:
             # A plain role's text is one single entry; a leading "!" marks it main.
             target = m.group(1)
@@ -270,6 +276,9 @@ def index_entry(entry: str):
     for kind in INDEX_SPLITS:
         if typed.startswith(f"{kind}:"):
             return [(kind, typed[len(kind) + 1:].strip())]
+    for kind in PAIR_TYPES:
+        if typed.startswith(f"{kind}:"):
+            return [("pair", f"{kind}; {typed[len(kind) + 1:].strip()}")]
     out = []
     for value in entry.split(","):
         value = value.strip()

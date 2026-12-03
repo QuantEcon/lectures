@@ -335,6 +335,16 @@ def test_index_terms():
     ("BNF, !grammar; rules", {"BNF", "grammar", "rules"}),
     ("!single: M; S", {"M", "S"}),
     ("single:Tight; Sub", {"Tight", "Sub"}),
+    # One "!" marks a main entry, spaces after it allowed; a second is the term's.
+    ("! single: M; S", {"M", "S"}),
+    ("!!x", {"!x"}),
+    ("!!single: x", {"!single: x"}),
+    # Malformed: the tool sets aside the parts (Sphinx drops the entry with a warning, which blocks anyway).
+    ("triple: A; B", {"A", "B"}),
+    ("see: A", {"A"}),
+    ("single: A;", {"A"}),
+    # A deprecated type is a pair of the type and the value.
+    ("module: ModX", {"module", "ModX"}),
     # A type is case-sensitive, and its colon follows at once: otherwise the entry is untyped.
     ("single : x", {"single : x"}),
     ("Single: A; B", {"Single: A", "B"}),
@@ -347,8 +357,15 @@ def test_index_entries_split_as_sphinx_splits_them(entry, terms):
     # Four spaces make a code block, not a directive; a plain role's "!" marks it main.
     assert CE.index_terms("    ```{index} single: Code\n    ```\n") == set()
     assert CE.index_terms("{index}`!Foo`") == {"Foo"}
-    # Only a target at the end makes an explicit one.
+    # Only a target at the end, after some text, makes an explicit one; a plain role takes one "!".
     assert CE.index_terms("{index}`a <b> c`") == {"a <b> c"}
+    assert CE.index_terms("{index}`<single: X>`") == {"<single: X>"}
+    assert CE.index_terms("{index}`T < single: X>`") == {"X"}
+    assert CE.index_terms("{index}`T <single: X> `") == {"T <single: X>"}
+    assert CE.index_terms("{index}`!!Foo`") == {"!Foo"}
+    # A directive with no argument indexes nothing (MyST: an error), and a colon fence is one too.
+    assert CE.index_terms("```{index}\nsingle: X\n```\n") == set()
+    assert CE.index_terms(":::{index} single: ColonFence\n:::\n") == {"ColonFence"}
 
 
 def test_an_added_or_dropped_lectures_index_terms_are_set_aside(tmp_path):
