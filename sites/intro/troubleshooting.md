@@ -67,3 +67,4 @@ detail about your local set up as you can provide.
 
 Finally, you can provide direct feedback to [contact@quantecon.org](mailto:contact@quantecon.org)
 
+
