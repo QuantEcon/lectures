@@ -43,12 +43,13 @@
 - reason: >-
     dp's own build installs packages as root in its container, so pip
     prints its root-user warning in every install cell (37 pages), and in
-    amss, where it downloads quantecon, that its cache directory isn't
-    writable. In the base environment dp moves to at its cutover, the full
-    image's container leg sets PIP_ROOT_USER_ACTION=ignore (site-build.yml),
-    and quantecon is already installed, so pip downloads nothing in amss:
-    neither warning shows. Only a warning lost is expected; a new one still
-    blocks.
+    amss alone that its cache directory isn't owned by the current user
+    (pip checks the directory's owner when it starts, whatever it installs).
+    In the base environment dp moves to at its cutover, neither shows: the
+    full image's container leg sets PIP_ROOT_USER_ACTION=ignore
+    (site-build.yml), which silences the first, and no page prints the
+    second. Both are about pip and the container, not the lectures. Only a
+    warning lost is expected; a new one still blocks.
   checks: [warnings]
   lines: "^(?:WARNING: Running pip as the 'root' user|WARNING: The directory '[^']*/\\.cache/pip' or its parent directory is not owned).*: [1-9][0-9]* -> 0$"
 
@@ -85,7 +86,8 @@
           _notebooks/smoothing.ipynb, _notebooks/smoothing_tax.ipynb,
           _notebooks/tax_smoothing_1.ipynb]
   # One alternative per home series, as tools/consumer-expected limits its
-  # own link entries to a lecture's home site. site-compare sets a match
+  # own link entries to the site's address and the one the link's series
+  # prefix names. site-compare sets a match
   # aside as `~`. On a page, a link within dp has no address and matches at
   # the start of the link (`^`); in a notebook every link is a full address.
   normalise: '(?:^|https://quantecon\.github\.io/lecture-dp/|https://python\.quantecon\.org/|https://python-intro\.quantecon\.org/)(?=(?:lagrangian_lqdp|lqcontrol|mccall_model|os_stochastic|perm_income|perm_income_cons)\.html)|(?:^|https://quantecon\.github\.io/lecture-dp/|https://python-advanced\.quantecon\.org/)(?=(?:dyn_stack|smoothing)\.html)|(?:^|https://quantecon\.github\.io/lecture-dp/|https://intro\.quantecon\.org/|https://python-intro\.quantecon\.org/)(?=short_path\.html)'
