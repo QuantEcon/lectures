@@ -39,11 +39,15 @@ structure, notebook or file difference not on a list. The checks:
 ``targets``      a link or image the candidate's page names whose file the
                  candidate lacks, where the reference's page had no such
                  broken link (a file the candidate lost);
-``launch-links`` the toolbar's links (Colab, notebook download, PDF), which
-                 are not prose links;
-``source-link``  the toolbar's links into a GitHub repository (View Source,
-                 edit), by path within the repository, so a link that drops
-                 ``lectures/`` shows (QuantEcon/quantecon-book-theme#452);
+``launch-links`` links to Colab, a notebook or a PDF that are not prose
+                 links (the toolbar's);
+``source-link``  links into a GitHub repository that are not prose links
+                 (the toolbar's: the page's history, View Source, edit), by
+                 path within the repository, so a link that drops
+                 ``lectures/`` shows (QuantEcon/quantecon-book-theme#452; on
+                 today's theme the per-page View Source link is in an HTML
+                 comment, which no reader sees, so the history link is what
+                 is compared);
 ``redirects``    a redirect stub page's target, and ``_rediraffe_redirected.json``;
 ``warnings``     warnings, errors and tracebacks in cell outputs: traceback
                  and stderr output blocks, and ``…Warning:``, ``…Error:``,
@@ -102,7 +106,10 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-import yaml
+try:
+    import yaml
+except ImportError:  # run without its dependency: a failure, not a finding
+    yaml = None
 
 CHECKS = ("inventory", "text", "code", "structure", "links", "targets", "launch-links", "source-link",
           "redirects", "warnings", "figures", "figure-bytes", "outputs", "labels", "notebooks")
@@ -124,7 +131,7 @@ OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
-SOURCE_REPO = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?:blob|edit|tree|raw)/[^/]+/(?P<path>.*)$")
+SOURCE_REPO = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?:blob|edit|tree|raw|commits)/[^/]+/(?P<path>.*)$")
 LAUNCH = re.compile(r"colab\.research\.google\.com|(^|/)_notebooks/|(^|/)_pdf/|\.ipynb(\?|#|$)|\.pdf(\?|#|$)")
 # Files every build writes differently or that the checks above read in
 # place: compared by neither inventory nor bytes.
@@ -143,6 +150,8 @@ class Page(HTMLParser):
         self.code_blocks, self.output_blocks = [], []
         self.links, self.launch, self.sources, self.imgs, self.main_imgs = [], [], [], [], []
         self.refresh = None
+        self.script_target = None
+        self.canonical = None
 
     def flags(self):
         f = set()
@@ -167,6 +176,8 @@ class Page(HTMLParser):
             self.counts[c] += 1
         if "output" in cls and ("traceback" in cls or "stderr" in cls):
             self.counts["output " + ("traceback" if "traceback" in cls else "stderr")] += 1
+        if tag == "link" and "canonical" in (a.get("rel") or "").split():
+            self.canonical = a.get("href")
         if tag == "meta" and (a.get("http-equiv") or "").lower() == "refresh":
             m = re.search(r"url=(.+)$", a.get("content") or "", re.I)
             self.refresh = m.group(1).strip() if m else a.get("content")
@@ -174,9 +185,9 @@ class Page(HTMLParser):
         if tag == "a" and href:
             if "reference" in cls:
                 self.links.append(href)
-            elif SOURCE_REPO.match(href) and "main" not in f:
+            elif SOURCE_REPO.match(href):
                 self.sources.append(SOURCE_REPO.match(href).group("path"))
-            elif LAUNCH.search(href) and "main" not in f:
+            elif LAUNCH.search(href):
                 self.launch.append(href)
         if tag == "img":
             src = a.get("src", "")
@@ -200,6 +211,10 @@ class Page(HTMLParser):
     def handle_data(self, data):
         f = self.flags()
         if "skip" in f:
+            # A redirect stub also sets its target in a script.
+            m = re.search(r"\btarget\s*=\s*[\"']([^\"']+)[\"']", data)
+            if m and self.script_target is None:
+                self.script_target = m.group(1)
             return
         if "output" in f:
             if self.output_blocks:
@@ -224,9 +239,9 @@ def prose(chunks):
 def code_lines(blocks):
     """Every code block's lines, indentation kept, build ids set aside."""
     out = []
-    for i, b in enumerate(blocks):
+    for b in blocks:
         out += [BUILD_IDS.sub("#", line.rstrip()) for line in b.splitlines() if line.strip()]
-        out.append(f"--- end of block {i + 1}")
+        out.append("--- end of block")
     return out
 
 
@@ -235,10 +250,15 @@ def output_lines(blocks):
 
 
 def warnings_in(blocks):
+    """Each warning, error or traceback header in the outputs, by its class
+    and the rest of its line (dates, durations and build ids set aside), so a
+    different message of the same class is a change too."""
     c = Counter()
     for b in blocks:
         for m in WARN.finditer(b):
-            c[re.sub(r"\s+", " ", m.group(0)).strip().rstrip(":").strip() or "Traceback"] += 1
+            rest = b[m.end():].split("\n", 1)[0]
+            key = re.sub(r"\s+", " ", m.group(0) + rest).strip()
+            c[OUTPUT_NOISE.sub("#", key)] += 1
     return c
 
 
@@ -261,16 +281,39 @@ def ignored(rel):
     return any(fnmatch.fnmatch(rel, g) for g in IGNORED)
 
 
-def resolve(page_rel: str, href: str):
-    """The file a relative link or image source names, relative to the build
-    root, or None for an external, fragment-only or unparseable one."""
+def site_base(canonical):
+    """The site's own address, from a page's canonical link: its scheme and
+    host (each series is served at the root of its own host)."""
+    if not canonical:
+        return None
+    try:
+        parts = urlsplit(canonical)
+    except ValueError:
+        return None
+    return (parts.scheme, parts.netloc)
+
+
+def resolve(page_rel: str, href: str, base=None):
+    """The file a link or image source names, relative to the build root: a
+    relative or root-absolute one, or an absolute one at the site's own
+    address (``base``, from the canonical link); None for an external,
+    fragment-only or unparseable one."""
     try:
         parts = urlsplit(href)
     except ValueError:
         return None
-    if parts.scheme or parts.netloc or not parts.path:
+    if parts.scheme or parts.netloc:
+        if not base or (parts.scheme, parts.netloc) != base or not parts.path:
+            return None
+        path = parts.path.lstrip("/")
+    elif not parts.path:
         return None
-    target = posixpath.normpath(posixpath.join(posixpath.dirname(page_rel), unquote(parts.path)))
+    else:
+        path = parts.path
+    if path.startswith("/"):
+        target = posixpath.normpath(unquote(path.lstrip("/")))
+    else:
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(page_rel), unquote(path)))
     if target.startswith(".."):
         return None
     return target + ("/index.html" if parts.path.endswith("/") else "")
@@ -365,18 +408,21 @@ def compare(ref: Path, cand: Path, entries=()):
 
     for rel in sorted(r for r in fa & fb if r.endswith(".html") and not ignored(r)):
         x, y = parse(ref / rel), parse(cand / rel)
-        if x.refresh or y.refresh:
-            add(rel, "redirects", multiset_diff(n(rel, "redirects", [x.refresh or ""]), n(rel, "redirects", [y.refresh or ""])))
+        if x.refresh or y.refresh or x.script_target or y.script_target:
+            add(rel, "redirects", multiset_diff(n(rel, "redirects", [x.refresh or "", x.script_target or ""]),
+                                                n(rel, "redirects", [y.refresh or "", y.script_target or ""])))
         add(rel, "structure", [f"{k}: {x.counts[k]} -> {y.counts[k]}"
                                for k in sorted(set(x.counts) | set(y.counts)) if x.counts[k] != y.counts[k]])
         asset = lambda hrefs: [ASSET.sub(r"\1#", h) for h in hrefs]
         add(rel, "links", multiset_diff(n(rel, "links", asset(x.links)), n(rel, "links", asset(y.links))))
         add(rel, "launch-links", multiset_diff(n(rel, "launch-links", x.launch), n(rel, "launch-links", y.launch)))
         add(rel, "source-link", multiset_diff(n(rel, "source-link", x.sources), n(rel, "source-link", y.sources)))
+        base = site_base(y.canonical or x.canonical)
+
         def broken(root, page):
             out = set()
             for href in page.links + page.imgs + page.launch:
-                t = resolve(rel, href)
+                t = resolve(rel, href, base)
                 if t and not (root / t).is_file():
                     out.add(ASSET.sub(r"\1#", t))
             return out
@@ -417,9 +463,22 @@ def compare(ref: Path, cand: Path, entries=()):
         da, db = json.loads(ra.read_text(encoding="utf-8")), json.loads(rb.read_text(encoding="utf-8"))
         add("_rediraffe_redirected.json", "redirects", [f"-{k} -> {v}" for k, v in sorted(da.items()) if db.get(k) != v])
 
+    nb_base = None
+    for r in sorted(fb):
+        if r.endswith(".html") and not ignored(r):
+            nb_base = site_base(parse(cand / r).canonical)
+            if nb_base:
+                break
     for rel in sorted(r for r in fa & fb if r.endswith(".ipynb") and not ignored(r)):
         add(rel, "notebooks", changed_lines(n(rel, "notebooks", notebook_lines(ref / rel)),
                                             n(rel, "notebooks", notebook_lines(cand / rel))))
+        if nb_base:
+            # A file the candidate's notebook names at the site's own address
+            # (e.g. a figure under _static/) must be in the candidate.
+            def named(root):
+                urls = re.findall(r"https?://[^\s)\]\"'<>]+", (root / rel).read_text(encoding="utf-8"))
+                return {t for u in urls if (t := resolve("", u, nb_base)) and not (root / t).is_file()}
+            add(rel, "targets", [f"+broken: {t}" for t in sorted(named(cand) - named(ref))])
     return diffs
 
 
@@ -500,6 +559,10 @@ def main(argv=None):
     ap.add_argument("--lag", default="", help="comma-separated lecture slugs changed since the reference's commit")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args(argv)
+    if yaml is None:
+        print("site-compare: needs pyyaml; run it as tools/site-compare (uv) or install pyyaml (exit 3)",
+              file=sys.stderr)
+        return 3
     for d in (args.reference, args.candidate):
         if not d.is_dir():
             print(f"site-compare: {d} is not a directory", file=sys.stderr)
