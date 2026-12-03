@@ -224,6 +224,10 @@ def test_a_generated_name_both_copies_give_still_blocks(tmp_path):
     # Directive names are case-blind (intro's eigen_I has {prf:Theorem}), and may be indented up to three spaces.
     upper = "```{prf:Theorem}\nT.\n```\n\n```{prf:Proof}\nP.\n```\n\n   ```{prf:lemma}\nL.\n   ```\n\n"
     assert CE.generated_names(lecture("b", upper + one), "b") == {"b-solution-3"}
+    # A name is lower case; an indented directive's options are read; four spaces is no directive.
+    assert CE.generated_names(lecture("b", "```{Exercise}\n```\n"), "b") == {"b-exercise-0"}
+    assert CE.generated_names(lecture("b", "  ```{exercise}\n  :label: x\n  ```\n"), "b") == set()
+    assert CE.generated_names(lecture("b", "    ```{exercise}\n    ```\n"), "b") == set()
     assert not by_reason(CE.entries("dp", repo(tmp_path, copies={"b": old}, pool={"b": new})), "labels")
 
 
@@ -271,6 +275,7 @@ def test_an_added_lecture_moves_the_chapters_after_it(tmp_path):
         assert b.sub("~", one) == b.sub("~", other), (one, other)
     # Another book's section, cited in prose, is a number in prose (dp's os_stochastic: "Section 12.2 of [EDTC]").
     assert b.sub("~", "Section 2.2 of [EDTC]") != b.sub("~", "Section 3.2 of [EDTC]")
+    assert b.sub("~", "Listing 2.1") != b.sub("~", "Listing 3.1")  # no listing is captioned
     # Never a number in prose or code, nor another chapter's.
     for one, other in (("The value is 2.5.", "The value is 3.5."), ("[code] x = 2.5", "[code] x = 3.5"),
                        ("2.5 is", "3.5 is"), ("see (2.7) above", "see (3.7) above"), ("4.1.", "2.1.")):
@@ -311,7 +316,8 @@ def test_the_general_index_sets_aside_only_the_terms_that_differ(tmp_path):
 
 def test_index_terms():
     text = ("# {index}`Title, with a comma <single: Title, with a comma>`\n\n{index}`Bellman equation`\n\n"
-            "```{index} single: Models; On-the-Job Search\n```\n\n```{index}\n:name: x\npair: A; B\nBNF, grammar\n```\n")
+            "```{index} single: Models; On-the-Job Search\n```\n\n```{index} pair: A; B\n```\n\n"
+            "```{index} BNF, grammar\n:name: x\nsingle: Dropped\n```\n")
     assert CE.index_terms(text) == {"Title, with a comma", "Bellman equation", "Models", "On-the-Job Search", "A", "B",
                                     "BNF", "grammar"}
 
@@ -321,17 +327,28 @@ def test_index_terms():
     ("single: Hyperinflation; Cagan model; Rational expectations", {"Hyperinflation", "Cagan model; Rational expectations"}),
     ("pair: A; B; C", {"A", "B; C"}),
     ("double: A; B; C", {"A", "B; C"}),
-    ("triple: A; B; C; D", {"A", "B", "C; D"}),
-    ("see: A; B; C", {"A", "B; C"}),
-    ("seealso: A; B; C", {"A", "B; C"}),
+    ("triple: A; B; C", {"A", "B", "C", "B C", "C, A", "A B"}),
+    # The lines the general index shows: a triple's sub-entries, a see entry's "see ...".
+    ("see: A; B; C", {"A", "see B; C"}),
+    ("seealso: A; B; C", {"A", "see also B; C"}),
     # Untyped: split by commas, each a single entry; "!" marks a main entry.
     ("BNF, !grammar; rules", {"BNF", "grammar", "rules"}),
+    ("!single: M; S", {"M", "S"}),
+    ("single:Tight; Sub", {"Tight", "Sub"}),
+    # A type is case-sensitive, and its colon follows at once: otherwise the entry is untyped.
+    ("single : x", {"single : x"}),
+    ("Single: A; B", {"Single: A", "B"}),
 ])
 def test_index_entries_split_as_sphinx_splits_them(entry, terms):
     assert CE.index_terms(f"```{{index}} {entry}\n```\n") == terms
     # A plain role's text is one single entry, split once too; an indented directive counts.
     assert CE.index_terms("{index}`A; B; C`") == {"A", "B; C"} and CE.index_terms("{index}`A, B`") == {"A, B"}
     assert CE.index_terms(" ```{index} single: Indented\n ```\n") == {"Indented"}
+    # Four spaces make a code block, not a directive; a plain role's "!" marks it main.
+    assert CE.index_terms("    ```{index} single: Code\n    ```\n") == set()
+    assert CE.index_terms("{index}`!Foo`") == {"Foo"}
+    # Only a target at the end makes an explicit one.
+    assert CE.index_terms("{index}`a <b> c`") == {"a <b> c"}
 
 
 def test_an_added_or_dropped_lectures_index_terms_are_set_aside(tmp_path):

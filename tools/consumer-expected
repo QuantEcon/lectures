@@ -57,9 +57,9 @@ Front matter and ``%`` comments reach no check. Its entries:
   section number's line, an equation's number, tag or link, and a figure's,
   table's, exercise's or sphinx-proof statement's caption: never a number
   in prose or code, "Section 12.2 of [EDTC]" included) and in references to
-  a moved chapter's equations. The numbering is computed as Jupyter Book 1 numbers a toc whose every part is
-  ``numbered: true``; another shape gets no numbering entries, with a
-  warning;
+  a moved chapter's equations. The numbering is computed as Jupyter Book 1
+  numbers a toc whose every part is ``numbered: true``; another shape gets
+  no numbering entries, with a warning;
 * **the general index:** the index terms one copy has and the other
   doesn't (a lecture's title is often one), and their initial letters.
 
@@ -224,9 +224,9 @@ def generated_names(text: str, slug: str):
             continue
         options = []
         for following in lines[i + 1:]:
-            if not following.startswith(":"):
+            if not following.lstrip().startswith(":"):
                 break
-            options.append(following)
+            options.append(following.lstrip())
         if not any(o.startswith(":label:") for o in options):
             names.add(f"{slug.lower()}-{kind}-{n}")
         n += 1
@@ -241,36 +241,54 @@ def index_terms(text: str):
     values = []
     for m in INDEX_ROLE.finditer(text):
         inner = re.search(r"<([^<>]*)>\s*$", m.group(1))
-        # A role's explicit target is an entry; a plain role's text is one single entry.
-        values += index_entry(inner.group(1)) if inner else [("single", m.group(1))]
-    lines = text.splitlines()
-    for i, line in enumerate(lines):
+        if inner:
+            # A role's explicit target is read as a full entry.
+            values += index_entry(inner.group(1))
+        else:
+            # A plain role's text is one single entry; a leading "!" marks it main.
+            target = m.group(1)
+            values.append(("single", target[1:] if target.startswith("!") else target))
+    for line in text.splitlines():
         m = INDEX_DIRECTIVE.match(line)
-        if not m:
-            continue
-        body = [m.group(2)]
-        for following in lines[i + 1:]:
-            if following.strip() == m.group(1):
-                break
-            if not following.lstrip().startswith(":"):
-                body.append(following)
-        for entry in body:
-            values += index_entry(entry)
+        # MyST's {index} takes its entries from its argument alone: with no
+        # argument a body is an error, and with one it is dropped.
+        if m:
+            values += index_entry(m.group(2))
     terms = set()
     for kind, value in values:
-        terms |= {part.strip() for part in value.split(";", INDEX_SPLITS[kind]) if part.strip()}
+        terms |= index_lines(kind, value)
     return terms
 
 
 def index_entry(entry: str):
     """An index entry's (type, value) pairs, as Sphinx's process_index_entry
-    reads it: ``type: value``, or untyped values split by commas, each a
-    single entry; a leading ``!`` (a main entry) set aside."""
-    entry = entry.strip().lstrip("!").lstrip()
+    reads it: ``type: value`` (after a ``!`` that marks it main), or else
+    values split by commas, each a single entry (a ``!`` before one set
+    aside). Types are case-sensitive, and the colon follows at once."""
+    entry = entry.strip()
+    typed = entry[1:].lstrip() if entry.startswith("!") else entry
     for kind in INDEX_SPLITS:
-        if entry.startswith(f"{kind}:"):
-            return [(kind, entry[len(kind) + 1:])]
-    return [("single", v.strip().lstrip("!").strip()) for v in entry.split(",") if v.strip()]
+        if typed.startswith(f"{kind}:"):
+            return [(kind, typed[len(kind) + 1:].strip())]
+    out = []
+    for value in entry.split(","):
+        value = value.strip()
+        value = value[1:].lstrip() if value.startswith("!") else value
+        if value:
+            out.append(("single", value))
+    return out
+
+
+def index_lines(kind: str, value: str):
+    """The general index's lines an entry makes, as Sphinx's IndexEntries
+    lists it: each term, a triple's sub-entries, a see entry's "see ..."."""
+    parts = [p.strip() for p in value.split(";", INDEX_SPLITS[kind])]
+    if kind == "triple" and len(parts) == 3:
+        a, b, c = parts
+        return {a, b, c, f"{b} {c}", f"{c}, {a}", f"{a} {b}"}
+    if kind in ("see", "seealso") and len(parts) == 2:
+        return {parts[0], ("see " if kind == "see" else "see also ") + parts[1]}
+    return {p for p in parts if p}
 
 
 def toc_files(path: Path):
@@ -494,8 +512,8 @@ def numbering(*nums):
     line ("45.", "45.2.1."), an equation's ("(45.3)") and its tag or link in
     the notebook, and the caption of a figure, table, exercise, solution or
     sphinx-proof statement ("Theorem 45.1"). Never a number in prose or code,
-    so "2.5" against "3.5" still differs, and neither does a reference to
-    another book's section ("Section 12.2 of [EDTC]")."""
+    so "2.5" against "3.5" still differs, and so does a reference to another
+    book's section ("Section 12.2 of [EDTC]")."""
     n = "|".join(map(str, nums))
     after = "|".join(rf"(?<={re.escape(word)} )" for word in CAPTIONS)
     return (rf"^(?:{n})(?=(?:\.\d+)*\.$)"
