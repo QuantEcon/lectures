@@ -31,10 +31,11 @@
 
 - reason: >-
     A series links a lecture's PDF at its live site's _static/; built from
-    the pool, Sphinx copies a linked file into _downloads/ and links it there.
+    the pool, Sphinx copies a linked file into _downloads/ and links it
+    there. Only the folder is set aside: the file name must still match, so
+    a dropped or different PDF is still a defect.
   checks: [links]
-  # (the _static/ entry below may have set the folder aside as ~ already)
-  lines: '^(https://[a-z.-]+\.quantecon\.org/(_static/(lecture_specific/)?|~).+\.pdf|_downloads/#/.+\.pdf)$'
+  normalise: '^(https://[a-z.-]+\.quantecon\.org/(_static/(lecture_specific/)?|~)[^/]+/|_downloads/#/)(?=[^/]+\.pdf$)'
 
 - reason: >-
     The pool keeps a lecture's files in _static/<slug>/ where the series

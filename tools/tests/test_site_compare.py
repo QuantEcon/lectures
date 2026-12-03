@@ -208,3 +208,175 @@ def test_the_report_is_written_as_markdown_too(tmp_path):
     res, _ = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages), tmp_path)
     md = (tmp_path / "out" / "report.md").read_text()
     assert "| defect | 1 |" in md and "`page.html` · text" in md
+
+
+# ── The review's false negatives (QuantEcon/lectures#129), each a defect now ──
+
+def raw_page(main="", toolbar="", head=""):
+    return f"<html><head>{head}</head><body><header>{toolbar}</header><main><article>{main}</article></main></body></html>"
+
+
+def two(tmp_path, a, b, **kw):
+    return (build(tmp_path / "a", pages={"page.html": a, "other.html": page(figures=0)}, **kw),
+            build(tmp_path / "b", pages={"page.html": b, "other.html": page(figures=0)}, **kw))
+
+
+@pytest.mark.parametrize("before, after", [
+    ("Prices rose in the 1970s.", "Prices rose in the 1980s."),
+    ("The sample starts in 1959-02-01.", "The sample starts in 1969-02-01."),
+    ("A step of 0.2 s.", "A step of 0.3 s."),
+])
+def test_dates_decades_and_numbers_in_prose_are_compared(tmp_path, before, after):
+    ref, cand = two(tmp_path, raw_page(f"<p>{before}</p>"), raw_page(f"<p>{after}</p>"))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "text", "defect") in classes(report)
+
+
+def test_indentation_in_a_code_block_is_compared(tmp_path):
+    a = raw_page('<div class="highlight"><pre>for i in range(3):\n    x = i\n    ax.text(x)\n</pre></div>')
+    b = raw_page('<div class="highlight"><pre>for i in range(3):\n    x = i\nax.text(x)\n</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "code", "defect") in classes(report)
+
+
+def test_indentation_and_dates_in_a_notebook_are_compared(tmp_path):
+    a = {"page.ipynb": notebook("for i in range(3):\n    f(i)\n", "start = '1959-02-01'")}
+    b = {"page.ipynb": notebook("for i in range(3):\nf(i)\n", "start = '1969-02-01'")}
+    res, report = run(build(tmp_path / "a", notebooks=a), build(tmp_path / "b", notebooks=b), tmp_path)
+    assert res.returncode == 1
+    [d] = [d for d in report["differences"] if d["check"] == "notebooks"]
+    assert d["class"] == "defect" and d["count"] == 4
+
+
+def test_a_kernel_change_in_a_notebook_is_compared(tmp_path):
+    nb = json.loads(notebook("x = 1"))
+    nb["metadata"]["kernelspec"] = {"name": "julia-1.9", "language": "julia"}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", notebooks={"page.ipynb": json.dumps(nb)}), tmp_path)
+    assert res.returncode == 1 and ("_notebooks/page.ipynb", "notebooks", "defect") in classes(report)
+
+
+@pytest.mark.parametrize("output", [
+    # IPython's SyntaxError: no traceback header, the error split from its colon.
+    '<div class="output traceback highlight-ipythontb"><pre><span>  Cell In[3], line 1</span>\n<span class="ne">SyntaxError</span><span>:</span> invalid syntax</pre></div>',
+    '<div class="cell_output"><pre>Warning: Maximum number of iterations has been exceeded.</pre></div>',
+    '<div class="cell_output"><pre>WARNING:jax._src.xla_bridge:An NVIDIA GPU may be present</pre></div>',
+    '<div class="output stderr"><pre>something on stderr</pre></div>',
+])
+def test_errors_and_warnings_in_any_shape_block(tmp_path, output):
+    a = raw_page('<div class="cell_output"><pre>[1. 2.]</pre></div>')
+    b = raw_page('<div class="cell_output"><pre>[1. 2.]</pre></div>' + output)
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "warnings", "defect") in classes(report), classes(report)
+
+
+def test_a_figure_file_the_page_names_but_lacks_is_a_defect(tmp_path):
+    ref = build(tmp_path / "a")
+    cand = build(tmp_path / "b")
+    (cand / "_images" / "fig0.png").unlink()
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "figures", "defect") in classes(report)
+
+
+def test_a_lost_link_target_is_a_defect(tmp_path):
+    a = raw_page('<a class="reference download internal" href="_downloads/abc/notes.pdf">notes</a>')
+    ref, cand = two(tmp_path, a, a)
+    (ref / "_downloads" / "abc").mkdir(parents=True)
+    (ref / "_downloads" / "abc" / "notes.pdf").write_bytes(b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "targets", "defect") in classes(report)
+
+
+def test_a_redirect_stubs_target_is_compared(tmp_path):
+    stub = '<meta http-equiv="refresh" content="0; url=https://intro.quantecon.org/{}.html" />'
+    ref, cand = two(tmp_path, raw_page(head=stub.format("ar1_processes")), raw_page(head=stub.format("wrong")))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "redirects", "defect") in classes(report)
+
+
+def test_the_toolbars_launch_links_are_compared(tmp_path):
+    colab = '<a href="https://colab.research.google.com/github/QuantEcon/lecture-dp.notebooks/blob/main/{}.ipynb">Colab</a>'
+    ref, cand = two(tmp_path, raw_page(toolbar=colab.format("page")), raw_page(toolbar=colab.format("other")))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "launch-links", "defect") in classes(report)
+
+
+def test_a_github_link_in_the_prose_is_compared_in_full(tmp_path):
+    link = '<a class="reference external" href="https://github.com/{}/blob/main/quantecon/lss.py">lss.py</a>'
+    ref, cand = two(tmp_path, raw_page(link.format("QuantEcon/QuantEcon.py")), raw_page(link.format("someone/fork")))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "links", "defect") in classes(report)
+
+
+def test_an_external_link_difference_is_a_defect(tmp_path):
+    res, report = run(*two(tmp_path, page(ext=("https://a.org/",)), page(ext=("https://b.org/",))), tmp_path)
+    assert res.returncode == 1 and ("page.html", "links", "defect") in classes(report)
+
+
+def test_a_structure_difference_is_a_defect(tmp_path):
+    a = raw_page('<div class="exercise admonition"><p>Do it.</p></div>')
+    b = raw_page('<div class="admonition"><p>Do it.</p></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "structure", "defect") in classes(report)
+
+
+def test_lag_never_covers_a_new_traceback_or_a_lost_file(tmp_path):
+    a = raw_page('<p>Old text.</p>')
+    b = raw_page('<p>New text.</p><div class="output traceback"><pre>Traceback (most recent call last):\nValueError: x</pre></div>')
+    ref, cand = two(tmp_path, a, b, notebooks={"page.ipynb": notebook("x = 1")})
+    (cand / "_notebooks" / "page.ipynb").unlink()
+    res, report = run(ref, cand, tmp_path, "--lag", "page")
+    got = classes(report)
+    assert ("page.html", "text", "lag") in got
+    assert ("page.html", "warnings", "defect") in got
+    assert ("_notebooks/page.ipynb", "inventory", "defect") in got
+    assert res.returncode == 1
+
+
+def test_lag_matches_top_level_pages_and_notebooks_only(tmp_path):
+    a = {"page.html": page(), "other.html": page(figures=0), "sub/page.html": page(prose=("Old.",))}
+    b = {"page.html": page(), "other.html": page(figures=0), "sub/page.html": page(prose=("New.",))}
+    for root, pages in ((tmp_path / "a", a), (tmp_path / "b", b)):
+        build(root, pages={k: v for k, v in pages.items() if "/" not in k})
+        (root / "sub").mkdir()
+        (root / "sub" / "page.html").write_text(pages["sub/page.html"])
+    res, report = run(tmp_path / "a", tmp_path / "b", tmp_path, "--lag", "page")
+    assert ("sub/page.html", "text", "defect") in classes(report)
+
+
+def test_a_normalise_entry_applies_only_to_the_checks_it_names(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: anchors\n  checks: [links]\n  normalise: 'id\\d+'\n")
+    res, report = run(*two(tmp_path, raw_page("<p>see id12</p>"), raw_page("<p>see id99</p>")), tmp_path,
+                      "--expected", str(expected))
+    assert res.returncode == 1 and ("page.html", "text", "defect") in classes(report)
+
+
+SHARED = Path(__file__).resolve().parent.parent.parent / "sites" / "compare-expected.yml"
+
+
+@pytest.mark.parametrize("ref_href, cand_href, defect", [
+    # The pair the shared list expects: the live site's _static/ against _downloads/.
+    ("https://python.quantecon.org/_static/lecture_specific/linear_algebra/course_notes.pdf",
+     "_downloads/0123456789abcdef0123456789abcdef/course_notes.pdf", False),
+    # A different PDF, or none, is still a defect.
+    ("https://python.quantecon.org/_static/lecture_specific/linear_algebra/course_notes.pdf",
+     "_downloads/0123456789abcdef0123456789abcdef/other_notes.pdf", True),
+    ("https://python.quantecon.org/_static/lecture_specific/linear_algebra/course_notes.pdf", None, True),
+])
+def test_the_shared_lists_pdf_entry_keeps_the_file_name(tmp_path, ref_href, cand_href, defect):
+    link = '<a class="reference {}" href="{}">notes</a>'
+    a = raw_page(link.format("external", ref_href))
+    b = raw_page(link.format("internal", cand_href) if cand_href else "")
+    ref, cand = two(tmp_path, a, b)
+    if cand_href:
+        (cand / cand_href).parent.mkdir(parents=True)
+        (cand / cand_href).write_bytes(b"%PDF")
+    res, report = run(ref, cand, tmp_path, "--expected", str(SHARED))
+    assert (res.returncode == 1) == defect, classes(report)
+
+
+def test_a_crash_is_not_a_defect(tmp_path):
+    ref, cand = build(tmp_path / "a"), build(tmp_path / "b")
+    (cand / "objects.inv").write_bytes(b"not an inventory")
+    res, _ = run(ref, cand, tmp_path)
+    assert res.returncode == 3 and "not a finding" in res.stderr

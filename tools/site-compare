@@ -13,36 +13,52 @@ releases). Every difference is classified:
 
 * ``expected`` — an entry of an expected-difference list matches it; each
   entry gives its reason (the owner, 2026-12-03: the lists are files in this
-  repository, ``sites/<key>/compare-expected.yml`` and the shared
-  ``_base/compare-expected.yml``, changed by reviewed pull request);
+  repository, the shared ``sites/compare-expected.yml`` and a site's
+  ``sites/<key>/compare-expected.yml``, changed by reviewed pull request);
 * ``lag`` — it is on a page whose lecture changed between the reference's
-  commit and the pool's pin (``--lag``): the series moved since its build;
+  commit and the pool's pin (``--lag``): the series moved since its build.
+  Lag never covers a new warning, error or traceback, a lost file or a lost
+  link target, which block whatever moved;
 * ``defect`` — a blocking difference nothing explains;
 * ``reported`` — a difference that never blocks: executed output values,
-  figure pixels, timings (two of a series' own builds already differ there).
+  figure bytes, a new label (two of a series' own builds already differ in
+  outputs and pixels).
 
 What blocks (the owner, 2026-12-03): new or missing warnings, errors and
-tracebacks in cell outputs; a missing or extra figure; and any prose, link,
-label, structure, notebook or file difference not on a list. The checks:
+tracebacks; a missing or extra figure; and any prose, code, link, label,
+structure, notebook or file difference not on a list. The checks:
 
-``inventory``  files only in one build (a page, a notebook, a download);
-``text``       a page's prose, after normalising what every build writes
-               afresh (timestamps, hashes, UUIDs, durations);
-``structure``  counts of exercises, proofs, figures, maths and other blocks;
-``links``      a page's internal and external links;
-``source-link`` the "View Source" / edit links, compared by path within the
-               repository (the repository itself is normalised away, so a
-               link that drops ``lectures/`` is a defect: theme#452);
-``warnings``   warnings, errors and tracebacks named in cell outputs;
-``figures``    the number of figures on a page (blocks) and their bytes in
-               order (reported);
-``outputs``    the text of cell outputs (reported);
-``labels``     the ``objects.inv`` label set: a label the reference had and
-               the candidate lacks blocks (other sites and the editions
-               resolve links against it); a new one is reported;
-``redirects``  ``_rediraffe_redirected.json``: a redirect the candidate lacks;
-``notebooks``  each notebook's cell types and sources (ids and metadata set
-               aside, since the monorepo's ids are content hashes, #149).
+``inventory``    files only in one build (pages, notebooks, other files);
+``text``         a page's prose, with build ids set aside (UUIDs, long hashes,
+                 cache-busting query strings) but every date, number and word
+                 kept;
+``code``         a page's code blocks, line by line with their indentation;
+``structure``    counts of exercises, proofs, maths, tables and other blocks;
+``links``        a page's links (internal and external as one list), with
+                 hashed asset paths set aside;
+``targets``      a link or image the candidate's page names whose file the
+                 candidate lacks, where the reference's page had no such
+                 broken link (a file the candidate lost);
+``launch-links`` the toolbar's links (Colab, notebook download, PDF), which
+                 are not prose links;
+``source-link``  the toolbar's links into a GitHub repository (View Source,
+                 edit), by path within the repository, so a link that drops
+                 ``lectures/`` shows (QuantEcon/quantecon-book-theme#452);
+``redirects``    a redirect stub page's target, and ``_rediraffe_redirected.json``;
+``warnings``     warnings, errors and tracebacks in cell outputs: traceback
+                 and stderr output blocks, and ``…Warning:``, ``…Error:``,
+                 ``WARNING`` lines and traceback headers in any output;
+``figures``      the images on a page: their number, and an image file the
+                 candidate's page names but lacks;
+``figure-bytes`` each ``_images/`` figure's bytes, in order (reported);
+``outputs``      the text of cell outputs, with dates and durations set aside
+                 (reported);
+``labels``       the ``objects.inv`` label set: a lost label blocks (other
+                 sites and the editions resolve links against it), a new one
+                 is reported;
+``notebooks``    each notebook's kernel, and its cells: markdown by text,
+                 code line by line with indentation; ids and other metadata
+                 set aside (the monorepo's ids are content hashes, #149).
 
 An expected-list file is a YAML list of entries::
 
@@ -50,10 +66,11 @@ An expected-list file is a YAML list of entries::
       checks: [text]            # the checks it covers (required)
       pages: ["mccall_*.html"]  # path globs it covers (default: every path)
       lines: '^\\d+\\. '        # optional: only the differing lines this regex
-                                # finds are expected; the rest are classified on
+                                # finds are expected; the rest go on
       normalise: 'zreferences\\.html#id\\d+'  # optional: set aside what this
-                                # regex finds before comparing (the report counts
-                                # the pages where it did)
+                                # regex finds, on the named checks and pages,
+                                # before comparing (the report counts the
+                                # pages where it did)
 
 An entry with neither ``lines`` nor ``normalise`` covers the whole difference.
 
@@ -64,8 +81,8 @@ Usage
 
 REFERENCE and CANDIDATE are the two builds' HTML folders. Writes
 ``report.json`` and ``report.md`` to ``--out`` (default ``site-compare-<KEY>``)
-and prints a summary. Exits 1 if any difference is a defect, 0 otherwise,
-2 on a usage error.
+and prints a summary. Exits 1 if any difference is a defect, 0 if none, 2 on
+a usage error, 3 if the comparison itself fails.
 """
 
 from __future__ import annotations
@@ -75,40 +92,44 @@ import difflib
 import fnmatch
 import hashlib
 import json
+import posixpath
 import re
 import sys
+import traceback
 import zlib
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
-CHECKS = ("inventory", "text", "structure", "links", "source-link", "warnings", "figures",
-          "figure-bytes", "outputs", "labels", "redirects", "notebooks")
+CHECKS = ("inventory", "text", "code", "structure", "links", "targets", "launch-links", "source-link",
+          "redirects", "warnings", "figures", "figure-bytes", "outputs", "labels", "notebooks")
 # Never blocking: two of a series' own builds differ here.
 REPORTED = {"outputs", "figure-bytes"}
+# Never lag: these block whatever moved upstream.
+NEVER_LAG = {"warnings", "inventory", "targets"}
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 KINDS = {"exercise", "solution", "proof", "theorem", "lemma", "definition", "corollary", "proposition",
          "example", "algorithm", "remark", "axiom", "conjecture", "criterion", "assumption", "observation",
-         "property", "admonition", "dropdown", "toggle", "math", "figure", "table", "cell_output"}
-# What every build writes afresh: long hex hashes, cache-busting query strings,
-# UUIDs (Sphinx's ids for unlabelled equations), dates, "Last changed" lines,
-# durations.
-NOISE = re.compile(r"(\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|"
-                   r"\b[0-9a-f]{16,}\b|\?v=[0-9a-f]+|Last changed[^\n]*|Last updated[^\n]*|"
-                   r"\b\d{4}-\d{2}-\d{2}\b|\b\d+(\.\d+)? ?(s|seconds|ms)\b)")
-WARN = re.compile(r"\b(\w+Warning|\w+Error|\w+Exception)(?=:)|Traceback \(most recent call last\)")
-# A link to a file in a GitHub repository: owner, repository, then blob/edit/
-# tree/raw, the branch, and the path the comparison keeps.
-SOURCE = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?:blob|edit|tree|raw)/[^/]+/(?P<path>.*)$")
-# Hashed asset paths in links: their content is compared by the figure check.
+         "property", "admonition", "dropdown", "toggle", "math", "table", "cell_output"}
+# What every build writes afresh, set aside in prose and code: UUIDs (Sphinx's
+# ids for unlabelled equations), long hex hashes and cache-busting strings.
+BUILD_IDS = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b[0-9a-f]{16,}\b|\?v=[0-9a-f]+")
+# In outputs, dates and durations change from run to run too.
+OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?\b|"
+                          r"\b\d+(\.\d+)? ?(s|sec|seconds|ms|µs|us|ns|min)\b")
+WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
+                  re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
-# Files every build writes differently, outside the pages: compared by neither
-# inventory nor bytes.
-IGNORED = ("_sources/*", ".buildinfo", ".doctrees/*", "searchindex.js", "_static/*",
-           "reports/*", "jupyter_execute/*", "_images/*", "_downloads/*")
+SOURCE_REPO = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?:blob|edit|tree|raw)/[^/]+/(?P<path>.*)$")
+LAUNCH = re.compile(r"colab\.research\.google\.com|(^|/)_notebooks/|(^|/)_pdf/|\.ipynb(\?|#|$)|\.pdf(\?|#|$)")
+# Files every build writes differently or that the checks above read in
+# place: compared by neither inventory nor bytes.
+IGNORED = ("_sources/*", ".buildinfo", ".doctrees/*", "searchindex.js", "_static/*", "reports/*",
+           "jupyter_execute/*", "_images/*", "_downloads/*")
 
 
 class Page(HTMLParser):
@@ -118,16 +139,22 @@ class Page(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.stack = []
         self.counts = Counter()
-        self.text, self.outputs = [], []
-        self.ext, self.internal, self.sources, self.imgs = [], [], [], []
+        self.text = []
+        self.code_blocks, self.output_blocks = [], []
+        self.links, self.launch, self.sources, self.imgs, self.main_imgs = [], [], [], [], []
+        self.refresh = None
 
     def flags(self):
         f = set()
         for tag, cls, attrs in self.stack:
-            if tag in ("script", "style", "nav", "header", "footer"):
+            if tag in ("script", "style"):
                 f.add("skip")
-            if "cell_output" in cls:
+            if tag in ("nav", "header", "footer"):
+                f.add("chrome")
+            if "cell_output" in cls or "output" in cls:
                 f.add("output")
+            if tag == "pre":
+                f.add("pre")
             if attrs.get("role") == "main" or tag in ("main", "article"):
                 f.add("main")
         return f
@@ -135,17 +162,32 @@ class Page(HTMLParser):
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         cls = set((a.get("class") or "").split())
+        f = self.flags()
         for c in cls & KINDS:
             self.counts[c] += 1
+        if "output" in cls and ("traceback" in cls or "stderr" in cls):
+            self.counts["output " + ("traceback" if "traceback" in cls else "stderr")] += 1
+        if tag == "meta" and (a.get("http-equiv") or "").lower() == "refresh":
+            m = re.search(r"url=(.+)$", a.get("content") or "", re.I)
+            self.refresh = m.group(1).strip() if m else a.get("content")
         href = a.get("href") or ""
         if tag == "a" and href:
-            m = SOURCE.match(href)
-            if m:
-                self.sources.append(m.group("path"))
-            elif "reference" in cls:
-                (self.ext if "external" in cls else self.internal).append(href)
+            if "reference" in cls:
+                self.links.append(href)
+            elif SOURCE_REPO.match(href) and "main" not in f:
+                self.sources.append(SOURCE_REPO.match(href).group("path"))
+            elif LAUNCH.search(href) and "main" not in f:
+                self.launch.append(href)
         if tag == "img":
-            self.imgs.append(a.get("src", ""))
+            src = a.get("src", "")
+            self.imgs.append(src)
+            if "main" in f or "output" in f:
+                self.main_imgs.append(src)
+        # A new output block, and a new code block outside an output.
+        if "cell_output" in cls or ("output" in cls and tag == "div"):
+            self.output_blocks.append("")
+        elif tag == "pre" and "output" not in f:
+            self.code_blocks.append("")
         if tag not in VOID:
             self.stack.append((tag, cls, a))
 
@@ -157,11 +199,15 @@ class Page(HTMLParser):
 
     def handle_data(self, data):
         f = self.flags()
-        if "skip" in f or not data.strip():
+        if "skip" in f:
             return
         if "output" in f:
-            self.outputs.append(data)
-        elif "main" in f:
+            if self.output_blocks:
+                self.output_blocks[-1] += data
+        elif "pre" in f and "main" in f:
+            if self.code_blocks:
+                self.code_blocks[-1] += data
+        elif "main" in f and "chrome" not in f and data.strip():
             self.text.append(data)
 
 
@@ -171,8 +217,29 @@ def parse(path: Path) -> Page:
     return p
 
 
-def norm(chunks):
-    return [NOISE.sub("#", re.sub(r"\s+", " ", c).strip()) for c in chunks if c.strip()]
+def prose(chunks):
+    return [BUILD_IDS.sub("#", re.sub(r"\s+", " ", c).strip()) for c in chunks if c.strip()]
+
+
+def code_lines(blocks):
+    """Every code block's lines, indentation kept, build ids set aside."""
+    out = []
+    for i, b in enumerate(blocks):
+        out += [BUILD_IDS.sub("#", line.rstrip()) for line in b.splitlines() if line.strip()]
+        out.append(f"--- end of block {i + 1}")
+    return out
+
+
+def output_lines(blocks):
+    return [OUTPUT_NOISE.sub("#", re.sub(r"\s+", " ", b).strip()) for b in blocks if b.strip()]
+
+
+def warnings_in(blocks):
+    c = Counter()
+    for b in blocks:
+        for m in WARN.finditer(b):
+            c[re.sub(r"\s+", " ", m.group(0)).strip().rstrip(":").strip() or "Traceback"] += 1
+    return c
 
 
 def changed_lines(a, b):
@@ -187,11 +254,26 @@ def multiset_diff(a, b):
 
 
 def files(root: Path):
-    return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+    return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
 
 
 def ignored(rel):
     return any(fnmatch.fnmatch(rel, g) for g in IGNORED)
+
+
+def resolve(page_rel: str, href: str):
+    """The file a relative link or image source names, relative to the build
+    root, or None for an external, fragment-only or unparseable one."""
+    try:
+        parts = urlsplit(href)
+    except ValueError:
+        return None
+    if parts.scheme or parts.netloc or not parts.path:
+        return None
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(page_rel), unquote(parts.path)))
+    if target.startswith(".."):
+        return None
+    return target + ("/index.html" if parts.path.endswith("/") else "")
 
 
 def inventory(path: Path):
@@ -211,13 +293,19 @@ def inventory(path: Path):
     return labels
 
 
-def notebook_cells(path: Path):
+def notebook_lines(path: Path):
     nb = json.loads(path.read_text(encoding="utf-8"))
-    out = []
+    ks = (nb.get("metadata") or {}).get("kernelspec") or {}
+    out = [f"[kernelspec] {ks.get('name', '')} {ks.get('language', '')}".rstrip()]
     for c in nb.get("cells", []):
         src = c.get("source", "")
         src = "".join(src) if isinstance(src, list) else src
-        out.append(f"[{c.get('cell_type', '?')}] " + NOISE.sub("#", re.sub(r"\s+", " ", src).strip()))
+        kind = c.get("cell_type", "?")
+        if kind == "code":
+            out += ["[code] " + BUILD_IDS.sub("#", l.rstrip()) for l in src.splitlines() if l.strip()]
+            out.append("[code] --- end of cell")
+        else:
+            out.append(f"[{kind}] " + BUILD_IDS.sub("#", re.sub(r"\s+", " ", src).strip()))
     return out
 
 
@@ -240,7 +328,6 @@ class Entry:
         return check in self.checks and any(fnmatch.fnmatch(page, g) for g in self.pages)
 
 
-
 def load_expected(paths):
     entries = []
     for p in paths:
@@ -257,12 +344,11 @@ def compare(ref: Path, cand: Path, entries=()):
     diffs = []
     normalisers = [e for e in entries if e.normalise is not None]
 
-    def add(page, check, lines, detail=None):
+    def add(page, check, lines, never_blocks=False):
         if lines:
-            diffs.append({"page": page, "check": check, "lines": lines, **({"detail": detail} if detail else {})})
+            diffs.append({"page": page, "check": check, "lines": lines, **({"never_blocks": True} if never_blocks else {})})
 
     def n(page, check, items):
-        """The items with the normalisers that apply set aside."""
         out = list(items)
         for e in normalisers:
             if e.applies(page, check):
@@ -279,53 +365,69 @@ def compare(ref: Path, cand: Path, entries=()):
 
     for rel in sorted(r for r in fa & fb if r.endswith(".html") and not ignored(r)):
         x, y = parse(ref / rel), parse(cand / rel)
-        if x.counts != y.counts:
-            add(rel, "structure", [f"{k}: {x.counts[k]} -> {y.counts[k]}"
-                                   for k in sorted(set(x.counts) | set(y.counts)) if x.counts[k] != y.counts[k]])
+        if x.refresh or y.refresh:
+            add(rel, "redirects", multiset_diff(n(rel, "redirects", [x.refresh or ""]), n(rel, "redirects", [y.refresh or ""])))
+        add(rel, "structure", [f"{k}: {x.counts[k]} -> {y.counts[k]}"
+                               for k in sorted(set(x.counts) | set(y.counts)) if x.counts[k] != y.counts[k]])
         asset = lambda hrefs: [ASSET.sub(r"\1#", h) for h in hrefs]
-        links = multiset_diff(n(rel, "links", asset(x.internal)), n(rel, "links", asset(y.internal)))
-        links += multiset_diff(n(rel, "links", x.ext), n(rel, "links", y.ext))
-        add(rel, "links", links)
-        add(rel, "source-link", multiset_diff(x.sources, y.sources))
-        wa = Counter(m for t in x.outputs for m in WARN.findall(t))
-        wb = Counter(m for t in y.outputs for m in WARN.findall(t))
-        add(rel, "warnings", [f"{k}: {wa[k]} -> {wb[k]}" for k in sorted(set(wa) | set(wb)) if wa[k] != wb[k]])
-        add(rel, "text", changed_lines(n(rel, "text", norm(x.text)), n(rel, "text", norm(y.text))))
-        add(rel, "outputs", changed_lines(n(rel, "outputs", norm(x.outputs)), n(rel, "outputs", norm(y.outputs))))
-        ia = [s for s in x.imgs if s.startswith("_images/")]
-        ib = [s for s in y.imgs if s.startswith("_images/")]
-        if len(ia) != len(ib):
-            add(rel, "figures", [f"figures: {len(ia)} -> {len(ib)}"])
-        else:
+        add(rel, "links", multiset_diff(n(rel, "links", asset(x.links)), n(rel, "links", asset(y.links))))
+        add(rel, "launch-links", multiset_diff(n(rel, "launch-links", x.launch), n(rel, "launch-links", y.launch)))
+        add(rel, "source-link", multiset_diff(n(rel, "source-link", x.sources), n(rel, "source-link", y.sources)))
+        def broken(root, page):
+            out = set()
+            for href in page.links + page.imgs + page.launch:
+                t = resolve(rel, href)
+                if t and not (root / t).is_file():
+                    out.add(ASSET.sub(r"\1#", t))
+            return out
+        add(rel, "targets", [f"+broken: {h}" for h in sorted(broken(cand, y) - broken(ref, x))])
+        wa, wb = warnings_in(x.output_blocks), warnings_in(y.output_blocks)
+        add(rel, "warnings", [f"{k}: {wa[k]} -> {wb[k]}" for k in sorted(set(wa) | set(wb)) if wa[k] != wb[k]]
+            + [f"{k}: {x.counts[k]} -> {y.counts[k]}" for k in ("output traceback", "output stderr")
+               if x.counts[k] != y.counts[k]])
+        add(rel, "text", changed_lines(n(rel, "text", prose(x.text)), n(rel, "text", prose(y.text))))
+        add(rel, "code", changed_lines(n(rel, "code", code_lines(x.code_blocks)), n(rel, "code", code_lines(y.code_blocks))))
+        add(rel, "outputs", changed_lines(n(rel, "outputs", output_lines(x.output_blocks)),
+                                          n(rel, "outputs", output_lines(y.output_blocks))))
+        if len(x.main_imgs) != len(y.main_imgs):
+            add(rel, "figures", [f"images: {len(x.main_imgs)} -> {len(y.main_imgs)}"])
+        fig_a = [s for s in x.main_imgs if "_images/" in s]
+        fig_b = [s for s in y.main_imgs if "_images/" in s]
+        missing = []
+        for s in fig_b:
+            t = resolve(rel, s)
+            if t and not (cand / t).is_file():
+                missing.append(f"-{s}")
+        add(rel, "figures", missing)
+        if len(fig_a) == len(fig_b) and not missing:
             def sha(root, s):
-                p = root / s
-                return hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p.is_file() else None
-            differ = [f"figure {i + 1} of {len(ia)}" for i, (u, v) in enumerate(zip(ia, ib)) if sha(ref, u) != sha(cand, v)]
-            if differ:
-                add(rel, "figure-bytes", differ)
+                t = resolve(rel, s)
+                p = root / t if t else None
+                return hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p and p.is_file() else None
+            add(rel, "figure-bytes", [f"figure {i + 1} of {len(fig_a)}" for i, (u, v) in enumerate(zip(fig_a, fig_b))
+                                      if sha(ref, u) != sha(cand, v)])
 
     la, lb = inventory(ref / "objects.inv"), inventory(cand / "objects.inv")
     if la is not None and lb is not None:
-        gone, new = sorted(la - lb), sorted(lb - la)
-        add("objects.inv", "labels", ["-" + l for l in gone])
-        if new:
-            # A new label never blocks.
-            diffs.append({"page": "objects.inv", "check": "labels", "lines": ["+" + l for l in new], "never_blocks": True})
+        add("objects.inv", "labels", ["-" + l for l in sorted(la - lb)])
+        add("objects.inv", "labels", ["+" + l for l in sorted(lb - la)], never_blocks=True)
 
     ra, rb = ref / "_rediraffe_redirected.json", cand / "_rediraffe_redirected.json"
     if ra.is_file() and rb.is_file():
         da, db = json.loads(ra.read_text(encoding="utf-8")), json.loads(rb.read_text(encoding="utf-8"))
-        lost = [f"-{k} -> {v}" for k, v in sorted(da.items()) if db.get(k) != v]
-        add("_rediraffe_redirected.json", "redirects", lost)
+        add("_rediraffe_redirected.json", "redirects", [f"-{k} -> {v}" for k, v in sorted(da.items()) if db.get(k) != v])
 
     for rel in sorted(r for r in fa & fb if r.endswith(".ipynb") and not ignored(r)):
-        add(rel, "notebooks", changed_lines(n(rel, "notebooks", notebook_cells(ref / rel)),
-                                            n(rel, "notebooks", notebook_cells(cand / rel))))
+        add(rel, "notebooks", changed_lines(n(rel, "notebooks", notebook_lines(ref / rel)),
+                                            n(rel, "notebooks", notebook_lines(cand / rel))))
     return diffs
 
 
-def slug_of(page: str) -> str:
-    return Path(page).stem
+def slug_of(page: str):
+    """The lecture a page or notebook is of: a top-level page or a notebook
+    under _notebooks/, by its file name."""
+    p = Path(page)
+    return p.stem if str(p.parent) in (".", "_notebooks") else None
 
 
 def classify(diffs, entries, lag):
@@ -346,10 +448,10 @@ def classify(diffs, entries, lag):
                 out.append({**d, "lines": taken, "class": "expected", "reason": e.reason, "entry": e.origin})
                 rest = [l for l in rest if l not in taken] if e.lines is not None else []
         if rest:
-            if slug_of(d["page"]) in lag:
-                cls = "lag"
-            elif d["check"] in REPORTED or d.get("never_blocks"):
+            if d["check"] in REPORTED or d.get("never_blocks"):
                 cls = "reported"
+            elif slug_of(d["page"]) in lag and d["check"] not in NEVER_LAG:
+                cls = "lag"
             else:
                 cls = "defect"
             out.append({**d, "lines": rest, "class": cls})
@@ -369,8 +471,7 @@ def write_report(diffs, out: Path, site: str, ref: Path, cand: Path, entries=())
         {"site": site, "reference": str(ref), "candidate": str(cand), "summary": summary,
          "normalised": normalised, "differences": kept},
         indent=1, ensure_ascii=False), encoding="utf-8")
-    md = [f"# site-compare: {site}", "",
-          f"Reference `{ref}`, candidate `{cand}`.", "",
+    md = [f"# site-compare: {site}", "", f"Reference `{ref}`, candidate `{cand}`.", "",
           "| Class | Differences |", "|---|---|"]
     md += [f"| {k} | {v} |" for k, v in summary.items()]
     if normalised:
@@ -384,7 +485,7 @@ def write_report(diffs, out: Path, site: str, ref: Path, cand: Path, entries=())
         for d in rows:
             why = f" — {d['reason']}" if d.get("reason") else ""
             md.append(f"- `{d['page']}` · {d['check']} · {d['count']} line(s){why}")
-            if cls == "defect":
+            if cls in ("defect", "lag"):
                 md += [f"    - `{l[:160]}`" for l in d["lines"][:8]]
     (out / "report.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     return summary
@@ -409,9 +510,14 @@ def main(argv=None):
         print(f"site-compare: {e}", file=sys.stderr)
         return 2
     lag = {s.strip() for s in args.lag.split(",") if s.strip()}
-    diffs = classify(compare(args.reference, args.candidate, entries), entries, lag)
-    out = args.out or Path(f"site-compare-{args.site}")
-    summary = write_report(diffs, out, args.site, args.reference, args.candidate, entries)
+    try:
+        diffs = classify(compare(args.reference, args.candidate, entries), entries, lag)
+        out = args.out or Path(f"site-compare-{args.site}")
+        summary = write_report(diffs, out, args.site, args.reference, args.candidate, entries)
+    except Exception:
+        traceback.print_exc()
+        print("site-compare: the comparison itself failed (exit 3); this is not a finding", file=sys.stderr)
+        return 3
     print(f"site-compare {args.site}: " + ", ".join(f"{v} {k}" for k, v in summary.items()) + f" (report in {out}/)")
     for d in diffs:
         if d["class"] == "defect":
