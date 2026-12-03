@@ -836,3 +836,233 @@ def test_the_shared_lists_site_pages_entry_covers_only_those_pages(tmp_path, nam
     (root_b / name).write_text(raw_page())
     res, report = run(root_a, root_b, tmp_path, "--expected", str(SHARED))
     assert (name, "source-link", cls) in classes(report), classes(report)
+
+
+# --- The PDF book (pdf) ---------------------------------------------------
+
+def make_pdf(path, pages, outline=(), title="Book"):
+    """A small PDF book: each page a list of text lines (Helvetica), an
+    outline of (title, page index) or (title, page index, children)."""
+    objs, n = {}, len(pages)
+    page_ids = [6 + 2 * i for i in range(n)]
+    content_ids = [7 + 2 * i for i in range(n)]
+    nxt = [6 + 2 * n]
+
+    def esc(s):
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    for i, lines in enumerate(pages):
+        stream = "BT /F1 11 Tf 14 TL 72 760 Td " + " ".join(f"({esc(l)}) Tj T*" for l in lines) + " ET"
+        objs[content_ids[i]] = f"<< /Length {len(stream.encode('latin-1'))} >>\nstream\n{stream}\nendstream"
+        objs[page_ids[i]] = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                             f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_ids[i]} 0 R >>")
+
+    def items(entries, parent):
+        ids = list(range(nxt[0], nxt[0] + len(entries)))
+        nxt[0] += len(entries)
+        for k, e in enumerate(entries):
+            d = f"<< /Title ({esc(e[0])}) /Parent {parent} 0 R /Dest [{page_ids[e[1]]} 0 R /Fit]"
+            d += f" /Prev {ids[k - 1]} 0 R" if k else ""
+            d += f" /Next {ids[k + 1]} 0 R" if k < len(ids) - 1 else ""
+            if len(e) > 2 and e[2]:
+                kids = items(e[2], ids[k])
+                d += f" /First {kids[0]} 0 R /Last {kids[-1]} 0 R /Count {len(kids)}"
+            objs[ids[k]] = d + " >>"
+        return ids
+    top = items(list(outline), 5)
+    objs[5] = (f"<< /Type /Outlines /First {top[0]} 0 R /Last {top[-1]} 0 R /Count {len(top)} >>" if top
+               else "<< /Type /Outlines /Count 0 >>")
+    objs[1] = "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>"
+    objs[2] = f"<< /Type /Pages /Kids [{' '.join(f'{p} 0 R' for p in page_ids)}] /Count {n} >>"
+    objs[3] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+    objs[4] = f"<< /Title ({esc(title)}) >>"
+    out, offsets = bytearray(b"%PDF-1.4\n"), {}
+    for i in sorted(objs):
+        offsets[i] = len(out)
+        out += f"{i} 0 obj\n{objs[i]}\nendobj\n".encode("latin-1")
+    xref, size = len(out), max(objs) + 1
+    out += f"xref\n0 {size}\n0000000000 65535 f \n".encode()
+    out += "".join(f"{offsets[i]:010d} 00000 n \n" for i in range(1, size)).encode()
+    out += f"trailer\n<< /Size {size} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+
+
+LECTURE = raw_page("<h1>Lecture One<a class='headerlink' href='#x'>#</a></h1><p>Some prose.</p>"
+                   "<div class='cell_output'><pre>Iteration 25 converged at error 0.001</pre></div>")
+BOOK = [["Book", "Contents"], ["I Part One"],
+        ["Chapter 1. Lecture One", "Some prose here, about 1.5 things.", "CPU times: user 2 s"],
+        ["More prose.", "Iteration 25 converged at error 0.001"],
+        ["Bibliography", "An entry. Econometrica, September 2020."]]
+OUTLINE = [("I Part One", 1, [("Lecture One", 2)]), ("Bibliography", 4)]
+
+
+def books(tmp_path, ref_pages=BOOK, cand_pages=BOOK, ref_outline=OUTLINE, cand_outline=OUTLINE, page_html=LECTURE,
+          cand_html=None):
+    ref, cand = two(tmp_path, page_html, cand_html or page_html)
+    make_pdf(ref / "_pdf" / "book.pdf", ref_pages, ref_outline)
+    make_pdf(cand / "_pdf" / "book.pdf", cand_pages, cand_outline)
+    return ref, cand
+
+
+def changed(pages, page, line, new):
+    out = [list(p) for p in pages]
+    out[page][line] = new
+    return out
+
+
+def test_two_identical_pdf_books_have_no_difference(tmp_path):
+    res, report = run(*books(tmp_path), tmp_path)
+    assert res.returncode == 0 and report["differences"] == [], (res.stderr, report and classes(report))
+
+
+def test_a_lost_pdf_section_blocks(tmp_path):
+    ref, cand = books(tmp_path, cand_outline=[("I Part One", 1, [("Lecture One", 2)])])
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1
+    [d] = [d for d in report["differences"] if d["page"] == "_pdf/book.pdf" and d["class"] == "defect"]
+    assert d["check"] == "pdf" and d["lines"] == ["-section: Bibliography"]
+
+
+def test_a_pdf_sections_changed_prose_is_on_its_lectures_page_and_can_be_lag(tmp_path):
+    ref, cand = books(tmp_path, cand_pages=changed(BOOK, 3, 0, "Other prose."))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("_pdf/book.pdf#page", "pdf", "defect") in classes(report), classes(report)
+    [d] = [d for d in report["differences"] if d["page"] == "_pdf/book.pdf#page"]
+    assert d["lines"] == ["-Moreprose", "+Otherprose"]
+    res, report = run(ref, cand, tmp_path, "--lag", "page")
+    assert res.returncode == 0 and ("_pdf/book.pdf#page", "pdf", "lag") in classes(report)
+
+
+@pytest.mark.parametrize("pages", [
+    # Digits, spacing and line breaks aren't the text.
+    changed(BOOK, 2, 1, "Some  prose here,about 2.7 things."),
+    [BOOK[0], BOOK[1], ["Chapter 7. Lecture One", "Some prose", "here, about 1.5 things.", "CPU times: user 2 s"],
+     BOOK[3], BOOK[4]],
+    # Timings, and a running header (the chapter's, or the book's title) a page break moves.
+    changed(BOOK, 2, 2, "CPU times: user 2 s, sys: 1 ms, total: 3 ms"),
+    [BOOK[0], BOOK[1], BOOK[2], ["Chapter 1. Lecture One"] + BOOK[3] + ["Wall time: 1.2 ms"], BOOK[4]],
+    [BOOK[0], BOOK[1], BOOK[2], ["Book"] + BOOK[3], BOOK[4]],
+    # A chunk moved, as a float's caption is by a page break.
+    [BOOK[0], BOOK[1], ["Chapter 1. Lecture One", "Fig. 1: A caption.", "Some prose here, about 1.5 things."],
+     BOOK[3], BOOK[4]],
+])
+def test_what_isnt_a_pdf_sections_text_is_set_aside(tmp_path, pages):
+    ref_pages = [BOOK[0], BOOK[1], ["Chapter 1. Lecture One", "Some prose here, about 1.5 things.",
+                                    "Fig. 1: A caption."], BOOK[3], BOOK[4]] if "Fig. 1: A caption." in pages[2] else BOOK
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=pages), tmp_path)
+    assert not [d for d in report["differences"] if d["check"] == "pdf"], classes(report)
+
+
+def test_executed_output_the_html_page_shows_is_set_aside(tmp_path):
+    # Output, as the lecture's HTML pages show it, is reported there, not here; other text still blocks.
+    html = raw_page("<h1>Lecture One</h1><div class='cell_output'><pre>State: {}</pre></div>")
+    ref_html, cand_html = html.format("unemployed then employed"), html.format("employed then unemployed")
+    ref_pages, cand_pages = changed(BOOK, 3, 1, "State: unemployed then employed"), changed(BOOK, 3, 1, "State: employed then unemployed")
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=cand_pages, page_html=ref_html,
+                             cand_html=cand_html), tmp_path)
+    assert not [d for d in report["differences"] if d["check"] == "pdf"], classes(report)
+
+
+def test_an_output_line_the_html_page_doesnt_show_is_text(tmp_path):
+    res, report = run(*books(tmp_path, cand_pages=changed(BOOK, 3, 1, "Iteration converged after all")), tmp_path)
+    assert ("_pdf/book.pdf#page", "pdf", "defect") in classes(report)
+
+
+def test_a_pdf_page_count_is_reported(tmp_path):
+    res, report = run(*books(tmp_path, cand_pages=BOOK + [[]]), tmp_path)
+    assert res.returncode == 0 and classes(report) == [("_pdf/book.pdf", "pdf", "reported")]
+    assert report["differences"][0]["lines"] == ["pages: 5 -> 6"]
+
+
+def test_a_pdf_section_with_no_lecture_page_is_keyed_by_its_title(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: the merged bibliography\n  checks: [pdf]\n  pages: ['_pdf/*#bibliography']\n")
+    ref, cand = books(tmp_path, cand_pages=changed(BOOK, 4, 1, "An entry. Econometrica, 2020."))
+    res, report = run(ref, cand, tmp_path)
+    assert ("_pdf/book.pdf#bibliography", "pdf", "defect") in classes(report)
+    res, report = run(ref, cand, tmp_path, "--expected", str(expected))
+    assert res.returncode == 0 and ("_pdf/book.pdf#bibliography", "pdf", "expected") in classes(report)
+
+
+def test_without_pypdf_a_pdf_book_is_a_failure_not_a_finding(tmp_path):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("site_compare_nopdf", str(TOOL))
+    spec = importlib.util.spec_from_loader("site_compare_nopdf", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    module.pypdf = None
+    make_pdf(tmp_path / "book.pdf", BOOK, OUTLINE)
+    with pytest.raises(RuntimeError, match="pypdf"):
+        module.pdf_book(tmp_path / "book.pdf")
+
+
+# --- A CPU fallback on a GPU site (gpu) ------------------------------------
+
+JAX_FALLBACK = ("An NVIDIA GPU may be present on this machine, but a CUDA-enabled jaxlib is not installed. "
+                "Falling back to cpu.")
+
+
+@pytest.mark.parametrize("ref_out, cand_out", [
+    ("[1. 2.]", JAX_FALLBACK),
+    ("[1. 2.]", "No GPU/TPU found, falling back to CPU."),
+    ("NVIDIA-SMI 580.105.08 Driver Version: 580.105.08", "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."),
+    ("[1. 2.]", "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver."),
+    ("[1. 2.]", "/bin/bash: line 1: nvidia-smi: command not found"),
+    ("[CudaDevice(id=0)]", "[CpuDevice(id=0)]"),
+    # The reference fell back too: the candidate's fallback still blocks.
+    (JAX_FALLBACK, JAX_FALLBACK),
+])
+def test_a_cpu_fallback_on_a_gpu_site_blocks_and_is_never_lag(tmp_path, ref_out, cand_out):
+    a = raw_page(f'<div class="cell_output"><pre>{ref_out}</pre></div>')
+    b = raw_page(f'<div class="cell_output"><pre>{cand_out}</pre></div>')
+    ref, cand = two(tmp_path, a, b)
+    res, report = run(ref, cand, tmp_path, "--gpu", "--lag", "page")
+    assert res.returncode == 1 and ("page.html", "gpu", "defect") in classes(report), classes(report)
+    res, report = run(ref, cand, tmp_path)
+    assert not [d for d in report["differences"] if d["check"] == "gpu"]
+
+
+def test_a_page_on_the_gpu_has_no_gpu_difference(tmp_path):
+    out = '<div class="cell_output"><pre>[CudaDevice(id=0)]</pre></div><div class="cell_output"><pre>Tesla T4</pre></div>'
+    res, report = run(*two(tmp_path, raw_page(out), raw_page(out)), tmp_path, "--gpu")
+    assert res.returncode == 0 and report["differences"] == []
+
+
+# --- #131's review: malformed addresses, sizes, units, fractional seconds --
+
+def test_a_malformed_figure_address_is_no_failure(tmp_path):
+    bad = raw_page('<img src="http://[/_images/fig0.png">')
+    res, report = run(*two(tmp_path, bad, bad), tmp_path)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize("before, after", [
+    ("UserWarning: figure 1000x800 is large", "UserWarning: figure 1024x768 is large"),
+    ("UserWarning: read 12kB", "UserWarning: read 15kB"),
+    ("UserWarning: clock 3.1GHz", "UserWarning: clock 2.9GHz"),
+    ("UserWarning: took 1.2h", "UserWarning: took 0.8h"),
+    ("UserWarning: step 15μs", "UserWarning: step 17μs"),
+    ("UserWarning: step 1.5e-3s", "UserWarning: step 2.5e-3s"),
+    ("UserWarning: 12.5it/s", "UserWarning: 14.1it/s"),
+    ("UserWarning: limit 512M", "UserWarning: limit 640M"),
+    ("UserWarning: wrote 100B", "UserWarning: wrote 200B"),
+    ("UserWarning: wrote 1KiB", "UserWarning: wrote 2KiB"),
+    ("UserWarning: wrote 1PB", "UserWarning: wrote 2PB"),
+    ("UserWarning: grew 2.5x", "UserWarning: grew 3.5x"),
+    ("UserWarning: moved +3 units", "UserWarning: moved -3 units"),
+    ("UserWarning: at 2026-12-03 10:41:07.123456", "UserWarning: at 2026-12-03 11:02:59.1"),
+])
+def test_a_warnings_glued_units_sizes_and_fractional_seconds_are_values(tmp_path, before, after):
+    a = raw_page(f'<div class="cell_output"><pre>{before}</pre></div>')
+    b = raw_page(f'<div class="cell_output"><pre>{after}</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert not any(d["check"] == "warnings" for d in report["differences"]), classes(report)
+
+
+def test_an_address_starts_a_token(tmp_path):
+    # "0x5f" inside a name isn't an address: the name is part of the message.
+    a = raw_page('<div class="cell_output"><pre>UserWarning: node a0x5f at 0x7f3a2b</pre></div>')
+    b = raw_page('<div class="cell_output"><pre>UserWarning: node a0x6f at 0x7f00aa</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert ("page.html", "warnings", "defect") in classes(report), classes(report)
