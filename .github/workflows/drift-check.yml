@@ -48,11 +48,15 @@ name: drift-check
 # the run stays red until the entry is settled, and a settlement applies the
 # next night. An entry refused when only its series' pin moved (its canonical
 # copy unchanged) is retried only when some canonical copy next moves (#20).
-# PERMISSIONS: uses the default GITHUB_TOKEN. A PR opened with it does start
-# this workflow's own pull_request run, but the repository's approval policy
-# (all external contributors) holds that run until a maintainer approves it:
-# approve it when reviewing the refresh PR. Once branch protection is on, the
-# push to `drift/refresh` still works (it is not a protected branch).
+# PERMISSIONS: the refresh pull request is pushed and opened with a token from
+# the quantecon-lectures App, for this repository alone, with contents and
+# pull-requests write, minted in the step that uses it
+# (QuantEcon/project-monorepo#27, step 8), so "Allow GitHub Actions to create
+# and approve pull requests" can be off here. GITHUB_TOKEN keeps the rest:
+# reading the repository, and the drift issues (issues: write, in the check
+# job).
+# Once branch protection is on, the push to `drift/refresh` still works (it is
+# not a protected branch).
 
 on:
   workflow_run:
@@ -67,9 +71,7 @@ on:
       - '.github/workflows/drift-check.yml'
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 concurrency:
   group: drift-check
@@ -90,6 +92,10 @@ jobs:
     # After a sync, only run when the sync itself succeeded.
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    # The drift issues and their label.
+    permissions:
+      contents: read
+      issues: write
     outputs:
       refresh_needed: ${{ steps.check.outputs.refresh_needed }}
       violations: ${{ steps.check.outputs.violations }}
@@ -202,13 +208,22 @@ jobs:
 
   refresh:
     needs: check
-    if: (needs.check.outputs.refresh_needed == 'true' || needs.check.outputs.bib_refresh == 'true') && github.event_name != 'pull_request'
+    # Not on a pull request, and a dispatch only from the default branch: this
+    # job holds the App's token.
+    if: >-
+      (needs.check.outputs.refresh_needed == 'true' || needs.check.outputs.bib_refresh == 'true') &&
+      (github.event_name == 'workflow_run' ||
+       (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.repository.default_branch }}
+          # The push below uses the App's token, in its own step's environment.
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
@@ -259,10 +274,27 @@ jobs:
         # opened and the run is red, since pool-check would fail it anyway.
         run: uv run --script tools/assets-report --write-index
 
+      - name: Mint the App's token for this repository
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.LECTURES_APP_ID }}
+          private-key: ${{ secrets.LECTURES_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open or update the refresh pull request
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: |
+          # git pushes with the App's token through this step's environment,
+          # not a file or the command line.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
           git config user.name  'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           # A failing promote prints its summary only after every write, the
