@@ -6,7 +6,7 @@ This repository is the future single source of truth for the QuantEcon lecture s
 
 It sits **downstream** of six live lecture repositories until each one deliberately cuts over. What exists today:
 
-- **The pool:** 335 lectures in `lectures/`, promoted from the series together with the figures and files they use, each with its provenance recorded in [`sync/ledger.yml`](sync/ledger.yml).
+- **The pool:** 338 lectures in `lectures/`, promoted from the series together with the figures and files they use, each with its provenance recorded in [`sync/ledger.yml`](sync/ledger.yml).
 - **The mirror:** every series' lectures, reconstructed on demand from commits pinned in [`sync/state.yml`](sync/state.yml), which a daily job keeps current.
 - **The drift-check:** run after every sync, it proves each pool lecture still equals its source, opens a pull request to refresh the pool when a source moves, and opens an issue when another series' copy diverges.
 - **The promote tool:** it brings lectures into the pool and refuses a lecture name that two series use for different lectures.
@@ -45,7 +45,7 @@ The repository is organised around three layers.
 | Layer | What it is | State today |
 | --- | --- | --- |
 | `mirror/<key>/` | A machine-reconstructed, verbatim copy of each live series' allowlisted paths, pinned to an exact commit. Never hand-edited, never committed. | Reconstructed on demand; **gitignored**. |
-| `lectures/` | The curated **pool** — every canonical lecture, held exactly once. | 335 lectures and their assets, each recorded in [`sync/ledger.yml`](sync/ledger.yml). |
+| `lectures/` | The curated **pool** — every canonical lecture, held exactly once. | 338 lectures and their assets, each recorded in [`sync/ledger.yml`](sync/ledger.yml). |
 | `sites/` | One folder per published site, each a thin **configuration** that selects and orders lectures from the pool. | One per series, six in all, with the rules in [`sites/README.md`](sites/README.md); [`site-build.yml`](.github/workflows/site-build.yml) builds all six from them. |
 
 ### Why we commit only SHAs, not the mirror
@@ -84,6 +84,7 @@ The repository is organised around three layers.
 │   ├── bib-merge     # merges the series' bibliographies into the pool's one file; checks it
 │   ├── pool-check    # checks the pool keeps its layout conventions, and the environment lists what it installs
 │   ├── assets-report # audits the files beside the lectures; writes and checks the _shared/ index
+│   ├── affected-sites # which sites a change reaches: what a pull request or a push to main builds
 │   ├── stage-site    # copies one site's pages, files, _config.yml and _toc.yml into lectures/ for a build, and out again
 │   ├── site-matrix   # reads each built site's site.yml into the build workflow's matrix
 │   ├── execution-report # after a build: what it executed or took from the cache, page by page
@@ -95,7 +96,7 @@ The repository is organised around three layers.
     ├── drift-check.yml  # runs after sync: drift issues, refresh PR (pool and bibliography), red on a pool edit or a refused refresh; the assets report
     ├── pool-check.yml   # runs tools/pool-check and the _shared/ index check on pull requests that touch the pool or the sites
     ├── publish.yml      # by hand: builds one site with site-build.yml and releases it in its target repository with the App's token (a test double until the site's cutover)
-    ├── site-build.yml   # builds the sites it names (all six) from the pool, strict, HTML; keeps the HTML and the execution report; previews each site on a pull request; publishes nothing
+    ├── site-build.yml   # builds the sites it names (all six) from the pool, strict: HTML, notebooks and, for five, the PDF; keeps them and the execution report; previews each site on a pull request; publishes nothing itself (publish.yml calls it)
     └── tests.yml        # runs tools/tests on pull requests
 ```
 
@@ -167,7 +168,7 @@ One consequence of keeping a single file: a lecture whose own refresh is refused
 
 Four outcomes: **refresh** (the canonical copy moved upstream; CI runs `promote --refresh` and opens a pull request; an entry the refresh refuses is listed with promote's reason, in that pull request when one is opened and always in the red run's refresh step; the usual reason is a same-name copy edited to differ, which `sync/canonical.yml` or upstream settles; while the entry's canonical copy differs from its ledger record the run stays red every night until it is settled, and a settlement applies the next night), **drift** (a non-canonical copy diverged from its canonical home, a copy was removed, a watched toc changed or lists a lecture the pool does not hold, or two published sites hold different lectures under one name, or a site's copy of its series' files no longer matches them, `site-stale`, described in [`sites/README.md`](sites/README.md); each becomes an issue that closes itself when the finding clears), **violation** (the pool itself was edited; the job goes red), and **info** (a copy is merely stale, or a divergence converged). [`drift-check.yml`](.github/workflows/drift-check.yml) runs it after every `sync`.
 
-One kind of copy is never watched. A **consumer** series (`class: consumer` in `sync/manifest.yml`, today `dp`) only republishes other series' lectures, so its copies are recorded as `superseded` and are expected to go stale. Its `_toc.yml` is watched, though: the pool's `dp` selection is promoted from it, so a change there means re-running that promotion with the refresh's exclusions (`PROMOTE_EXCLUDE` in [`drift-check.yml`](.github/workflows/drift-check.yml); today `tools/promote --toc dp --exclude jax`), then `--accept-toc dp`. Accepting alone clears that issue but leaves a newly listed lecture out of the pool, which the check then reports as `toc-unpromoted`.
+One kind of copy is never watched. A **consumer** series (`class: consumer` in `sync/manifest.yml`, today `dp`) only republishes other series' lectures, so its copies are recorded as `superseded` and are expected to go stale. Its `_toc.yml` is watched, though: the pool's `dp` selection is promoted from it, so a change there means re-running that promotion with the refresh's exclusions (`PROMOTE_EXCLUDE` in [`drift-check.yml`](.github/workflows/drift-check.yml); today empty, so `tools/promote --toc dp`), then `--accept-toc dp`. Accepting alone clears that issue but leaves a newly listed lecture out of the pool, which the check then reports as `toc-unpromoted`.
 
 Lecture names are unique across the published sites, not only in the pool: a link that leaves a site resolves by name, so two sites that publish different lectures under one name send readers to the wrong one. The check reads every canonical-eligible series' `_toc.yml`, whether its lectures are in the pool yet or not, and a name two of them list must be one lecture in both, by promote's rule (`name-shared`). A consumer's toc is not read for this: it only republishes.
 
@@ -256,7 +257,7 @@ The move is planned in ten stages: reorganise first on today's toolchain (Jupyte
 9. **mystmd, after the cutovers**: every site built on mystmd, publishing nothing, as the second phase's first step (2026-11-27; it was "mystmd builds alongside", from stage 3).
 10. **One engine switch** for all series and editions together, after full testing: the end of the second phase.
 
-As of 2026-11-27, stage 3, the publishing pathway, is under way. Every site builds from the pool in CI on Jupyter Book 1, with its notebooks and, for the five that publish one, its PDF. Publishing through a release in each series' repository, and its rehearsal on the test double, come next.
+As of 2026-12-03, stage 3, the publishing pathway, is complete. Every site builds from the pool in CI on Jupyter Book 1, with its notebooks and, for the five that publish one, its PDF, and each pull request previews the sites it reaches. [`publish.yml`](.github/workflows/publish.yml) publishes a site through a release in its target repository, rehearsed with a rollback on the test double. Stage 4, the shadow builds, is under way: a site built here is compared with the series' own build, every difference classified (QuantEcon/project-monorepo#26).
 
 ## Licence
 
