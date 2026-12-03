@@ -187,6 +187,7 @@ def renumber_entry(mapping, pages="['*']"):
     ("(2.7)", "(4.7)", True),   # the wrong chapter
     ("(3.7)", "(3.7)", True),   # the candidate's 3 is the new number, which the reference's 3 isn't
     ("(5.7)", "(5.7)", False),  # a number no entry finds is compared as it is
+    ("(4.7)", "(4.7)", False),  # found, but neither an old nor a new number: left as it is on both sides
 ])
 def test_a_renumber_entry_expects_the_new_number_and_nothing_else(tmp_path, ref_text, cand_text, blocks):
     expected = tmp_path / "expected.yml"
@@ -221,7 +222,44 @@ def test_a_number_one_entry_renumbered_isnt_renumbered_again(tmp_path, order):
     assert classes(report) == [("_notebooks/page.ipynb", "notebooks", "defect"), ("page.html", "text", "defect")]
 
 
+@pytest.mark.parametrize("loose", [False, True])
+def test_a_loose_pattern_over_a_chain_still_renumbers_once(tmp_path, loose):
+    # A pattern that could match straight after a `~` (no `(` before the
+    # number), in two overlapping entries over the chain 44 -> 45 -> 46 -> 47.
+    pattern = "\\b(?:44|45|46|47)\\b(?=\\.\\d)" if loose else "(?<=\\()(?:44|45|46|47)(?=\\.\\d)"
+    entry = (f"- reason: chain\n  checks: [text]\n  normalise: '{pattern}'\n"
+             "  renumber: {44: 45, 45: 46, 46: 47}\n")
+    expected = tmp_path / "expected.yml"
+    expected.write_text(entry + entry)
+    a = {"page.html": page(prose=("(44.1)",)), "other.html": page(figures=0)}
+    for cand, blocks in (("(45.1)", False), ("(46.1)", True), ("(44.1)", True)):
+        out = tmp_path / cand
+        res, report = run(build(out / "a", pages=a), build(out / "b", pages={**a, "page.html": page(prose=(cand,))}),
+                          out, "--expected", str(expected))
+        assert res.returncode == (1 if blocks else 0), (cand, report["differences"])
+
+
+def test_a_renumber_entry_applies_to_links_too(tmp_path):
+    # Every paired check marks the reference's side; links stands in for the
+    # ones the text and notebook tests don't reach.
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: r\n  checks: [links]\n  normalise: '(?<=v)\\d(?=\\.html)'\n  renumber: {2: 3}\n")
+    # External addresses, so the targets check (a link to a missing file) stays out of it.
+    a = {"page.html": page(ext=("https://example.org/v2.html",)), "other.html": page(figures=0)}
+    for cand, blocks in (("v3.html", False), ("v2.html", True)):
+        out = tmp_path / cand
+        res, report = run(build(out / "a", pages=a),
+                          build(out / "b", pages={**a, "page.html": page(ext=("https://example.org/" + cand,))}),
+                          out, "--expected", str(expected))
+        assert res.returncode == (1 if blocks else 0), (cand, report["differences"])
+        if blocks:
+            assert classes(report) == [("page.html", "links", "defect")]
+
+
 @pytest.mark.parametrize("bad", ["  renumber: {2: 3}\n", "  normalise: '\\d'\n  renumber: [2, 3]\n",
+                                 # not one to one, not numbers
+                                 "  normalise: '\\d'\n  renumber: {2: 3, 4: 3}\n", "  normalise: '\\d'\n  renumber: {2: }\n",
+                                 "  normalise: '\\d'\n  renumber: {'2': 3}\n", "  normalise: '\\d'\n  renumber: {2: [3]}\n",
                                  "  normalise: '\\d'\n  renumber: {}\n"])
 def test_a_renumber_entry_needs_its_pattern_and_a_map(tmp_path, bad):
     expected = tmp_path / "expected.yml"

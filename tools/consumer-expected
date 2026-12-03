@@ -59,9 +59,12 @@ Front matter and ``%`` comments reach no check. Its entries:
   in prose or code, "Section 12.2 of [EDTC]" included) and in references to
   a moved chapter's equations. Each maps the series' number to the site's
   (site-compare's ``renumber``), so a page left with its old number, or a
-  reference to the wrong chapter, still blocks. The numbering is computed
-  as Jupyter Book 1 numbers a toc whose every part is ``numbered: true``;
-  another shape gets no numbering entries, with a warning;
+  reference to the wrong chapter, still blocks in its text and notebook
+  (not in a caption a code cell's output prints, which is only reported,
+  nor on a lagging lecture's page, whose text its lag entry covers). The
+  numbering is computed as Jupyter Book 1 numbers a toc whose every part
+  is ``numbered: true``; another shape gets no numbering entries, with a
+  warning;
 * **the general index:** the index terms one copy has and the other
   doesn't (a lecture's title is often one), and their initial letters.
 
