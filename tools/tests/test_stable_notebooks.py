@@ -174,6 +174,28 @@ def test_a_stable_notebook_is_left_as_it_is(tmp_path):
     assert "1 notebook(s) read, 0 given content ids" in res.stdout
 
 
+def test_a_notebook_written_with_unsorted_keys_is_written_back_sorted(tmp_path):
+    nb = build(PAGE)
+    path = tmp_path / "page.ipynb"
+    path.write_text(json.dumps({"nbformat_minor": nb["nbformat_minor"], "cells": nb["cells"],
+                                "nbformat": 4, "metadata": nb["metadata"]}, indent=1, ensure_ascii=False),
+                    encoding="utf-8")
+
+    assert run(tmp_path).returncode == 0
+    text = path.read_text(encoding="utf-8")
+
+    assert text == json.dumps(json.loads(text), indent=1, sort_keys=True, ensure_ascii=False)
+
+
+def test_a_file_that_is_not_utf8_fails_the_step_and_names_it(tmp_path):
+    (tmp_path / "bad.ipynb").write_bytes(b"\xff\xfe{}")
+
+    res = run(tmp_path)
+
+    assert res.returncode == 1
+    assert "bad.ipynb: not UTF-8" in res.stderr
+
+
 @pytest.mark.parametrize("text", ["not json", json.dumps({"metadata": {}})])
 def test_a_file_that_is_not_a_notebook_fails_the_step(tmp_path, text):
     (tmp_path / "bad.ipynb").write_text(text, encoding="utf-8")

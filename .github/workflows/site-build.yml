@@ -725,11 +725,17 @@ jobs:
             exit 1
           fi
           echo "$n notebooks copied into _build/html/_notebooks/"
-          # sphinx-tojupyter gives every cell a random id and stamps the
-          # build time, so each release would rewrite every notebook in the
-          # companion repository: ids from each cell's content, and no date
-          # (QuantEcon/project-monorepo#149).
-          python tools/stable-notebooks _build/html/_notebooks
+
+      # sphinx-tojupyter gives every cell a random id and stamps the build
+      # time, so each release would rewrite every notebook in the companion
+      # repository: ids from each cell's content, and no date
+      # (QuantEcon/project-monorepo#149). A login shell, as for every tool
+      # from the staging on: on the GPU machine only a login shell has the
+      # environment's `python`.
+      - name: Give the notebooks stable ids and no build date
+        if: ${{ steps.notebooks.outcome == 'success' }}
+        shell: bash -l {0}
+        run: python tools/stable-notebooks _build/html/_notebooks
 
       # The PDF, as the series build theirs (pdflatex builder, -n -W), reusing
       # the HTML build's Sphinx environment, so it re-reads and executes no

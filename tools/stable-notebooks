@@ -19,8 +19,9 @@ it depends on its content alone:
   the order the cells come, so the ids stay unique within the notebook, as
   nbformat requires (``^[a-zA-Z0-9-_]+$``, 1 to 64 characters). Inserting,
   removing or editing a cell changes no other cell's id, unlike ids numbered
-  by position. A notebook older than nbformat 4.5 has no ids and is given
-  none.
+  by position; the one exception is a repeated cell, whose later copies are
+  renumbered when an earlier copy is added, removed or edited. A notebook
+  older than nbformat 4.5 has no ids and is given none.
 * **``metadata.date`` is removed.** Nothing reads it (a search of the
   QuantEcon organisation's code finds only sphinx-tojupyter setting it), and
   the companion's commit and the release already say when it was built.
@@ -91,7 +92,10 @@ def dumps(nb):
 
 def rewrite(path):
     """Stabilise one notebook file; return whether its bytes changed."""
-    before = path.read_text(encoding="utf-8")
+    try:
+        before = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{path}: not UTF-8 ({e.reason})") from None
     try:
         nb = json.loads(before)
     except json.JSONDecodeError as e:
