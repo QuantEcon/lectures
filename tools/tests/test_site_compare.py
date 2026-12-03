@@ -580,8 +580,8 @@ def test_without_a_canonical_in_the_candidate_the_references_is_used_and_the_los
     res, report = run(ref, cand, tmp_path)
     got = classes(report)
     assert ("_notebooks/page.ipynb", "targets", "defect") in got
-    [links] = [d for d in report["differences"] if d["check"] == "links"]
-    assert links["lines"] == ["-canonical: https://python.quantecon.org/page.html"]
+    [c] = [d for d in report["differences"] if d["check"] == "canonical"]
+    assert c["lines"] == ["-https://python.quantecon.org/page.html"] and c["class"] == "defect"
     assert res.returncode == 1
 
 
@@ -608,6 +608,12 @@ def test_a_notebook_url_inside_an_html_attribute_is_checked(tmp_path):
     ("LinAlgWarning: Ill-conditioned matrix (rcond=1.17e-17)", "LinAlgWarning: Ill-conditioned matrix (rcond=2.3e-18)"),
     ("Warning: stopped at 500 iterations with error 1.2e-05", "Warning: stopped at 512 iterations with error 9.8e-06"),
     ("UserWarning: cache written to /tmp/tmpab12cd/x.npz at 10:41:07", "UserWarning: cache written to /tmp/tmpzz99yy/x.npz at 11:02:59"),
+    # A value that ends a sentence, or carries a unit.
+    ("UserWarning: Failed to converge, error = 3.2e-05.", "UserWarning: Failed to converge, error = 3.2e-06."),
+    ("OptimizeWarning: maxfev = 600.", "OptimizeWarning: maxfev = 601."),
+    ("ResourceWarning: allocation of 512MB exceeds 10% of free memory", "ResourceWarning: allocation of 1024MB exceeds 10% of free memory"),
+    ("UserWarning: finished at 12:34:56.", "UserWarning: finished at 12:34:57."),
+    ("UserWarning: took -3.5 units at 45% load", "UserWarning: took -3.4 units at 46% load"),
 ])
 def test_a_warnings_values_addresses_and_paths_are_not_a_new_message(tmp_path, before, after):
     a = raw_page(f'<div class="cell_output"><pre>{before}</pre></div>')
@@ -630,3 +636,184 @@ def test_without_pyyaml_the_tool_fails_and_reports_no_finding(tmp_path):
                           "--site", "dp", "--out", str(tmp_path / "out")],
                          capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(fake)})
     assert res.returncode == 3 and "pyyaml" in res.stderr
+
+
+# ── The third delta review's nits (QuantEcon/lectures#129), each pinned ──
+
+def test_a_root_absolute_link_on_a_site_under_a_path_resolves_under_it(tmp_path):
+    link = '<a class="reference download internal" href="/lecture-dp/_downloads/abc/notes.pdf">notes</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=DP_CANON), raw_page(link, head=DP_CANON))
+    add_file(ref, "_downloads/abc/notes.pdf", b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [["+broken: _downloads/abc/notes.pdf"]]
+
+
+def test_a_root_absolute_link_outside_a_site_under_a_path_names_no_file_of_it(tmp_path):
+    link = '<a class="reference internal" href="/_downloads/abc/notes.pdf">notes</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=DP_CANON), raw_page(link, head=DP_CANON))
+    add_file(ref, "_downloads/abc/notes.pdf", b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert not any(d["check"] == "targets" for d in report["differences"]), classes(report)
+
+
+def test_another_site_on_the_same_host_is_not_this_build(tmp_path):
+    # quantecon.github.io serves dp, the test double and others, each under
+    # its own path. Neither address is under /lecture-dp/; the first is as long
+    # as it, the second at the host's root, so reading either as this build's
+    # would name the reference's _static/page/graph.png.
+    urls = ("https://quantecon.github.io/lecture-xx/_static/page/graph.png",
+            "https://quantecon.github.io/_static/page/graph.png")
+    nbs = {"page.ipynb": notebook(*(f"![graph]({u})" for u in urls))}
+    ref, cand = two(tmp_path, raw_page(head=DP_CANON), raw_page(head=DP_CANON), notebooks=nbs)
+    add_file(ref, "_static/page/graph.png")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 0 and report["differences"] == [], classes(report)
+
+
+def test_a_pages_targets_use_the_references_canonical_when_the_candidate_has_none(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    link = '<a class="reference external" href="https://python.quantecon.org/_static/notes.pdf">notes</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=canon), raw_page(link))
+    add_file(ref, "_static/notes.pdf", b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [["+broken: _static/notes.pdf"]]
+
+
+@pytest.mark.parametrize("href", [
+    "https://PYTHON.QuanteCon.org/_static/notes.pdf",
+    "https://python.quantecon.org:443/_static/notes.pdf",
+    "//python.quantecon.org/_static/notes.pdf",
+    "https://python.quantecon.org//_static/notes.pdf",
+])
+def test_the_sites_own_address_in_any_spelling(tmp_path, href):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    link = f'<a class="reference external" href="{href}">notes</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=canon), raw_page(link, head=canon))
+    add_file(ref, "_static/notes.pdf", b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [["+broken: _static/notes.pdf"]]
+
+
+@pytest.mark.parametrize("canonical", ["ftp://python.quantecon.org/page.html", "https://python.quantecon.org/xpage.html"])
+def test_a_canonical_that_does_not_name_the_page_gives_no_wrong_address(tmp_path, canonical):
+    # ftp is no site address; xpage.html is not page.html, so the site is at its folder.
+    canon = f'<link rel="canonical" href="{canonical}" />'
+    link = '<a class="reference external" href="https://python.quantecon.org/_static/notes.pdf">notes</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=canon), raw_page(link, head=canon))
+    add_file(ref, "_static/notes.pdf", b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    got = [d["lines"] for d in report["differences"] if d["check"] == "targets"]
+    assert got == ([] if canonical.startswith("ftp") else [["+broken: _static/notes.pdf"]])
+
+
+@pytest.mark.parametrize("href, target", [("/", "index.html"), ("/sub/", "sub/index.html"), ("sub/", "sub/index.html")])
+def test_a_folder_link_names_its_index_page(tmp_path, href, target):
+    link = f'<a class="reference internal" href="{href}">home</a>'
+    ref, cand = two(tmp_path, raw_page(link), raw_page(link))
+    add_file(ref, target, b"<html></html>")
+    res, report = run(ref, cand, tmp_path)
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [[f"+broken: {target}"]]
+
+
+def test_a_directory_style_canonical_gives_the_sites_address(tmp_path):
+    for root in (tmp_path / "a", tmp_path / "b"):
+        build(root)
+        canon = '<link rel="canonical" href="https://quantecon.github.io/lecture-dp/sub/" />'
+        link = '<a class="reference external" href="https://quantecon.github.io/lecture-dp/_static/notes.pdf">n</a>'
+        add_file(root, "sub/index.html", raw_page(link, head=canon).encode())
+    add_file(tmp_path / "a", "_static/notes.pdf", b"%PDF")
+    res, report = run(tmp_path / "a", tmp_path / "b", tmp_path)
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [["+broken: _static/notes.pdf"]]
+
+
+def test_plotlys_bundle_is_not_a_redirect_script(tmp_path):
+    # Like plotly.min.js: a `target="_blank"` and reads of location.href, no redirect.
+    bundle = '<script>function f(t){t.target="_blank";var u=window.location.href;return u}</script>'
+    res, report = run(*two(tmp_path, raw_page("<p>x</p>"), raw_page("<p>x</p>" + bundle)), tmp_path)
+    assert not any(d["check"] == "redirects" for d in report["differences"]), classes(report)
+
+
+@pytest.mark.parametrize("before, after", [
+    ("UserWarning: casting float64 to float32", "UserWarning: casting float32 to float16"),
+    ("RuntimeWarning: divide by zero encountered in log10", "RuntimeWarning: divide by zero encountered in log2"),
+    ("ImportWarning: 'h5py' is slow", "ImportWarning: 'h6py' is slow"),
+    # A version is kept whole.
+    ("DeprecationWarning: removed in 1.2.3", "DeprecationWarning: removed in 1.9.3"),
+    ("DeprecationWarning: removed in 1.10.0", "DeprecationWarning: removed in 1.20.0"),
+    ("UserWarning: numpy 1.26.4 found", "UserWarning: numpy 2.16.4 found"),
+    ("UserWarning: Expected 2D array, got 1D array", "UserWarning: Expected 2D array, got 3D array"),
+    ("UnicodeWarning: 'utf-8' codec", "UnicodeWarning: 'utf-16' codec"),
+    ("UserWarning: needs a 64bit build", "UserWarning: needs a 32bit build"),
+])
+def test_digits_inside_a_name_in_a_warning_are_part_of_its_message(tmp_path, before, after):
+    a = raw_page(f'<div class="cell_output"><pre>{before}</pre></div>')
+    b = raw_page(f'<div class="cell_output"><pre>{after}</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "warnings", "defect") in classes(report), classes(report)
+
+
+def test_a_canonical_change_on_a_lag_page_is_never_lag(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/{}.html" />'
+    ref, cand = two(tmp_path, raw_page("<p>Old.</p>", head=canon.format("page")),
+                    raw_page("<p>New.</p>", head=canon.format("elsewhere")))
+    res, report = run(ref, cand, tmp_path, "--lag", "page")
+    got = classes(report)
+    assert ("page.html", "text", "lag") in got and ("page.html", "canonical", "defect") in got
+
+
+def test_a_normalise_entry_can_set_a_canonical_aside(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: the staging copy's address\n  checks: [canonical]\n  normalise: '^https://[^/]+/'\n")
+    canon = '<link rel="canonical" href="https://{}/page.html" />'
+    ref, cand = two(tmp_path, raw_page("<p>x</p>", head=canon.format("python.quantecon.org")),
+                    raw_page("<p>x</p>", head=canon.format("staging.example.org")))
+    res, report = run(ref, cand, tmp_path, "--expected", str(expected))
+    assert res.returncode == 0 and report["differences"] == [], classes(report)
+    assert report["normalised"][0]["pages"] == 1
+
+
+def test_a_changed_canonical_is_reported_once_under_canonical_alone(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/{}.html" />'
+    res, report = run(*two(tmp_path, raw_page("<p>x</p>", head=canon.format("page")),
+                           raw_page("<p>x</p>", head=canon.format("other"))), tmp_path)
+    assert classes(report) == [("page.html", "canonical", "defect")]
+
+
+def test_a_double_slash_under_a_sites_path_resolves_in_the_build(tmp_path):
+    link = '<a class="reference download internal" href="/lecture-dp//_downloads/abc/notes.pdf">notes</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=DP_CANON), raw_page(link, head=DP_CANON))
+    add_file(ref, "_downloads/abc/notes.pdf", b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [["+broken: _downloads/abc/notes.pdf"]]
+
+
+@pytest.mark.parametrize("redirect", ["window.location = target;", "window.location.href = target;",
+                                      "window.location.replace(target);", "location.assign(target);"])
+def test_a_redirect_stubs_script_target_in_any_form_is_compared(tmp_path, redirect):
+    stub = '<script>var target = "https://intro.quantecon.org/{}.html"; ' + redirect + '</script>'
+    ref, cand = two(tmp_path, raw_page(head=stub.format("ar1")), raw_page(head=stub.format("wrong")))
+    res, report = run(ref, cand, tmp_path)
+    assert ("page.html", "redirects", "defect") in classes(report), classes(report)
+
+
+def test_a_root_absolute_figure_under_a_sites_path_is_found(tmp_path):
+    img = '<img src="/lecture-dp/_images/fig0.png">'
+    res, report = run(*two(tmp_path, raw_page(img, head=DP_CANON), raw_page(img, head=DP_CANON)), tmp_path)
+    assert not any(d["check"] == "figures" for d in report["differences"]), classes(report)
+
+
+def test_a_port_is_a_default_only_for_its_own_scheme(tmp_path):
+    # :443 is https's default, not http's: http://host:443/ is another address.
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    link = '<a class="reference external" href="http://python.quantecon.org:443/_static/notes.pdf">notes</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=canon), raw_page(link, head=canon))
+    add_file(ref, "_static/notes.pdf", b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert not any(d["check"] == "targets" for d in report["differences"]), classes(report)
+
+
+def test_a_figure_at_an_absolute_address_missing_from_both_builds_is_no_difference(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    img = '<img src="https://python.quantecon.org/_images/remote.png">'
+    res, report = run(*two(tmp_path, raw_page(img, head=canon), raw_page(img, head=canon)), tmp_path)
+    assert res.returncode == 0 and report["differences"] == [], classes(report)
