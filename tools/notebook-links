@@ -34,7 +34,8 @@ tools/stable-notebooks, whose cell ids then hash the rewritten source.
 left in a markdown cell (a form not listed above, such as ``../_static/``),
 or in a code cell (promote's rule 7 makes a QuantEcon address in code
 relative too, and a notebook reading one fails in Colab), is reported as a
-``::warning::`` naming the notebook and the reference. The build goes on.
+``::warning::`` naming the notebook and the reference, once for each kind of
+cell it is in. The build goes on.
 
 Usage
 -----
@@ -42,7 +43,8 @@ Usage
     python tools/notebook-links --url URL DIR [DIR ...]
 
 ``--site`` reads the address from ``sites/<KEY>/site.yml``'s ``url``;
-``--url`` gives it. Rewrites every ``*.ipynb`` under each DIR and prints how
+``--url`` gives it. Either way it must be an https address with a host; a
+missing last slash is added. Rewrites every ``*.ipynb`` under each DIR and prints how
 many it read and how many it changed. Exits 1 if a file is not a notebook,
 2 on a usage error (no such directory, no ``url``).
 """
@@ -122,9 +124,9 @@ def rewrite(path, url):
     if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
         raise ValueError(f"{path}: not a notebook (no cells list)")
     changed = rewrite_notebook(nb, url)
-    for kind, ref in left_over(nb):
-        print(f"::warning::notebook-links: {path}: a relative link in a {kind} cell is left as it is, "
-              f"and won't reach the file in Colab or downloaded: {ref}")
+    for kind, ref in dict.fromkeys(left_over(nb)):
+        print(f"::warning::notebook-links: {path}: a relative _static/ reference in a {kind} cell is left as "
+              f"it is, and won't reach the file in Colab or a downloaded notebook: {ref}")
     if not changed:
         return False
     path.write_text(dumps(nb), encoding="utf-8")
@@ -137,9 +139,10 @@ def site_url(key):
         raise ValueError(f"{path} does not exist")
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     url = data.get("url") if isinstance(data, dict) else None
-    if not isinstance(url, str) or not re.match(r"https?://[^/\s]+/", url):
-        raise ValueError(f"{path}: url {url!r} is not a site's address (https://host/...)")
-    return url
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{path}: no url")
+    # main checks it as it checks --url's, so the two can't disagree.
+    return url.strip()
 
 
 def main(argv=None):
