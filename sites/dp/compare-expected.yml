@@ -1,0 +1,31 @@
+# The differences dp's comparison expects beyond the shared list
+# (sites/compare-expected.yml) and the list tools/consumer-expected generates
+# from the sources on each run (tools/site-compare;
+# QuantEcon/project-monorepo#26). Each entry gives its reason; a list changes
+# only by a reviewed pull request (the owner, 2026-12-03). No build reads it
+# (tools/affected-sites).
+#
+# Calibrated on 2026-12-03 against dp's own build at its pin afb26ea
+# (QuantEcon/lecture-dp ci.yml run 47058981580), compared with the monorepo's
+# build of dp at QuantEcon/lectures 6b6dee0 (site-build run 47055564854).
+
+- reason: >-
+    dp's repository keeps a notebook beside short_path,
+    _static/lecture_specific/short_path/Graph-networkx2.ipynb, that no
+    lecture uses, and its own notebook build converts it. The pool takes only
+    the files a lecture uses (tools/promote's asset closure), so the
+    monorepo's build has no copy of it.
+  checks: [inventory]
+  pages: ['_notebooks/_static/lecture_specific/short_path/Graph-networkx2.ipynb']
+
+- reason: >-
+    The pool's jv, os_egm and os_egm_jax install jax with pip, where dp's
+    older copies don't, and both builds run as root, so pip's root-user
+    warning appears in the monorepo's build alone. dp's own build prints the
+    same warning in its other install cells (37 pages), so it is a
+    difference of source, not of build; it goes at dp's cutover, which is in
+    the base environment, where pip is quiet (QuantEcon/lectures#134,
+    closed).
+  checks: [warnings]
+  pages: [jv.html, os_egm.html, os_egm_jax.html]
+  lines: "Running pip as the 'root' user"

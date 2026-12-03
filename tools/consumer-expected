@@ -1,0 +1,226 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml"]
+# ///
+"""tools/consumer-expected — a consumer site's expected differences, from its sources.
+
+A consumer series (``class: consumer`` in sync/manifest.yml; today dp)
+republishes other series' lectures, each as it stood when it copied it,
+while the pool holds the home series' current copy. So the monorepo's build
+of the site differs from the series' own build wherever a copy has fallen
+behind its home, and wherever the site's contents differ from the series'
+own. This writes the expected-difference list that explains those
+differences, from the sources alone, for tools/site-compare
+(QuantEcon/project-monorepo#26). It is generated for each comparison and
+never kept, since the copies keep moving.
+
+Its entries:
+
+* **a lecture whose pool copy differs from the series' copy** at its pin
+  (``mirror/<key>/lectures/``): its page and notebook, on the checks a
+  source difference reaches (text, code, structure, links, launch links,
+  figures, notebooks). Never warnings, inventory, targets, canonical,
+  redirects or source-link: those block whatever the source says, as for
+  lag;
+* **the labels those lectures define**, in ``objects.inv``: a label either
+  copy defines (``(name)=``, ``:label:``, ``:name:``), or one named for the
+  lecture (``<slug>-…``, as sphinx-exercise names a solution);
+* **a lecture the site lists and the series' own contents don't** (dp's
+  mccall_risk, the owner's decision of 2026-11-17), or the reverse: its page
+  and notebook in the inventory, and a link to its page on any page, since
+  every page's navigation lists the contents;
+* **when the contents differ:** the root page's contents list (its text,
+  links and notebook); the general index, which lists every lecture's title;
+  on each page whose chapter number moved, that chapter number wherever it
+  numbers something (a section ``43.1.``, an equation ``(43.7)``, a figure),
+  set aside before comparing; and, on any page, a reference to a moved
+  chapter's equation.
+
+Usage
+-----
+    python tools/consumer-expected --site KEY [--out FILE]
+
+Reads ``sites/<KEY>/_toc.yml``, the series' own contents and lectures in
+``mirror/<KEY>/lectures/`` (run ``tools/sync KEY`` first) and the pool's
+``lectures/``. Writes the list as YAML to FILE, or to standard output. Exits
+2 when an input is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+# The checks a source difference reaches, and so the ones a lecture whose copy
+# differs is expected to differ on. warnings, inventory, targets, canonical,
+# redirects and source-link block whatever the source says.
+SOURCE_CHECKS = ["text", "code", "structure", "links", "launch-links", "figures", "notebooks"]
+LABEL_DEFS = re.compile(r"^\(([^()\s]+)\)=\s*$|^\s*:(?:label|name):\s*(\S+)\s*$", re.M)
+
+
+def toc_files(path: Path):
+    """The root and the files a Jupyter Book toc lists, in order, by name."""
+    toc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "file" in node:
+                found.append(str(node["file"]).split("/")[-1].removesuffix(".md"))
+            for key, value in node.items():
+                if key != "file":
+                    walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk({k: v for k, v in toc.items() if k != "root"})
+    return str(toc.get("root", "")).split("/")[-1].removesuffix(".md"), found
+
+
+def labels(text: str):
+    return {(a or b).lower() for a, b in LABEL_DEFS.findall(text)}
+
+
+def changed_lines(a: str, b: str):
+    return sum(1 for line in difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm="", n=0)
+               if line[:1] in "+-" and line[:3] not in ("+++", "---"))
+
+
+def pages(slug):
+    return [f"{slug}.html", f"_notebooks/{slug}.ipynb"]
+
+
+def entries(key: str, root: Path = ROOT):
+    site_toc = root / "sites" / key / "_toc.yml"
+    series_dir = root / "mirror" / key / "lectures"
+    series_toc = series_dir / "_toc.yml"
+    for path in (site_toc, series_toc):
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} does not exist" + (f" (run tools/sync {key})" if "mirror" in str(path) else ""))
+    site_root, site_files = toc_files(site_toc)
+    _, series_files = toc_files(series_toc)
+    own = {p.stem for p in (root / "sites" / key).glob("*.md")}
+    out = []
+
+    # Lectures whose copies differ, and the labels they define.
+    differing, label_names = [], set()
+    for slug in site_files:
+        if slug in own:
+            continue
+        pool, series = root / "lectures" / f"{slug}.md", series_dir / f"{slug}.md"
+        if not (pool.is_file() and series.is_file()):
+            continue
+        a, b = series.read_text(encoding="utf-8"), pool.read_text(encoding="utf-8")
+        if a == b:
+            continue
+        differing.append(slug)
+        label_names |= labels(a) | labels(b)
+        out.append({
+            "reason": f"{key}'s copy of {slug} differs from the pool's, its home series' current copy, in "
+                      f"{changed_lines(a, b)} line(s): {key} republishes the lecture as it stood when it "
+                      "copied it.",
+            "checks": SOURCE_CHECKS,
+            "pages": pages(slug),
+        })
+    if differing:
+        names = "|".join(re.escape(n) for n in sorted(label_names))
+        slugs = "|".join(re.escape(s.lower()) for s in sorted(differing))
+        alternatives = f"(?:{slugs})-\\S+" + (f"|{names}" if names else "")
+        out.append({
+            "reason": f"The labels the {len(differing)} lecture(s) whose copies differ define, or that are "
+                      "named for them, differ with their sources.",
+            "checks": ["labels"],
+            "pages": ["objects.inv"],
+            "lines": f"^\\S+ (?:{alternatives})$",
+        })
+
+    # Lectures in one contents and not the other.
+    added = [s for s in site_files if s not in series_files and s not in own]
+    removed = [s for s in series_files if s not in site_files and s not in own]
+    for slug, where in [(s, "the site lists it and the series' own contents don't") for s in added] + \
+                       [(s, "the series' own contents list it and the site doesn't") for s in removed]:
+        out.append({
+            "reason": f"{slug}: {where}.",
+            "checks": ["inventory"],
+            "pages": pages(slug),
+        })
+    if added or removed:
+        moved = "|".join(re.escape(s) for s in added + removed)
+        out.append({
+            "reason": "Every page's navigation lists the contents, so a link to a page in one contents and "
+                      "not the other differs everywhere.",
+            "checks": ["links"],
+            "lines": f"^(?:{moved})\\.html(?:#\\S*)?$",
+        })
+        if site_root:
+            out.append({
+                "reason": "The root page's contents list follows the site's contents, which differ from the "
+                          "series' own.",
+                "checks": ["text", "links", "notebooks"],
+                "pages": pages(site_root),
+            })
+    if added or removed or differing:
+        out.append({
+            "reason": "The general index lists every lecture's title and page, which follow the copies and "
+                      "the contents.",
+            "checks": ["text", "links"],
+            "pages": ["genindex.html"],
+        })
+
+    # Chapter numbers that moved with the contents.
+    old = {s: i + 1 for i, s in enumerate(series_files)}
+    new = {s: i + 1 for i, s in enumerate(site_files)}
+    moved = sorted({n for s in site_files if s in old and old[s] != new[s] for n in (old[s], new[s])})
+    if moved:
+        numbers = "|".join(str(n) for n in moved)
+        # A reference to another chapter's equation, (43.7), from any page.
+        out.append({
+            "reason": "A reference to an equation of a chapter whose number moved with the contents carries "
+                      "that chapter's number, on whichever page it is.",
+            "checks": ["text", "notebooks"],
+            "normalise": f"(?<=\\()(?:{numbers})(?=\\.\\d+\\))",
+        })
+    for slug in site_files:
+        if slug in old and old[slug] != new[slug]:
+            numbers = f"{old[slug]}|{new[slug]}"
+            out.append({
+                "reason": f"{slug} is chapter {new[slug]} of the site and {old[slug]} of the series' own "
+                          "contents, so the number of its sections, equations and figures moved with it.",
+                "checks": ["text", "notebooks"],
+                "pages": pages(slug),
+                "normalise": f"(?<![\\d.])(?:{numbers})(?=\\.(?:\\d|\\s|$|\\)))",
+            })
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="tools/consumer-expected", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--site", required=True)
+    ap.add_argument("--out", type=Path)
+    args = ap.parse_args(argv)
+    try:
+        found = entries(args.site)
+    except FileNotFoundError as e:
+        print(f"consumer-expected: {e}", file=sys.stderr)
+        return 2
+    head = (f"# Generated by tools/consumer-expected --site {args.site}: the differences {args.site}'s own build\n"
+            "# is expected to show against the monorepo's, from the sources. Not kept: regenerate it.\n")
+    text = head + yaml.safe_dump(found, sort_keys=False, width=1000, allow_unicode=True)
+    if args.out:
+        args.out.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    print(f"consumer-expected {args.site}: {len(found)} entr{'y' if len(found) == 1 else 'ies'}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
