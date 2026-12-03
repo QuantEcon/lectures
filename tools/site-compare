@@ -174,8 +174,8 @@ FALLBACK = re.compile(r"falling back to cpu|no gpu/tpu found|cuda-enabled jaxlib
                       r"failed to initiali[sz]e nvml|nvidia-smi has failed|nvidia-smi: (?:command )?not found|"
                       r"command not found: nvidia-smi|no devices were found", re.I)
 # What a page's outputs show when it ran on the GPU (JAX's device, new and
-# old, and nvidia-smi's table).
-GPU_MARKER = re.compile(r"CudaDevice\(|GpuDevice\(|\b(?:cuda|gpu)\(id=\d|\bcuda:\d|NVIDIA-SMI \d")
+# old, nvidia-smi's table, and back_prop's "JAX backend: gpu").
+GPU_MARKER = re.compile(r"CudaDevice\(|GpuDevice\(|\b(?:cuda|gpu)\(id=\d|\bcuda:\d|NVIDIA-SMI \d|JAX backend: gpu\b")
 # In the PDF, as pypdf reads it (spaces often lost): a page's running footer,
 # its last line, "82 Chapter5. Title" on an even page, "5.9. Section 83" on an
 # odd one (the header, the book's title, is found per book); a code block's
