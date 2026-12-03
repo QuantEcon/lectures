@@ -153,8 +153,11 @@ def test_a_kernel_the_copies_declare_differently_is_covered(tmp_path):
     front = "---\nkernelspec:\n  name: {}\n---\n"
     root = repo(tmp_path, copies={"b": front.format("python3") + lecture("b", "Old.\n")},
                 pool={"b": front.format("julia") + lecture("b", "New.\n")})
-    [nb] = by_reason(CE.entries("dp", root), "another kernel")
+    found = CE.entries("dp", root)
+    [nb] = by_reason(found, "another kernel")
     assert nb["checks"] == ["notebooks"] and nb["pages"] == ["_notebooks/b.ipynb"] and "lines" not in nb
+    # The whole notebook is covered, so no narrower entry by kind of cell as well.
+    assert not by_reason(found, "notebook follows")
 
 
 def test_only_the_labels_the_lagging_copy_alone_defines_are_expected(tmp_path):
@@ -241,6 +244,14 @@ def test_the_header_names_the_pin(tmp_path):
     ("````{exercise}\n```python\nz\n```\n````", ["prose", "code-block", "code-block", "code-block", "prose"]),
     ("```{literalinclude} f.py\n```", ["code-block", "code-block"]),
     ("  ```python\n  x\n  ```", ["code-block"] * 3),
+    # A shorter fence, or the other fence character, doesn't close a block.
+    ("````{code-cell} ipython3\n```\nx\n````\nAfter.", ["code-cell"] * 4 + ["prose"]),
+    ("```{code-cell} ipython3\n~~~\nx\n```\nAfter.", ["code-cell"] * 4 + ["prose"]),
+    # A bare fence inside a directive's longer fence opens a static block.
+    ("````{exercise}\n```\nz\n```\n````", ["prose", "code-block", "code-block", "code-block", "prose"]),
+    # A fence indented four spaces isn't one, so it can't swallow what follows.
+    ("Prose.\n\n    ```\n    x\n\n```{code-cell} ipython3\ny\n```",
+     ["prose"] * 5 + ["code-cell"] * 3),
 ])
 def test_regions(text, kinds):
     assert CE.regions(text) == kinds
