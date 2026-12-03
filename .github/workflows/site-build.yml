@@ -137,7 +137,9 @@ name: site-build
 # THE EXECUTION CACHE is actions/cache, one per site, at the path every
 # site's _config.yml names, _build/jupyter_cache/<key> (pool-check rule 7).
 # Its key is jb1-<key>-<tag><env hash>-<packages hash>-<image hash>-<run>:
-#   - the tag: empty in the series environment, `base-` in the base one;
+#   - the tag: `series-` in the series environment (empty until 2026-12-03,
+#     when naming it ran dp's cached pages again with pip's root-user
+#     warning quieted), `base-` in the base one;
 #   - the env hash: of mirror/<key>/environment.yml, whole, in the series
 #     environment (as dp's own cache keys hash it); in the base one, of
 #     _base/update/environment.yml's entries, its lines without comments or
