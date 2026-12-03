@@ -1,0 +1,568 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml"]
+# ///
+"""tools/consumer-expected — a consumer site's expected differences, from its sources.
+
+A consumer series (``class: consumer`` in sync/manifest.yml; today dp)
+republishes other series' lectures, each as it stood when it copied it,
+while the pool holds the home series' current copy. So the monorepo's build
+of the site differs from the series' own build wherever a copy has fallen
+behind its home, and wherever the site's contents differ from the series'
+own. This writes the expected-difference list that explains those
+differences, from the sources alone, for tools/site-compare
+(QuantEcon/project-monorepo#26). It is generated for each comparison and
+never kept, since the copies keep moving.
+
+Two copies are compared after setting aside what the monorepo does to every
+copy, so that only a real lag counts: the pool's asset layout (promote's
+``_static/<slug>/`` and ``_static/_shared/`` for the series'
+``_static/lecture_specific/<slug>/``, and the ``_admonition/`` include), and
+a cross-reference's series prefix in a ``{doc}`` or ``{ref}`` role
+(``{doc}`intro:short_path``` against ``{doc}`short_path```), never in code.
+Front matter and ``%`` comments reach no check. Its entries:
+
+* **a lecture whose copy lags:** its page, on the checks the change can
+  reach, chosen by where it is: a code cell's change reaches code and
+  figures, and structure only for outputs, maths and tables; a static code
+  block's (a plain fence, ``{code-block}``, ``{literalinclude}`` and the
+  like), code; prose's, text, links, structure and figures. Its notebook's
+  cells of the kind that changed (code, or markdown for prose and static
+  blocks). Never warnings, inventory, targets, canonical, redirects,
+  source-link or launch links, which block whatever the source says;
+* **a kernel the copies declare differently:** the notebook's kernel line
+  alone (Jupyter Book 1 takes it from the site's configuration, so it isn't
+  expected to show);
+* **a cross-reference whose series prefix differs, to a lecture the site
+  carries** (counted per target): one build links the site's own page and
+  the other the prefix's site, so the link is set aside at exactly those two
+  addresses (``site.yml``'s url and the prefix's intersphinx address) and
+  must still name the same lecture. A link to a lecture the site doesn't
+  carry goes to the same home site in both builds and needs no entry;
+* **the labels the monorepo's build loses,** in ``objects.inv``: those a
+  lagging copy defines and the pool's doesn't, those of a lecture the site
+  drops (and its page's name), and the names sphinx-exercise gives such a
+  copy's unlabelled solutions and exercises (``<slug>-<kind>-<n>``, n being
+  Sphinx's serial number, which every exercise, solution and sphinx-proof
+  statement but a proof takes, from 0) that the pool's copy doesn't give.
+  A label the monorepo's build adds doesn't block, so needs no entry;
+* **a lecture the site lists and the series' own contents don't** (dp's
+  mccall_risk, the owner's decision of 2026-11-17), or the reverse: its page
+  and notebook in the inventory, and a link to its page anywhere, since
+  every page's navigation lists the contents;
+* **when the contents differ, in membership or order:** the root page's
+  numbered contents lines and the notebook cells that list a part's
+  lectures; and the chapter numbers that moved, on each moved page (a
+  section number's line, an equation's number, tag or link, and a figure's,
+  table's, exercise's or sphinx-proof statement's caption: never a number
+  in prose or code, "Section 12.2 of [EDTC]" included) and in references to
+  a moved chapter's equations. The numbering is computed as Jupyter Book 1
+  numbers a toc whose every part is ``numbered: true``; another shape gets
+  no numbering entries, with a warning;
+* **the general index:** the index terms one copy has and the other
+  doesn't (a lecture's title is often one), and their initial letters.
+
+Usage
+-----
+    python tools/consumer-expected --site KEY [--out FILE]
+
+Reads ``sites/<KEY>/_toc.yml``, the series' own contents and lectures in
+``mirror/<KEY>/lectures/`` (run ``tools/sync KEY`` first), the pool's
+``lectures/`` and ``sync/manifest.yml``'s series keys. Writes the list as
+YAML, headed by the pool commit and the series' pin it was made from, to
+FILE or standard output. Exits 2 when an input is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+from collections import Counter
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+# Prefixes the pool still accepts besides the series keys (tools/pool-check).
+OLD_PREFIXES = ("dynam", "pyprog", "tools")
+# What a change in each kind of source line can reach. Front matter (the
+# kernel is compared on its own) and % comments reach none.
+CHECKS_BY_KIND = {
+    "code-cell": ["code", "structure", "figures"],
+    "code-block": ["code"],
+    "prose": ["text", "links", "structure", "figures"],
+    "front-matter": [],
+    "comment": [],
+}
+# The notebook cells a change in each kind reaches (a static block is in a
+# markdown cell).
+CELLS_BY_KIND = {"code-cell": "code", "code-block": "markdown", "prose": "markdown"}
+# Directives whose body is code, not prose.
+CODE_DIRECTIVES = {"{code-block}", "{code}", "{sourcecode}", "{literalinclude}"}
+LABEL_DEFS = re.compile(r"^\(([^()\s]+)\)=\s*$|^\s*:(?:label|name):\s*(\S+)\s*$", re.M)
+DOC_LINK = re.compile(r"\{doc\}`(?:[^`<]*<)?([^`<>]+)>?`")
+# sphinx-exercise's directives, and sphinx-proof's, which share its counter (any fence).
+DIRECTIVE = re.compile(r"^ {0,3}(`{3,}|~{3,}|:{3,})\{(solution|exercise|prf:[a-z]+)(?:-start)?\}", re.I)
+INDEX_ROLE = re.compile(r"\{index\}`([^`]*)`")
+# At the top level, a fence indented four spaces is code, not a directive (in a
+# list item it can be one; no lecture has that).
+INDEX_DIRECTIVE = re.compile(r"^ {0,3}(`{3,}|~{3,}|:{3,})\{index\}[ \t]*(.*)$")
+# How many times Sphinx splits each type of index entry on ";".
+INDEX_SPLITS = {"single": 1, "pair": 1, "double": 1, "triple": 2, "see": 1, "seealso": 1}
+# Types Sphinx still reads, as a pair of the type and the value (deprecated).
+PAIR_TYPES = ("module", "keyword", "operator", "object", "exception", "statement", "builtin")
+# A role's explicit target, as Sphinx finds one: text, then <target> at the very end.
+EXPLICIT = re.compile(r"^(.+?)\s*(?<!\x00)<([^<]*?)>$", re.S)
+# The words before a numbered caption: figures, tables, sphinx-exercise and sphinx-proof.
+# Not "Section": dp's prose cites other books' sections ("Section 12.2 of [EDTC]").
+CAPTIONS = ("Fig.", "Figure", "Table", "Exercise", "Solution", "Algorithm", "Assumption",
+            "Axiom", "Conjecture", "Corollary", "Criterion", "Definition", "Example", "Lemma", "Observation",
+            "Property", "Proposition", "Remark", "Theorem")
+
+
+def series_prefixes(root: Path):
+    manifest = yaml.safe_load((root / "sync" / "manifest.yml").read_text(encoding="utf-8")) or {}
+    return tuple(sorted(set(manifest.get("series", {})) | set(OLD_PREFIXES)))
+
+
+def normalise(text: str, prefixes) -> str:
+    """The source with what the monorepo does to every copy set aside: the
+    pool's asset layout and cross-references' series prefixes (in ``{doc}``
+    and ``{ref}`` roles only, never in code)."""
+    text = re.sub(r"/?_static/lecture_specific/", "_static/", text)
+    text = re.sub(r"/?_static/_shared/", "_static/", text)
+    text = re.sub(r"(?<![\w/])/?_admonition/", "_static/_admonition/", text)
+    alt = "|".join(re.escape(p) for p in prefixes)
+    return re.sub(rf"(\{{(?:doc|ref)\}}`(?:[^`<]*<)?)(?:{alt}):", r"\1", text)
+
+
+def doc_targets(text: str, prefixes):
+    """How many {doc} links a copy has to each (prefix, target), the prefix
+    empty when it has none."""
+    out = Counter()
+    for target in DOC_LINK.findall(text):
+        prefix, _, name = target.rpartition(":")
+        out[(prefix if prefix in prefixes else "", name if prefix in prefixes else target)] += 1
+    return out
+
+
+def regions(text: str):
+    """For each line, the kind of source it is: the front matter, a code
+    cell's, a static code block's (``{code-block}`` and the like too), a %
+    comment, or prose (a directive's body, such as a figure's or an
+    exercise's, is prose)."""
+    lines = text.splitlines()
+    kinds, stack = [], []
+    front = 0
+    if lines and lines[0].strip() == "---":
+        front = next((i + 1 for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
+    for i, line in enumerate(lines):
+        if i < front:
+            kinds.append("front-matter")
+            continue
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})\s*(\S*)", line)
+        if stack and m and not m.group(2) and m.group(1)[0] == stack[-1][0][0] \
+                and len(m.group(1)) >= len(stack[-1][0]):
+            # A closing fence: the same character, at least as long.
+            kinds.append(stack[-1][1])
+            stack.pop()
+            continue
+        in_code = bool(stack) and stack[-1][1] != "prose"
+        if m and not in_code and (m.group(2) or not stack or len(m.group(1)) < len(stack[-1][0])):
+            info = m.group(2)
+            kind = ("code-cell" if info == "{code-cell}" else "code-block" if info in CODE_DIRECTIVES
+                    else "prose" if info.startswith("{") else "code-block")
+            stack.append((m.group(1), kind))
+            kinds.append(kind)
+            continue
+        if not stack and line.lstrip().startswith("%"):
+            kinds.append("comment")
+            continue
+        kinds.append(stack[-1][1] if stack else "prose")
+    return kinds
+
+
+def changed_kinds(a: str, b: str):
+    """The kinds of source line that differ between two normalised copies."""
+    ka, kb = regions(a), regions(b)
+    kinds = set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a.splitlines(), b.splitlines(),
+                                                       autojunk=False).get_opcodes():
+        if tag != "equal":
+            kinds |= set(ka[i1:i2]) | set(kb[j1:j2])
+    return kinds
+
+
+def kernelspec(text: str):
+    m = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    try:
+        front = yaml.safe_load(m.group(1)) if m else {}
+    except yaml.YAMLError:
+        return None
+    return (front or {}).get("kernelspec") if isinstance(front, dict) else None
+
+
+def labels(text: str):
+    return {(a or b).lower() for a, b in LABEL_DEFS.findall(text)}
+
+
+def generated_names(text: str, slug: str):
+    """The names sphinx-exercise gives a copy's unlabelled solutions and
+    exercises: ``<slug>-<kind>-<n>``, where n is Sphinx's serial number for
+    the document, from 0. Every exercise and solution takes one, labelled or
+    not (dp's career, with labelled exercises, has career-solution-1, -3 and
+    -5), and so does every sphinx-proof statement but a proof (os_stochastic's
+    theorem makes its solution os_stochastic-solution-2)."""
+    names, n = set(), 0
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = DIRECTIVE.match(line)
+        # Directive names are case-blind ({prf:Theorem} in intro's eigen_I).
+        kind = m.group(2).lower() if m else None
+        if not m or kind == "prf:proof":
+            continue
+        if kind.startswith("prf:"):
+            n += 1
+            continue
+        options = []
+        for following in lines[i + 1:]:
+            if not following.lstrip().startswith(":"):
+                break
+            options.append(following.lstrip())
+        if not any(o.startswith(":label:") for o in options):
+            names.add(f"{slug.lower()}-{kind}-{n}")
+        n += 1
+    return names
+
+
+def index_terms(text: str):
+    """The terms a copy's index entries put in the general index: each part
+    of an entry, split as Sphinx splits it (``single: Models; On-the-Job
+    Search`` gives both), from the ``{index}`` role (a lecture's title often
+    is one) and directive."""
+    values = []
+    for m in INDEX_ROLE.finditer(text):
+        inner = EXPLICIT.match(m.group(1))
+        if inner:
+            # A role's explicit target is read as a full entry.
+            values += index_entry(inner.group(2))
+        else:
+            # A plain role's text is one single entry; a leading "!" marks it main.
+            target = m.group(1)
+            values.append(("single", target[1:] if target.startswith("!") else target))
+    for line in text.splitlines():
+        m = INDEX_DIRECTIVE.match(line)
+        # MyST's {index} takes its entries from its argument alone: with no
+        # argument a body is an error, and with one it is dropped.
+        if m:
+            values += index_entry(m.group(2))
+    terms = set()
+    for kind, value in values:
+        terms |= index_lines(kind, value)
+    return terms
+
+
+def index_entry(entry: str):
+    """An index entry's (type, value) pairs, as Sphinx's process_index_entry
+    reads it: ``type: value`` (after a ``!`` that marks it main), or else
+    values split by commas, each a single entry (a ``!`` before one set
+    aside). Types are case-sensitive, and the colon follows at once."""
+    entry = entry.strip()
+    typed = entry[1:].lstrip() if entry.startswith("!") else entry
+    for kind in INDEX_SPLITS:
+        if typed.startswith(f"{kind}:"):
+            return [(kind, typed[len(kind) + 1:].strip())]
+    for kind in PAIR_TYPES:
+        if typed.startswith(f"{kind}:"):
+            return [("pair", f"{kind}; {typed[len(kind) + 1:].strip()}")]
+    out = []
+    for value in entry.split(","):
+        value = value.strip()
+        value = value[1:].lstrip() if value.startswith("!") else value
+        if value:
+            out.append(("single", value))
+    return out
+
+
+def index_lines(kind: str, value: str):
+    """The general index's lines an entry makes, as Sphinx's IndexEntries
+    lists it: each term, a triple's sub-entries, a see entry's "see ..."."""
+    parts = [p.strip() for p in value.split(";", INDEX_SPLITS[kind])]
+    if kind == "triple" and len(parts) == 3:
+        a, b, c = parts
+        return {a, b, c, f"{b} {c}", f"{c}, {a}", f"{a} {b}"}
+    if kind in ("see", "seealso") and len(parts) == 2:
+        return {parts[0], ("see " if kind == "see" else "see also ") + parts[1]}
+    return {p for p in parts if p}
+
+
+def toc_files(path: Path):
+    """The root, the files a Jupyter Book toc lists in order, by name, and
+    whether every part is numbered with no sections (the numbering this
+    computes)."""
+    toc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    found, simple = [], True
+
+    def walk(node):
+        nonlocal simple
+        if isinstance(node, dict):
+            if "sections" in node:
+                simple = False
+            if "file" in node:
+                found.append(str(node["file"]).split("/")[-1].removesuffix(".md"))
+            for key, value in node.items():
+                if key != "file":
+                    walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    parts = toc.get("parts") or []
+    if not parts or any(not p.get("numbered") for p in parts if isinstance(p, dict)):
+        simple = False
+    walk({k: v for k, v in toc.items() if k != "root"})
+    return str(toc.get("root", "")).split("/")[-1].removesuffix(".md"), found, simple
+
+
+def addresses(key: str, root: Path):
+    """The site's own address (site.yml's url) and each series prefix's
+    (sites/<key>/_config.yml's intersphinx_mapping)."""
+    site = yaml.safe_load((root / "sites" / key / "site.yml").read_text(encoding="utf-8")) or {} \
+        if (root / "sites" / key / "site.yml").is_file() else {}
+    config = root / "sites" / key / "_config.yml"
+    mapping = ((((yaml.safe_load(config.read_text(encoding="utf-8")) or {}).get("sphinx") or {}).get("config")
+                or {}).get("intersphinx_mapping") or {}) if config.is_file() else {}
+    by_prefix = {p: (v[0] if isinstance(v, (list, tuple)) and v else v) for p, v in mapping.items()}
+    slash = lambda u: u if u.endswith("/") else u + "/"
+    url = site.get("url")
+    return (slash(url) if isinstance(url, str) else None,
+            {p: slash(u) for p, u in by_prefix.items() if isinstance(u, str)})
+
+
+def pages(slug):
+    return [f"{slug}.html", f"_notebooks/{slug}.ipynb"]
+
+
+def alternation(names):
+    return "|".join(re.escape(n) for n in sorted(names))
+
+
+def entries(key: str, root: Path = ROOT, warn=lambda message: None):
+    site_toc = root / "sites" / key / "_toc.yml"
+    series_dir = root / "mirror" / key / "lectures"
+    series_toc = series_dir / "_toc.yml"
+    for path in (site_toc, series_toc):
+        if not path.is_file():
+            raise FileNotFoundError(f"{path} does not exist" + (f" (run tools/sync {key})" if "mirror" in str(path) else ""))
+    prefixes = series_prefixes(root)
+    site_root, site_files, site_simple = toc_files(site_toc)
+    _, series_files, series_simple = toc_files(series_toc)
+    own = {p.stem for p in (root / "sites" / key).glob("*.md")}
+    site_url, prefix_urls = addresses(key, root)
+    out, lost_labels, lost_names, index_changes = [], set(), set(), set()
+
+    for slug in site_files:
+        if slug in own:
+            continue
+        pool, series = root / "lectures" / f"{slug}.md", series_dir / f"{slug}.md"
+        if not (pool.is_file() and series.is_file()):
+            continue
+        a, b = series.read_text(encoding="utf-8"), pool.read_text(encoding="utf-8")
+        if a == b:
+            continue
+        na, nb = normalise(a, prefixes), normalise(b, prefixes)
+        # Front matter and comments reach no check (the kernel is compared below).
+        kinds = {k for k in (changed_kinds(na, nb) if na.splitlines() != nb.splitlines() else set())
+                 if CHECKS_BY_KIND[k]}
+        checks = [c for c in ["text", "code", "links", "figures"] if any(c in CHECKS_BY_KIND[k] for k in kinds)]
+        cells = sorted({CELLS_BY_KIND[k] for k in kinds if k in CELLS_BY_KIND})
+        if kinds:
+            what = ", ".join(sorted(kinds))
+            reason = (f"{key}'s copy of {slug} lags the pool's, its home series' current copy, in its {what}: "
+                      f"{key} republishes the lecture as it stood when it copied it.")
+            if checks:
+                out.append({"reason": reason, "checks": checks, "pages": pages(slug)[:1]})
+            if "prose" in kinds:
+                out.append({"reason": reason, "checks": ["structure"], "pages": pages(slug)[:1]})
+            elif "code-cell" in kinds:
+                # A code cell's change reaches the outputs, maths and tables it
+                # makes, not the page's exercises or admonitions.
+                out.append({"reason": reason, "checks": ["structure"], "pages": pages(slug)[:1],
+                            "lines": r"^(?:cell_output|math|table):"})
+            if cells:
+                out.append({
+                    "reason": f"{slug}'s notebook follows its lagging copy, in its {' and '.join(cells)} cells.",
+                    "checks": ["notebooks"],
+                    "pages": pages(slug)[1:],
+                    "lines": f"^\\[(?:{'|'.join(cells)})\\]",
+                })
+            lost_labels |= labels(a) - labels(b)
+            # Only a name dp's build has and the monorepo's lacks: a lost label blocks, a new one doesn't.
+            lost_names |= generated_names(a, slug) - generated_names(b, slug)
+            index_changes |= set(index_terms(a)) ^ set(index_terms(b))
+        if kernelspec(a) != kernelspec(b):
+            # Jupyter Book 1 takes the notebook's kernel from the site's configuration, so this is
+            # not expected to show; only the kernel line is set aside if it does.
+            out.append({"reason": f"{key}'s copy of {slug} declares another kernel than the pool's.",
+                        "checks": ["notebooks"], "pages": pages(slug)[1:], "lines": r"^\[kernelspec\]"})
+        # A link whose series prefix differs and that one side resolves within
+        # the site: it goes to the site's own page in one build and the
+        # prefix's site in the other. (Where neither side resolves within the
+        # site, both go to the same home site, and the links agree.)
+        moved = {}
+        ta, tb = doc_targets(a, prefixes), doc_targets(b, prefixes)
+        for prefix, target in set(ta) | set(tb):
+            # Counted, so a link that takes a prefix the lecture already uses elsewhere still shows.
+            if prefix and target in site_files and ta[(prefix, target)] != tb[(prefix, target)]:
+                moved.setdefault(target, set()).add(prefix)
+        for target, its_prefixes in sorted(moved.items()):
+            hosts = ["^"] + [re.escape(u) for u in [site_url] + [prefix_urls.get(p) for p in sorted(its_prefixes)] if u]
+            out.append({
+                "reason": f"{slug} links {target} with a series prefix in one copy ({', '.join(sorted(its_prefixes))}) "
+                          "and not the other, so one build links the site's own page and the other the prefix's "
+                          "site; the link must still name the same lecture at one of those two addresses.",
+                "checks": ["links", "notebooks"],
+                "pages": pages(slug),
+                # site-compare sets a match aside as `~`: the site's own page,
+                # linked with no address, matches at the start of the link.
+                "normalise": f"(?:{'|'.join(hosts)})(?={re.escape(target)}\\.html)",
+            })
+    added = [s for s in site_files if s not in series_files and s not in own]
+    removed = [s for s in series_files if s not in site_files and s not in own]
+    for slug in removed:
+        # A lecture the site drops takes its page's name and its labels out of objects.inv.
+        copy = series_dir / f"{slug}.md"
+        text = copy.read_text(encoding="utf-8") if copy.is_file() else ""
+        lost_labels |= labels(text) | {slug}
+        lost_names |= generated_names(text, slug)
+        index_changes |= set(index_terms(text))
+    for slug in added:
+        copy = root / "lectures" / f"{slug}.md"
+        index_changes |= set(index_terms(copy.read_text(encoding="utf-8"))) if copy.is_file() else set()
+    if lost_labels or lost_names:
+        out.append({
+            "reason": "The labels a lagging copy, or a lecture the site drops, defines and the monorepo's "
+                      "build doesn't, and the names sphinx-exercise gives the solutions and exercises such a "
+                      "copy leaves unlabelled.",
+            "checks": ["labels"],
+            "pages": ["objects.inv"],
+            "lines": f"^\\S+ (?:{alternation(lost_labels | lost_names)})$",
+        })
+    for slug, where in [(s, "the site lists it and the series' own contents don't") for s in added] + \
+                       [(s, "the series' own contents list it and the site doesn't") for s in removed]:
+        out.append({"reason": f"{slug}: {where}.", "checks": ["inventory"], "pages": pages(slug)})
+    contents_differ = [s for s in site_files if s not in own] != [s for s in series_files if s not in own]
+    if added or removed:
+        out.append({
+            "reason": "Every page's navigation lists the contents, so a link to a page in one contents and "
+                      "not the other differs everywhere.",
+            "checks": ["links"],
+            "lines": f"^(?:{alternation(added + removed)})\\.html(?:#\\S*)?$",
+        })
+    # The root page's contents follow the site's whenever they differ, in membership or order.
+    if contents_differ and site_root:
+        out.append({
+            "reason": "The root page's numbered contents follow the site's contents, which differ from "
+                      "the series' own.",
+            "checks": ["text"],
+            "pages": [f"{site_root}.html"],
+            "lines": r"^\d+\. ",
+        })
+        out.append({
+            "reason": "The root page's notebook lists each part's lectures, which follow the site's "
+                      "contents.",
+            "checks": ["notebooks"],
+            "pages": [f"_notebooks/{site_root}.ipynb"],
+            "lines": r"^\[markdown\] # .* - \[",
+        })
+    if index_changes:
+        letters = sorted({term[0].upper() for term in index_changes})
+        out.append({
+            "reason": "The general index lists the sources' index entries, so the terms one copy has and the "
+                      "other doesn't, a lecture's title among them, follow the copies.",
+            "checks": ["text"],
+            "pages": ["genindex.html"],
+            "lines": f"^(?:{alternation(index_changes | set(letters))})$",
+        })
+
+    if not (site_simple and series_simple):
+        warn("a toc part isn't numbered, or has sections: no numbering entries")
+        return out
+    old = {s: i + 1 for i, s in enumerate(series_files)}
+    new = {s: i + 1 for i, s in enumerate(site_files)}
+    moved = sorted({n for s in site_files if s in old and old[s] != new[s] for n in (old[s], new[s])})
+    if moved:
+        nums = "|".join(map(str, moved))
+        out.append({
+            "reason": "A reference to an equation of a chapter whose number moved with the contents carries "
+                      "that chapter's number, on whichever page it is.",
+            "checks": ["text", "notebooks"],
+            # The page's text line "(45.3)", or the notebook's link "[(45.3)](...)".
+            "normalise": f"(?:(?<=^\\()|(?<=\\[\\())(?:{nums})(?=\\.\\d+\\)(?:$|\\]))",
+        })
+    for slug in site_files:
+        if slug in old and old[slug] != new[slug]:
+            out.append({
+                "reason": f"{slug} is chapter {new[slug]} of the site and {old[slug]} of the series' own "
+                          "contents, so the number of its sections, equations and figures moved with it.",
+                "checks": ["text", "notebooks"],
+                "pages": pages(slug),
+                "normalise": numbering(old[slug], new[slug]),
+            })
+    return out
+
+
+def numbering(*nums):
+    """Where a chapter's number shows on its page: a section number's own text
+    line ("45.", "45.2.1."), an equation's ("(45.3)") and its tag or link in
+    the notebook, and the caption of a figure, table, exercise, solution or
+    sphinx-proof statement ("Theorem 45.1"). Never a number in prose or code,
+    so "2.5" against "3.5" still differs, and so does a reference to another
+    book's section ("Section 12.2 of [EDTC]")."""
+    n = "|".join(map(str, nums))
+    after = "|".join(rf"(?<={re.escape(word)} )" for word in CAPTIONS)
+    return (rf"^(?:{n})(?=(?:\.\d+)*\.$)"
+            rf"|(?:(?<=^\()|(?<=\[\()|(?<=\\tag\{{)|{after})(?:{n})(?=\.\d)")
+
+
+def provenance(key: str, root: Path):
+    try:
+        pool = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        pool = "unknown"
+    state = root / "sync" / "state.yml"
+    pin = ((yaml.safe_load(state.read_text(encoding="utf-8")) or {}).get(key) or {}).get("sha", "unknown") \
+        if state.is_file() else "unknown"
+    return pool, pin
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="tools/consumer-expected", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--site", required=True)
+    ap.add_argument("--out", type=Path)
+    args = ap.parse_args(argv)
+    try:
+        found = entries(args.site, warn=lambda m: print(f"::warning::consumer-expected: {m}", file=sys.stderr))
+    except FileNotFoundError as e:
+        print(f"consumer-expected: {e}", file=sys.stderr)
+        return 2
+    pool, pin = provenance(args.site, ROOT)
+    head = (f"# Generated by tools/consumer-expected --site {args.site}, from the pool at {pool} and\n"
+            f"# {args.site}'s pin {pin}: the differences {args.site}'s own build is expected to show\n"
+            "# against the monorepo's, from the sources. Not kept: regenerate it for each comparison.\n")
+    text = head + yaml.safe_dump(found, sort_keys=False, width=1000, allow_unicode=True)
+    if args.out:
+        args.out.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    print(f"consumer-expected {args.site}: {len(found)} entr{'y' if len(found) == 1 else 'ies'}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
