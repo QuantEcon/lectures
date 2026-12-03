@@ -111,10 +111,13 @@ name: site-build
 #      _build/html/_notebooks/, which was made before step 6 so
 #      the theme shows each page's "Download Notebook" button (the series
 #      build the notebooks first; the order here keeps the HTML build the
-#      one that executes, which step 7 counts); then tools/stable-notebooks
-#      gives each copied notebook's cells ids from their content and drops
-#      its build date, so an unchanged lecture gives the same file every
-#      build (QuantEcon/project-monorepo#149);
+#      one that executes, which step 7 counts); then tools/notebook-links
+#      writes a notebook's relative links to the site's own files (a pool
+#      lecture's _static/<slug>/ PDF, promote's rule 7) at the site's address,
+#      so they work in Colab or downloaded (QuantEcon/lectures#45), and
+#      tools/stable-notebooks gives each copied notebook's cells ids from
+#      their content and drops its build date, so an unchanged lecture gives
+#      the same file every build (QuantEcon/project-monorepo#149);
 #   9. for a site whose site.yml publishes a pdf, installs ImageMagick and
 #      builds it the same way, with the pdflatex builder, strict, reusing the
 #      same environment, and copies it into _build/html/_pdf/, also made
@@ -258,6 +261,7 @@ on:
       - 'tools/site-matrix'
       - 'tools/execution-report'
       - 'tools/stable-notebooks'
+      - 'tools/notebook-links'
       - 'tools/affected-sites'
       - 'sync/manifest.yml'
       - 'sync/state.yml'
@@ -273,6 +277,7 @@ on:
       - 'tools/site-matrix'
       - 'tools/execution-report'
       - 'tools/stable-notebooks'
+      - 'tools/notebook-links'
       - 'tools/affected-sites'
       - 'sync/manifest.yml'
       - 'sync/state.yml'
@@ -725,6 +730,17 @@ jobs:
             exit 1
           fi
           echo "$n notebooks copied into _build/html/_notebooks/"
+
+      # A pool lecture links a file it keeps beside it relatively (promote's
+      # rule 7), which a notebook opened in Colab or downloaded can't follow:
+      # write such links at the site's own address, site.yml's url
+      # (QuantEcon/lectures#45). Before the ids, which hash the source.
+      - name: Write the notebooks' links to the site's files in full
+        if: ${{ steps.notebooks.outcome == 'success' }}
+        shell: bash -l {0}
+        env:
+          KEY: ${{ matrix.site.key }}
+        run: python tools/notebook-links --site "$KEY" _build/html/_notebooks
 
       # sphinx-tojupyter gives every cell a random id and stamps the build
       # time, so each release would rewrite every notebook in the companion
