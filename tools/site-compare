@@ -34,8 +34,8 @@ structure, notebook or file difference not on a list. The checks:
                  kept;
 ``code``         a page's code blocks, line by line with their indentation;
 ``structure``    counts of exercises, proofs, maths, tables and other blocks;
-``links``        a page's links (internal and external as one list), with
-                 hashed asset paths set aside;
+``links``        a page's links (internal and external as one list) and its
+                 canonical link, with hashed asset paths set aside;
 ``targets``      a link or image the candidate's page names whose file the
                  candidate lacks, where the reference's page had no such
                  broken link (a file the candidate lost);
@@ -128,6 +128,10 @@ BUILD_IDS = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 # In outputs, dates and durations change from run to run too.
 OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?\b|"
                           r"\b\d+(\.\d+)? ?(s|sec|seconds|ms|µs|us|ns|min)\b")
+# In a warning's message, also every number, memory address, temporary path
+# and time of day: a run's values are reported, not blocking (the owner's rule).
+WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|0x[0-9a-fA-F]+|(?:/tmp|/var/folders|/private/var)/\S+|"
+                        r"\b\d{1,2}:\d{2}(?::\d{2})?\b|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
@@ -211,9 +215,10 @@ class Page(HTMLParser):
     def handle_data(self, data):
         f = self.flags()
         if "skip" in f:
-            # A redirect stub also sets its target in a script.
+            # A redirect stub also sets its target in a script, which then
+            # redirects; any other script's `target = "..."` is not one.
             m = re.search(r"\btarget\s*=\s*[\"']([^\"']+)[\"']", data)
-            if m and self.script_target is None:
+            if m and self.script_target is None and re.search(r"location\.(replace|assign|href)\b", data):
                 self.script_target = m.group(1)
             return
         if "output" in f:
@@ -251,14 +256,15 @@ def output_lines(blocks):
 
 def warnings_in(blocks):
     """Each warning, error or traceback header in the outputs, by its class
-    and the rest of its line (dates, durations and build ids set aside), so a
-    different message of the same class is a change too."""
+    and the rest of its line, so a different message of the same class is a
+    change too. Numbers, addresses, temporary paths, dates and times in the
+    message are set aside: they are values, which differ from run to run."""
     c = Counter()
     for b in blocks:
         for m in WARN.finditer(b):
             rest = b[m.end():].split("\n", 1)[0]
             key = re.sub(r"\s+", " ", m.group(0) + rest).strip()
-            c[OUTPUT_NOISE.sub("#", key)] += 1
+            c[WARN_NOISE.sub("#", key)] += 1
     return c
 
 
@@ -281,42 +287,56 @@ def ignored(rel):
     return any(fnmatch.fnmatch(rel, g) for g in IGNORED)
 
 
-def site_base(canonical):
-    """The site's own address, from a page's canonical link: its scheme and
-    host (each series is served at the root of its own host)."""
+def site_base(canonical, page_rel):
+    """The site's own address, from the canonical link of the page at
+    ``page_rel``: its host, and the path the site is served under (the
+    canonical's path less the page's own), since a site may sit under a path,
+    as dp does at quantecon.github.io/lecture-dp/. None without one."""
     if not canonical:
         return None
     try:
         parts = urlsplit(canonical)
     except ValueError:
         return None
-    return (parts.scheme, parts.netloc)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    path = unquote(parts.path)
+    if path.endswith("/" + page_rel):
+        prefix = path[:len(path) - len(page_rel)]
+    else:
+        prefix = path.rsplit("/", 1)[0] + "/"
+    return (parts.netloc.lower(), prefix)
 
 
 def resolve(page_rel: str, href: str, base=None):
     """The file a link or image source names, relative to the build root: a
     relative or root-absolute one, or an absolute one at the site's own
-    address (``base``, from the canonical link); None for an external,
-    fragment-only or unparseable one."""
+    address (``base``, from ``site_base``), http or https; None for an
+    external, fragment-only or unparseable one."""
     try:
         parts = urlsplit(href)
     except ValueError:
         return None
+    path = unquote(parts.path)
     if parts.scheme or parts.netloc:
-        if not base or (parts.scheme, parts.netloc) != base or not parts.path:
+        if not base or parts.scheme not in ("http", "https") or parts.netloc.lower() != base[0]:
             return None
-        path = parts.path.lstrip("/")
-    elif not parts.path:
+        if not path.startswith(base[1]):
+            return None
+        target = path[len(base[1]):]
+    elif not path:
         return None
+    elif path.startswith("/"):
+        # From the root of the site, which may sit under a path.
+        target = path[len(base[1]):] if base and path.startswith(base[1]) else path.lstrip("/")
     else:
-        path = parts.path
-    if path.startswith("/"):
-        target = posixpath.normpath(unquote(path.lstrip("/")))
-    else:
-        target = posixpath.normpath(posixpath.join(posixpath.dirname(page_rel), unquote(path)))
+        target = posixpath.join(posixpath.dirname(page_rel), path)
+    target = posixpath.normpath(target) if target else "."
     if target.startswith(".."):
         return None
-    return target + ("/index.html" if parts.path.endswith("/") else "")
+    if target == ".":
+        return "index.html"
+    return target + ("/index.html" if path.endswith("/") else "")
 
 
 def inventory(path: Path):
@@ -414,10 +434,12 @@ def compare(ref: Path, cand: Path, entries=()):
         add(rel, "structure", [f"{k}: {x.counts[k]} -> {y.counts[k]}"
                                for k in sorted(set(x.counts) | set(y.counts)) if x.counts[k] != y.counts[k]])
         asset = lambda hrefs: [ASSET.sub(r"\1#", h) for h in hrefs]
-        add(rel, "links", multiset_diff(n(rel, "links", asset(x.links)), n(rel, "links", asset(y.links))))
+        canon = lambda p: [f"canonical: {p.canonical}"] if p.canonical else []
+        add(rel, "links", multiset_diff(n(rel, "links", asset(x.links) + canon(x)),
+                                        n(rel, "links", asset(y.links) + canon(y))))
         add(rel, "launch-links", multiset_diff(n(rel, "launch-links", x.launch), n(rel, "launch-links", y.launch)))
         add(rel, "source-link", multiset_diff(n(rel, "source-link", x.sources), n(rel, "source-link", y.sources)))
-        base = site_base(y.canonical or x.canonical)
+        base = site_base(y.canonical, rel) or site_base(x.canonical, rel)
 
         def broken(root, page):
             out = set()
@@ -464,11 +486,14 @@ def compare(ref: Path, cand: Path, entries=()):
         add("_rediraffe_redirected.json", "redirects", [f"-{k} -> {v}" for k, v in sorted(da.items()) if db.get(k) != v])
 
     nb_base = None
-    for r in sorted(fb):
-        if r.endswith(".html") and not ignored(r):
-            nb_base = site_base(parse(cand / r).canonical)
-            if nb_base:
-                break
+    for root, names in ((cand, fb), (ref, fa)):
+        for r in sorted(names):
+            if r.endswith(".html") and not ignored(r):
+                nb_base = site_base(parse(root / r).canonical, r)
+                if nb_base:
+                    break
+        if nb_base:
+            break
     for rel in sorted(r for r in fa & fb if r.endswith(".ipynb") and not ignored(r)):
         add(rel, "notebooks", changed_lines(n(rel, "notebooks", notebook_lines(ref / rel)),
                                             n(rel, "notebooks", notebook_lines(cand / rel))))
@@ -476,7 +501,10 @@ def compare(ref: Path, cand: Path, entries=()):
             # A file the candidate's notebook names at the site's own address
             # (e.g. a figure under _static/) must be in the candidate.
             def named(root):
-                urls = re.findall(r"https?://[^\s)\]\"'<>]+", (root / rel).read_text(encoding="utf-8"))
+                nb = json.loads((root / rel).read_text(encoding="utf-8"))
+                text = "\n".join("".join(c["source"]) if isinstance(c.get("source"), list) else c.get("source", "")
+                                 for c in nb.get("cells", []))
+                urls = re.findall(r"https?://[^\s)\]\"'<>\\]+", text)
                 return {t for u in urls if (t := resolve("", u, nb_base)) and not (root / t).is_file()}
             add(rel, "targets", [f"+broken: {t}" for t in sorted(named(cand) - named(ref))])
     return diffs
