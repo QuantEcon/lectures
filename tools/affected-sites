@@ -20,8 +20,10 @@ order given, or an empty line when none is. Each path is placed by the first rul
 * ``lectures/_static/_shared/...``: every site that lists a lecture the
   ledger (``sync/ledger.yml``) records as using the asset, or every site
   when the ledger records no lecture for it;
-* ``sites/<key>/...``: site ``<key>``; another file under ``sites/``
-  (``sites/README.md``) reaches none;
+* ``sites/<key>/...``: site ``<key>``, except its ``compare-expected.yml``,
+  which tools/site-compare reads after a build and no build reads; another
+  file under ``sites/`` (``sites/README.md``, the shared
+  ``sites/compare-expected.yml``) reaches none;
 * ``tools/sync`` and ``sync/state.yml`` (``SERIES_INPUTS``): the sites
   whose ``site.yml`` sets ``environment: series`` (the default), here or
   at the base, since only those run tools/sync; today, dp alone;
@@ -167,7 +169,7 @@ def affected(paths, keys, lists, users, series, base=None) -> list[str]:
             else:
                 reached |= every
         elif parts[0] == "sites":
-            if len(parts) > 2 and parts[1] in every:
+            if len(parts) > 2 and parts[1] in every and parts[2:] != ["compare-expected.yml"]:
                 reached.add(parts[1])
         elif path in SERIES_INPUTS:
             reached |= series

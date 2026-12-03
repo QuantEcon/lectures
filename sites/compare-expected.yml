@@ -1,0 +1,47 @@
+# The differences every site's comparison expects (tools/site-compare;
+# QuantEcon/project-monorepo#26). A site's own list is
+# sites/<key>/compare-expected.yml. Each entry gives its reason; a list
+# changes only by a reviewed pull request (the owner, 2026-12-03). Neither
+# file is an input of any build (tools/affected-sites).
+#
+# The entries below were calibrated on 2026-12-03 against intermediate's
+# release publish-2026nov30b (QuantEcon/lecture-python.myst at 3437219),
+# compared with the monorepo's build of intermediate at QuantEcon/lectures
+# 9728988 (site-build run 47031722447).
+
+- reason: >-
+    The pool's merged bibliography (QuantEcon/lectures#28) numbers its
+    citation anchors over all its entries, so a citation's
+    zreferences.html#idN differs from the one the series' own bibliography
+    gives.
+  checks: [links, notebooks]
+  normalise: 'zreferences\.html#id\d+'
+
+- reason: >-
+    The merged bibliography's entries follow the house style and the sealed
+    rulings of sync/bib.yml (QuantEcon/lectures#28): months are dropped and
+    entries corrected, so the references page reads differently.
+  checks: [text, links, notebooks]
+  pages: [zreferences.html, _notebooks/zreferences.ipynb]
+
+- reason: >-
+    The status page reports this build's own times and cache use.
+  checks: [text, outputs, structure, notebooks]
+  pages: [status.html, _notebooks/status.ipynb]
+
+- reason: >-
+    A series links a lecture's PDF at its live site's _static/; built from
+    the pool, Sphinx copies a linked file into _downloads/ and links it
+    there. Only the folder is set aside: the file name must still match, so
+    a dropped or different PDF is still a defect.
+  checks: [links]
+  normalise: '^(https://[a-z.-]+\.quantecon\.org/(_static/(lecture_specific/)?|~)[^/]+/|_downloads/#/)(?=[^/]+\.pdf$)'
+
+- reason: >-
+    The pool keeps a lecture's files in _static/<slug>/ where the series
+    kept them in _static/lecture_specific/<slug>/ (the promote tool's
+    layout), so a link to one of them, such as a figure in a notebook,
+    differs by that folder. That the old addresses keep working after a
+    cutover is a contract the checklist checks (QuantEcon/project-monorepo#82).
+  checks: [links, notebooks, text]
+  normalise: '_static/(lecture_specific/)?'

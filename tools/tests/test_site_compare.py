@@ -1,0 +1,632 @@
+"""tools/site-compare: a monorepo site build against a series' own build,
+every difference classified (QuantEcon/project-monorepo#26).
+
+The fixtures are two small HTML builds written here: pages with prose, cell
+outputs, figures, links and a "View Source" link; an objects.inv; a redirects
+file; notebooks. Each test plants one difference in the candidate and checks
+how it is classified. No build is run.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import zlib
+from pathlib import Path
+
+import pytest
+
+from conftest import TOOLS_DIR
+
+TOOL = TOOLS_DIR / "site-compare"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+def page(prose=("A paragraph.", "Another paragraph."), outputs=("[1. 2. 3.]",), figures=1,
+         links=("other.html",), ext=("https://example.org/",),
+         source="https://github.com/QuantEcon/lecture-dp/blob/main/lectures/page.md"):
+    body = "".join(f"<p>{p}</p>" for p in prose)
+    body += "".join(f'<div class="cell_output"><pre>{o}</pre></div>' for o in outputs)
+    body += "".join(f'<img src="_images/fig{i}.png">' for i in range(figures))
+    body += "".join(f'<a class="reference internal" href="{l}">x</a>' for l in links)
+    body += "".join(f'<a class="reference external" href="{l}">y</a>' for l in ext)
+    header = f'<header><a href="{source}">View Source</a></header>' if source else ""
+    return f"<html><body>{header}<main><article>{body}</article></main></body></html>"
+
+
+def objects_inv(labels):
+    head = b"# Sphinx inventory version 2\n# Project: x\n# Version: \n# The remainder of this file is compressed using zlib.\n"
+    body = "".join(f"{l} std:label -1 page.html#{l} {l}\n" for l in labels).encode()
+    return head + zlib.compress(body)
+
+
+def notebook(*sources):
+    cells = [{"cell_type": "code", "id": f"{i:08x}", "metadata": {}, "source": [s], "outputs": [],
+              "execution_count": None} for i, s in enumerate(sources)]
+    return json.dumps({"cells": cells, "metadata": {"date": 1.0}, "nbformat": 4, "nbformat_minor": 5})
+
+
+def build(root: Path, pages=None, labels=("a", "b", "c"), redirects=None, notebooks=None, figure_bytes=PNG):
+    root.mkdir(parents=True)
+    for name, html in (pages if pages is not None else {"page.html": page(), "other.html": page(figures=0)}).items():
+        (root / name).write_text(html, encoding="utf-8")
+    (root / "_images").mkdir()
+    for i in range(3):
+        (root / "_images" / f"fig{i}.png").write_bytes(figure_bytes)
+    (root / "objects.inv").write_bytes(objects_inv(labels))
+    (root / "_rediraffe_redirected.json").write_text(json.dumps(redirects if redirects is not None else {"old.md": "page.md"}))
+    (root / "_notebooks").mkdir()
+    for name, nb in (notebooks if notebooks is not None else {"page.ipynb": notebook("x = 1", "print(x)")}).items():
+        (root / "_notebooks" / name).write_text(nb, encoding="utf-8")
+    return root
+
+
+def run(ref, cand, tmp_path, *extra):
+    out = tmp_path / "out"
+    res = subprocess.run([sys.executable, str(TOOL), str(ref), str(cand), "--site", "dp", "--out", str(out), *extra],
+                         capture_output=True, text=True)
+    report = json.loads((out / "report.json").read_text()) if (out / "report.json").exists() else None
+    return res, report
+
+
+def classes(report):
+    return sorted((d["page"], d["check"], d["class"]) for d in report["differences"])
+
+
+def test_two_identical_builds_have_no_difference(tmp_path):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b"), tmp_path)
+    assert res.returncode == 0, res.stderr
+    assert report["differences"] == []
+
+
+def test_ids_and_metadata_of_a_notebook_are_set_aside(tmp_path):
+    nb = json.loads(notebook("x = 1", "print(x)"))
+    nb["metadata"]["date"] = 2.0
+    for i, c in enumerate(nb["cells"]):
+        c["id"] = f"content{i}"
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", notebooks={"page.ipynb": json.dumps(nb)}), tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+
+
+@pytest.mark.parametrize("planted, check", [
+    ({"pages": {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}}, "text"),
+    ({"pages": {"page.html": page(figures=0), "other.html": page(figures=0)}}, "figures"),
+    ({"pages": {"page.html": page(links=("missing.html",)), "other.html": page(figures=0)}}, "links"),
+    ({"notebooks": {}}, "inventory"),
+    ({"labels": ("a", "b")}, "labels"),
+    ({"pages": {"page.html": page(outputs=("UserWarning: something",)), "other.html": page(figures=0)}}, "warnings"),
+    ({"redirects": {"elsewhere.md": "page.md"}}, "redirects"),
+    ({"notebooks": {"page.ipynb": notebook("x = 2", "print(x)")}}, "notebooks"),
+    ({"pages": {"page.html": page(source="https://github.com/QuantEcon/lectures/blob/main/page.md"),
+                "other.html": page(figures=0)}}, "source-link"),
+])
+def test_each_planted_defect_is_a_defect(tmp_path, planted, check):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", **planted), tmp_path)
+    assert res.returncode == 1
+    assert any(d["check"] == check and d["class"] == "defect" for d in report["differences"]), classes(report)
+    assert "::error::site-compare dp: defect" in res.stdout
+
+
+def test_the_view_source_repository_is_normalised_but_the_path_is_not(tmp_path):
+    same_path = {"page.html": page(source="https://github.com/QuantEcon/lectures/blob/main/lectures/page.md"),
+                 "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=same_path), tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+
+
+def test_output_values_and_figure_pixels_are_reported_not_blocking(tmp_path):
+    pages = {"page.html": page(outputs=("[1. 2. 3.0000001]",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages, figure_bytes=PNG + b"x"), tmp_path)
+    assert res.returncode == 0, classes(report)
+    assert classes(report) == [("page.html", "figure-bytes", "reported"), ("page.html", "outputs", "reported")]
+
+
+def test_a_new_label_is_reported_and_a_lost_one_blocks(tmp_path):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", labels=("a", "b", "c", "d")), tmp_path)
+    assert res.returncode == 0
+    assert classes(report) == [("objects.inv", "labels", "reported")]
+
+
+def test_an_expected_entry_classifies_a_difference_with_its_reason(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: dp's copy says one paragraph less\n  checks: [text]\n  pages: ['page.html']\n")
+    pages = {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages), tmp_path, "--expected", str(expected))
+    assert res.returncode == 0
+    [d] = report["differences"]
+    assert d["class"] == "expected" and d["reason"] == "dp's copy says one paragraph less"
+    assert d["entry"].endswith("expected.yml#1")
+
+
+def test_an_entry_with_a_lines_pattern_covers_only_matching_lines(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: renumbered\n  checks: [text]\n  lines: '^(1|2)\\. '\n")
+    a = {"page.html": page(prose=("1. Job Search", "Text.")), "other.html": page(figures=0)}
+    renumbered = {"page.html": page(prose=("2. Job Search", "Text.")), "other.html": page(figures=0)}
+    reworded = {"page.html": page(prose=("2. Job Search", "Other text.")), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a), build(tmp_path / "b", pages=renumbered), tmp_path,
+                      "--expected", str(expected))
+    assert res.returncode == 0 and classes(report) == [("page.html", "text", "expected")]
+    res, report = run(build(tmp_path / "c", pages=a), build(tmp_path / "d", pages=reworded), tmp_path,
+                      "--expected", str(expected))
+    # The renumbering is expected; the reworded line is classified on, as a defect.
+    assert res.returncode == 1
+    assert classes(report) == [("page.html", "text", "defect"), ("page.html", "text", "expected")]
+    defect = next(d for d in report["differences"] if d["class"] == "defect")
+    assert defect["lines"] == ["-Text.", "+Other text."]
+
+
+def test_a_normalise_entry_sets_a_pattern_aside_and_is_counted(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: the merged bibliography numbers its anchors\n"
+                        "  checks: [links, notebooks]\n  normalise: 'zreferences\\.html#id\\d+'\n")
+    a = {"page.html": page(links=("zreferences.html#id12",)), "other.html": page(figures=0)}
+    b = {"page.html": page(links=("zreferences.html#id99",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a, notebooks={"page.ipynb": notebook("see zreferences.html#id12")}),
+                      build(tmp_path / "b", pages=b, notebooks={"page.ipynb": notebook("see zreferences.html#id99")}),
+                      tmp_path, "--expected", str(expected))
+    assert res.returncode == 0 and report["differences"] == []
+    [n] = report["normalised"]
+    assert n["pages"] == 2 and n["reason"] == "the merged bibliography numbers its anchors"
+
+
+def test_iteration_messages_are_not_warnings(tmp_path):
+    a = {"page.html": page(outputs=("Error at iteration 10 is 0.1",)), "other.html": page(figures=0)}
+    b = {"page.html": page(outputs=("Error at iteration 11 is 0.01",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a), build(tmp_path / "b", pages=b), tmp_path)
+    assert res.returncode == 0
+    assert classes(report) == [("page.html", "outputs", "reported")]
+
+
+def test_a_traceback_in_an_output_is_a_defect(tmp_path):
+    b = {"page.html": page(outputs=("Traceback (most recent call last):", "ValueError: bad")),
+         "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=b), tmp_path)
+    assert res.returncode == 1
+    assert ("page.html", "warnings", "defect") in classes(report)
+
+
+def test_a_page_whose_lecture_moved_since_the_reference_is_lag(tmp_path):
+    pages = {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages), tmp_path, "--lag", "page,unrelated")
+    assert res.returncode == 0
+    assert classes(report) == [("page.html", "text", "lag")]
+
+
+@pytest.mark.parametrize("text", ["- checks: [text]\n", "- reason: x\n  checks: [nonsense]\n", "a: mapping\n"])
+def test_a_bad_expected_list_is_a_usage_error(tmp_path, text):
+    expected = tmp_path / "expected.yml"
+    expected.write_text(text)
+    res, _ = run(build(tmp_path / "a"), build(tmp_path / "b"), tmp_path, "--expected", str(expected))
+    assert res.returncode == 2
+    assert "site-compare:" in res.stderr
+
+
+def test_the_report_is_written_as_markdown_too(tmp_path):
+    pages = {"page.html": page(prose=("A paragraph.",)), "other.html": page(figures=0)}
+    res, _ = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages), tmp_path)
+    md = (tmp_path / "out" / "report.md").read_text()
+    assert "| defect | 1 |" in md and "`page.html` · text" in md
+
+
+# ── The review's false negatives (QuantEcon/lectures#129), each a defect now ──
+
+def raw_page(main="", toolbar="", head=""):
+    return f"<html><head>{head}</head><body><header>{toolbar}</header><main><article>{main}</article></main></body></html>"
+
+
+def two(tmp_path, a, b, **kw):
+    return (build(tmp_path / "a", pages={"page.html": a, "other.html": page(figures=0)}, **kw),
+            build(tmp_path / "b", pages={"page.html": b, "other.html": page(figures=0)}, **kw))
+
+
+@pytest.mark.parametrize("before, after", [
+    ("Prices rose in the 1970s.", "Prices rose in the 1980s."),
+    ("The sample starts in 1959-02-01.", "The sample starts in 1969-02-01."),
+    ("A step of 0.2 s.", "A step of 0.3 s."),
+])
+def test_dates_decades_and_numbers_in_prose_are_compared(tmp_path, before, after):
+    ref, cand = two(tmp_path, raw_page(f"<p>{before}</p>"), raw_page(f"<p>{after}</p>"))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "text", "defect") in classes(report)
+
+
+def test_indentation_in_a_code_block_is_compared(tmp_path):
+    a = raw_page('<div class="highlight"><pre>for i in range(3):\n    x = i\n    ax.text(x)\n</pre></div>')
+    b = raw_page('<div class="highlight"><pre>for i in range(3):\n    x = i\nax.text(x)\n</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "code", "defect") in classes(report)
+
+
+def test_indentation_and_dates_in_a_notebook_are_compared(tmp_path):
+    a = {"page.ipynb": notebook("for i in range(3):\n    f(i)\n", "start = '1959-02-01'")}
+    b = {"page.ipynb": notebook("for i in range(3):\nf(i)\n", "start = '1969-02-01'")}
+    res, report = run(build(tmp_path / "a", notebooks=a), build(tmp_path / "b", notebooks=b), tmp_path)
+    assert res.returncode == 1
+    [d] = [d for d in report["differences"] if d["check"] == "notebooks"]
+    assert d["class"] == "defect" and d["count"] == 4
+
+
+def test_a_kernel_change_in_a_notebook_is_compared(tmp_path):
+    nb = json.loads(notebook("x = 1"))
+    nb["metadata"]["kernelspec"] = {"name": "julia-1.9", "language": "julia"}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", notebooks={"page.ipynb": json.dumps(nb)}), tmp_path)
+    assert res.returncode == 1 and ("_notebooks/page.ipynb", "notebooks", "defect") in classes(report)
+
+
+@pytest.mark.parametrize("output", [
+    # IPython's SyntaxError: no traceback header, the error split from its colon.
+    '<div class="output traceback highlight-ipythontb"><pre><span>  Cell In[3], line 1</span>\n<span class="ne">SyntaxError</span><span>:</span> invalid syntax</pre></div>',
+    '<div class="cell_output"><pre>Warning: Maximum number of iterations has been exceeded.</pre></div>',
+    '<div class="cell_output"><pre>WARNING:jax._src.xla_bridge:An NVIDIA GPU may be present</pre></div>',
+    '<div class="output stderr"><pre>something on stderr</pre></div>',
+])
+def test_errors_and_warnings_in_any_shape_block(tmp_path, output):
+    a = raw_page('<div class="cell_output"><pre>[1. 2.]</pre></div>')
+    b = raw_page('<div class="cell_output"><pre>[1. 2.]</pre></div>' + output)
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "warnings", "defect") in classes(report), classes(report)
+
+
+def test_a_figure_file_the_page_names_but_lacks_is_a_defect(tmp_path):
+    ref = build(tmp_path / "a")
+    cand = build(tmp_path / "b")
+    (cand / "_images" / "fig0.png").unlink()
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "figures", "defect") in classes(report)
+
+
+def test_a_lost_link_target_is_a_defect(tmp_path):
+    a = raw_page('<a class="reference download internal" href="_downloads/abc/notes.pdf">notes</a>')
+    ref, cand = two(tmp_path, a, a)
+    (ref / "_downloads" / "abc").mkdir(parents=True)
+    (ref / "_downloads" / "abc" / "notes.pdf").write_bytes(b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "targets", "defect") in classes(report)
+
+
+def test_a_redirect_stubs_target_is_compared(tmp_path):
+    stub = '<meta http-equiv="refresh" content="0; url=https://intro.quantecon.org/{}.html" />'
+    ref, cand = two(tmp_path, raw_page(head=stub.format("ar1_processes")), raw_page(head=stub.format("wrong")))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "redirects", "defect") in classes(report)
+
+
+def test_the_toolbars_launch_links_are_compared(tmp_path):
+    colab = '<a href="https://colab.research.google.com/github/QuantEcon/lecture-dp.notebooks/blob/main/{}.ipynb">Colab</a>'
+    ref, cand = two(tmp_path, raw_page(toolbar=colab.format("page")), raw_page(toolbar=colab.format("other")))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "launch-links", "defect") in classes(report)
+
+
+def test_a_github_link_in_the_prose_is_compared_in_full(tmp_path):
+    link = '<a class="reference external" href="https://github.com/{}/blob/main/quantecon/lss.py">lss.py</a>'
+    ref, cand = two(tmp_path, raw_page(link.format("QuantEcon/QuantEcon.py")), raw_page(link.format("someone/fork")))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "links", "defect") in classes(report)
+
+
+def test_an_external_link_difference_is_a_defect(tmp_path):
+    res, report = run(*two(tmp_path, page(ext=("https://a.org/",)), page(ext=("https://b.org/",))), tmp_path)
+    assert res.returncode == 1 and ("page.html", "links", "defect") in classes(report)
+
+
+def test_a_structure_difference_is_a_defect(tmp_path):
+    a = raw_page('<div class="exercise admonition"><p>Do it.</p></div>')
+    b = raw_page('<div class="admonition"><p>Do it.</p></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "structure", "defect") in classes(report)
+
+
+def test_lag_never_covers_a_new_traceback_or_a_lost_file(tmp_path):
+    a = raw_page('<p>Old text.</p>')
+    b = raw_page('<p>New text.</p><div class="output traceback"><pre>Traceback (most recent call last):\nValueError: x</pre></div>')
+    ref, cand = two(tmp_path, a, b, notebooks={"page.ipynb": notebook("x = 1")})
+    (cand / "_notebooks" / "page.ipynb").unlink()
+    res, report = run(ref, cand, tmp_path, "--lag", "page")
+    got = classes(report)
+    assert ("page.html", "text", "lag") in got
+    assert ("page.html", "warnings", "defect") in got
+    assert ("_notebooks/page.ipynb", "inventory", "defect") in got
+    assert res.returncode == 1
+
+
+def test_lag_matches_top_level_pages_and_notebooks_only(tmp_path):
+    a = {"page.html": page(), "other.html": page(figures=0), "sub/page.html": page(prose=("Old.",))}
+    b = {"page.html": page(), "other.html": page(figures=0), "sub/page.html": page(prose=("New.",))}
+    for root, pages in ((tmp_path / "a", a), (tmp_path / "b", b)):
+        build(root, pages={k: v for k, v in pages.items() if "/" not in k})
+        (root / "sub").mkdir()
+        (root / "sub" / "page.html").write_text(pages["sub/page.html"])
+    res, report = run(tmp_path / "a", tmp_path / "b", tmp_path, "--lag", "page")
+    assert ("sub/page.html", "text", "defect") in classes(report)
+
+
+def test_a_normalise_entry_applies_only_to_the_checks_it_names(tmp_path):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: anchors\n  checks: [links]\n  normalise: 'id\\d+'\n")
+    res, report = run(*two(tmp_path, raw_page("<p>see id12</p>"), raw_page("<p>see id99</p>")), tmp_path,
+                      "--expected", str(expected))
+    assert res.returncode == 1 and ("page.html", "text", "defect") in classes(report)
+
+
+SHARED = Path(__file__).resolve().parent.parent.parent / "sites" / "compare-expected.yml"
+
+
+@pytest.mark.parametrize("ref_href, cand_href, defect", [
+    # The pair the shared list expects: the live site's _static/ against _downloads/.
+    ("https://python.quantecon.org/_static/lecture_specific/linear_algebra/course_notes.pdf",
+     "_downloads/0123456789abcdef0123456789abcdef/course_notes.pdf", False),
+    # A different PDF, or none, is still a defect.
+    ("https://python.quantecon.org/_static/lecture_specific/linear_algebra/course_notes.pdf",
+     "_downloads/0123456789abcdef0123456789abcdef/other_notes.pdf", True),
+    ("https://python.quantecon.org/_static/lecture_specific/linear_algebra/course_notes.pdf", None, True),
+])
+def test_the_shared_lists_pdf_entry_keeps_the_file_name(tmp_path, ref_href, cand_href, defect):
+    link = '<a class="reference {}" href="{}">notes</a>'
+    a = raw_page(link.format("external", ref_href))
+    b = raw_page(link.format("internal", cand_href) if cand_href else "")
+    ref, cand = two(tmp_path, a, b)
+    if cand_href:
+        (cand / cand_href).parent.mkdir(parents=True)
+        (cand / cand_href).write_bytes(b"%PDF")
+    res, report = run(ref, cand, tmp_path, "--expected", str(SHARED))
+    assert (res.returncode == 1) == defect, classes(report)
+
+
+def test_a_crash_is_not_a_defect(tmp_path):
+    ref, cand = build(tmp_path / "a"), build(tmp_path / "b")
+    (cand / "objects.inv").write_bytes(b"not an inventory")
+    res, _ = run(ref, cand, tmp_path)
+    assert res.returncode == 3 and "not a finding" in res.stderr
+
+
+# ── The delta review's gaps (QuantEcon/lectures#129), each pinned ──
+
+def test_a_different_message_of_the_same_warning_class_blocks(tmp_path):
+    a = raw_page('<div class="cell_output"><pre>UserWarning: Out-of-support values were dropped.</pre></div>')
+    b = raw_page('<div class="cell_output"><pre>UserWarning: Something else went wrong.</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "warnings", "defect") in classes(report), classes(report)
+
+
+def test_a_warnings_timing_and_date_are_not_a_new_message(tmp_path):
+    a = raw_page('<div class="cell_output"><pre>RuntimeWarning: took 1.2 s on 2026-11-30</pre></div>')
+    b = raw_page('<div class="cell_output"><pre>RuntimeWarning: took 3.4 s on 2026-12-03</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert not any(d["check"] == "warnings" for d in report["differences"]), classes(report)
+
+
+def test_a_traceback_header_alone_blocks(tmp_path):
+    a = raw_page('<div class="cell_output"><pre>[1. 2.]</pre></div>')
+    b = raw_page('<div class="cell_output"><pre>[1. 2.]\nTraceback (most recent call last):\n  File "x.py"</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1
+    [d] = [d for d in report["differences"] if d["check"] == "warnings"]
+    assert d["class"] == "defect" and any("Traceback" in l for l in d["lines"])
+
+
+def test_a_lost_link_target_on_a_lag_page_still_blocks(tmp_path):
+    a = raw_page('<p>Old.</p><a class="reference download internal" href="_downloads/abc/notes.pdf">notes</a>')
+    b = raw_page('<p>New.</p><a class="reference download internal" href="_downloads/abc/notes.pdf">notes</a>')
+    ref, cand = two(tmp_path, a, b)
+    (ref / "_downloads" / "abc").mkdir(parents=True)
+    (ref / "_downloads" / "abc" / "notes.pdf").write_bytes(b"%PDF")
+    res, report = run(ref, cand, tmp_path, "--lag", "page")
+    got = classes(report)
+    assert ("page.html", "text", "lag") in got and ("page.html", "targets", "defect") in got
+    assert res.returncode == 1
+
+
+def test_a_kernel_change_alone_in_a_notebook_is_compared(tmp_path):
+    nb = json.loads(notebook("x = 1", "print(x)"))
+    nb["metadata"]["kernelspec"] = {"name": "julia-1.9", "language": "julia"}
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", notebooks={"page.ipynb": json.dumps(nb)}), tmp_path)
+    assert res.returncode == 1
+    [d] = report["differences"]
+    assert d["check"] == "notebooks" and d["lines"] == ["-[kernelspec]", "+[kernelspec] julia-1.9 julia"]
+
+
+def test_a_lost_image_outside_images_is_a_lost_target(tmp_path):
+    a = raw_page('<p>Text.</p><img src="_static/lecture_specific/page/graph.png">')
+    ref, cand = two(tmp_path, a, a)
+    (ref / "_static" / "lecture_specific" / "page").mkdir(parents=True)
+    (ref / "_static" / "lecture_specific" / "page" / "graph.png").write_bytes(PNG)
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1
+    [d] = [d for d in report["differences"] if d["check"] == "targets"]
+    assert d["lines"] == ["+broken: _static/lecture_specific/page/graph.png"]
+
+
+def test_a_root_absolute_link_is_resolved_in_the_build(tmp_path):
+    a = raw_page(toolbar='<a href="/_notebooks/page.ipynb">ipynb</a>',
+                 main='<a class="reference download internal" href="/_downloads/abc/notes.pdf">notes</a>')
+    ref, cand = two(tmp_path, a, a)
+    (ref / "_downloads" / "abc").mkdir(parents=True)
+    (ref / "_downloads" / "abc" / "notes.pdf").write_bytes(b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    # The notebook the toolbar names is in both builds; the PDF only in the reference.
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [["+broken: _downloads/abc/notes.pdf"]]
+    assert res.returncode == 1
+
+
+def test_a_file_a_notebook_names_at_the_sites_own_address_must_be_in_the_candidate(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    url = "https://python.quantecon.org/_static/lecture_specific/page/graph.png"
+    nbs = {"page.ipynb": notebook(f"![graph]({url})", "print(1)")}
+    ref, cand = two(tmp_path, raw_page(head=canon), raw_page(head=canon), notebooks=nbs)
+    for root in (ref, cand):
+        (root / "_static" / "lecture_specific" / "page").mkdir(parents=True)
+        (root / "_static" / "lecture_specific" / "page" / "graph.png").write_bytes(PNG)
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+    (cand / "_static" / "lecture_specific" / "page" / "graph.png").unlink()
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1
+    assert classes(report) == [("_notebooks/page.ipynb", "targets", "defect")]
+
+
+def test_a_link_to_another_site_is_not_resolved_in_this_build(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    link = '<a class="reference external" href="https://intro.quantecon.org/_static/x.pdf">x</a>'
+    ref, cand = two(tmp_path, raw_page(link, head=canon), raw_page(link, head=canon))
+    # A file at the same path in this site's reference alone: another site's
+    # address must not be read as this build's file.
+    (ref / "_static").mkdir()
+    (ref / "_static" / "x.pdf").write_bytes(b"%PDF")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+
+
+def test_a_redirect_stubs_script_target_is_compared(tmp_path):
+    stub = ('<meta http-equiv="refresh" content="0; url=https://intro.quantecon.org/ar1.html" />'
+            '<script>var target = "https://intro.quantecon.org/{}.html"; window.location.replace(target);</script>')
+    ref, cand = two(tmp_path, raw_page(head=stub.format("ar1")), raw_page(head=stub.format("wrong")))
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and ("page.html", "redirects", "defect") in classes(report)
+
+
+@pytest.mark.parametrize("cand_href", [
+    "https://github.com/QuantEcon/lectures/commits/main/page.md",  # lectures/ dropped
+    None,  # no history link at all
+])
+def test_the_headers_history_link_is_compared_by_path(tmp_path, cand_href):
+    hist = '<a href="{}">history</a>'
+    a = raw_page(toolbar=hist.format("https://github.com/QuantEcon/lecture-python.myst/commits/main/lectures/page.md"))
+    b = raw_page(toolbar=hist.format(cand_href) if cand_href else "")
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert res.returncode == 1 and ("page.html", "source-link", "defect") in classes(report)
+
+
+def test_the_history_links_repository_is_set_aside(tmp_path):
+    hist = '<a href="https://github.com/QuantEcon/{}/commits/main/lectures/page.md">history</a>'
+    res, report = run(*two(tmp_path, raw_page(toolbar=hist.format("lecture-python.myst")),
+                           raw_page(toolbar=hist.format("lectures"))), tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+
+
+def test_a_new_code_block_does_not_count_against_the_blocks_after_it(tmp_path):
+    blocks = lambda *bs: raw_page("".join(f'<div class="highlight"><pre>{b}</pre></div>' for b in bs))
+    res, report = run(*two(tmp_path, blocks("x = 1", "y = 2", "z = 3"), blocks("w = 0", "x = 1", "y = 2", "z = 3")),
+                      tmp_path)
+    [d] = report["differences"]
+    assert d["check"] == "code" and d["count"] == 2, d["lines"]
+
+
+# ── The second delta review (QuantEcon/lectures#129): a site under a path ──
+
+DP_CANON = '<link rel="canonical" href="https://quantecon.github.io/lecture-dp/page.html" />'
+
+
+def add_file(root, rel, data=PNG):
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_bytes(data)
+
+
+def test_a_site_served_under_a_path_finds_a_lost_notebook_figure(tmp_path):
+    url = "https://quantecon.github.io/lecture-dp/_static/page/graph.png"
+    nbs = {"page.ipynb": notebook(f"![graph]({url})")}
+    ref, cand = two(tmp_path, raw_page(head=DP_CANON), raw_page(head=DP_CANON), notebooks=nbs)
+    add_file(ref, "_static/page/graph.png")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1
+    [d] = report["differences"]
+    assert (d["check"], d["lines"]) == ("targets", ["+broken: _static/page/graph.png"])
+
+
+def test_a_site_served_under_a_path_lets_a_figure_move_with_the_pools_layout(tmp_path):
+    base = "https://quantecon.github.io/lecture-dp/_static/"
+    ref, cand = two(tmp_path, raw_page(head=DP_CANON), raw_page(head=DP_CANON),
+                    notebooks={"page.ipynb": notebook(f"![graph]({base}lecture_specific/page/graph.png)")})
+    (cand / "_notebooks" / "page.ipynb").write_text(notebook(f"![graph]({base}page/graph.png)"), encoding="utf-8")
+    add_file(ref, "_static/lecture_specific/page/graph.png")
+    add_file(cand, "_static/page/graph.png")
+    res, report = run(ref, cand, tmp_path, "--expected", str(SHARED))
+    assert res.returncode == 0, classes(report)
+    assert not any(d["check"] == "targets" for d in report["differences"])
+
+
+def test_a_self_site_link_on_a_page_in_a_folder_resolves_from_the_site_root(tmp_path):
+    for root in (tmp_path / "a", tmp_path / "b"):
+        build(root)
+        canon = '<link rel="canonical" href="https://python.quantecon.org/sub/page.html" />'
+        link = '<a class="reference external" href="https://python.quantecon.org/_static/notes.pdf">notes</a>'
+        add_file(root, "sub/page.html", raw_page(link, head=canon).encode())
+    add_file(tmp_path / "a", "_static/notes.pdf", b"%PDF")
+    res, report = run(tmp_path / "a", tmp_path / "b", tmp_path)
+    assert res.returncode == 1
+    assert [d["lines"] for d in report["differences"] if d["check"] == "targets"] == [["+broken: _static/notes.pdf"]]
+
+
+def test_a_self_site_link_in_a_page_is_resolved_http_or_https(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    for scheme in ("https", "http"):
+        link = f'<a class="reference external" href="{scheme}://python.quantecon.org/_static/notes.pdf">notes</a>'
+        ref, cand = two(tmp_path / scheme, raw_page(link, head=canon), raw_page(link, head=canon))
+        add_file(ref, "_static/notes.pdf", b"%PDF")
+        res, report = run(ref, cand, tmp_path / scheme)
+        assert res.returncode == 1, scheme
+        assert ("page.html", "targets", "defect") in classes(report), scheme
+
+
+def test_without_a_canonical_in_the_candidate_the_references_is_used_and_the_loss_shows(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    url = "https://python.quantecon.org/_static/lecture_specific/page/graph.png"
+    nbs = {"page.ipynb": notebook(f"![graph]({url})")}
+    ref, cand = two(tmp_path, raw_page(head=canon), raw_page(), notebooks=nbs)
+    add_file(ref, "_static/lecture_specific/page/graph.png")
+    res, report = run(ref, cand, tmp_path)
+    got = classes(report)
+    assert ("_notebooks/page.ipynb", "targets", "defect") in got
+    [links] = [d for d in report["differences"] if d["check"] == "links"]
+    assert links["lines"] == ["-canonical: https://python.quantecon.org/page.html"]
+    assert res.returncode == 1
+
+
+def test_a_url_broken_in_both_notebooks_is_no_difference(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    nbs = {"page.ipynb": notebook("see https://python.quantecon.org/.html")}
+    res, report = run(*two(tmp_path, raw_page(head=canon), raw_page(head=canon), notebooks=nbs), tmp_path)
+    assert res.returncode == 0 and report["differences"] == []
+
+
+def test_a_notebook_url_inside_an_html_attribute_is_checked(tmp_path):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    url = "https://python.quantecon.org/_static/lecture_specific/page/graph.png"
+    nbs = {"page.ipynb": notebook(f'<img src="{url}" width="60%">')}
+    ref, cand = two(tmp_path, raw_page(head=canon), raw_page(head=canon), notebooks=nbs)
+    add_file(ref, "_static/lecture_specific/page/graph.png")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1
+    assert classes(report) == [("_notebooks/page.ipynb", "targets", "defect")]
+
+
+@pytest.mark.parametrize("before, after", [
+    ("RuntimeWarning: overflow in object at 0x7f3a2b1c9d40", "RuntimeWarning: overflow in object at 0x7f00aa11bb22"),
+    ("LinAlgWarning: Ill-conditioned matrix (rcond=1.17e-17)", "LinAlgWarning: Ill-conditioned matrix (rcond=2.3e-18)"),
+    ("Warning: stopped at 500 iterations with error 1.2e-05", "Warning: stopped at 512 iterations with error 9.8e-06"),
+    ("UserWarning: cache written to /tmp/tmpab12cd/x.npz at 10:41:07", "UserWarning: cache written to /tmp/tmpzz99yy/x.npz at 11:02:59"),
+])
+def test_a_warnings_values_addresses_and_paths_are_not_a_new_message(tmp_path, before, after):
+    a = raw_page(f'<div class="cell_output"><pre>{before}</pre></div>')
+    b = raw_page(f'<div class="cell_output"><pre>{after}</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path)
+    assert not any(d["check"] == "warnings" for d in report["differences"]), classes(report)
+
+
+def test_a_script_that_does_not_redirect_has_no_redirect_target(tmp_path):
+    plotly = '<script>function f(e){e.target="_blank";return e}</script>'
+    res, report = run(*two(tmp_path, raw_page("<p>x</p>"), raw_page("<p>x</p>" + plotly)), tmp_path)
+    assert not any(d["check"] == "redirects" for d in report["differences"]), classes(report)
+
+
+def test_without_pyyaml_the_tool_fails_and_reports_no_finding(tmp_path):
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "yaml.py").write_text("raise ImportError('no pyyaml here')\n")
+    res = subprocess.run([sys.executable, str(TOOL), str(build(tmp_path / "a")), str(build(tmp_path / "b")),
+                          "--site", "dp", "--out", str(tmp_path / "out")],
+                         capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(fake)})
+    assert res.returncode == 3 and "pyyaml" in res.stderr

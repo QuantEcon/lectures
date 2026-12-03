@@ -42,8 +42,10 @@ The sites, ``sites/<key>/`` (one folder per published site), are checked
 too, so a site's folder stays true to the pool it is built from:
 
 * ``site-layout``   — a site's folder holds ``_config.yml``, ``_toc.yml``,
-  ``site.yml``, its own pages (``<name>.md``) and ``_static/``, nothing
-  else; ``sites/`` holds those folders and ``README.md``.
+  ``site.yml``, its own pages (``<name>.md``), ``_static/`` and, optionally,
+  ``compare-expected.yml`` (tools/site-compare's list), nothing else;
+  ``sites/`` holds those folders, ``README.md`` and the shared
+  ``compare-expected.yml``.
 * ``site-toc``      — every entry in a site's ``_toc.yml`` resolves to a pool
   lecture (``lectures/<name>.md``) or a page in the site's folder.
 * ``site-page``     — a site page's name is not a pool lecture's, and no file
@@ -200,6 +202,9 @@ OPTION_RE = re.compile(r"^[ \t]*:[\w-]+:")
 
 # A site's folder: the files the build reads, beside its pages and _static/.
 SITE_FILES = ("_config.yml", "_toc.yml", "site.yml")
+# tools/site-compare's expected-difference lists: the shared one under sites/,
+# and a site's own (QuantEcon/project-monorepo#26).
+COMPARE_LIST = "compare-expected.yml"
 # site.yml: each field the build workflow reads, and what it may hold.
 SITE_TYPES = ("series",)
 # The runner classes the series run on today: GitHub's ubuntu-latest, and the
@@ -675,10 +680,10 @@ def check_sites(sites: Path, pool: Path, lectures, series_keys, consumers):
     for entry in sorted(sites.iterdir()):
         if entry.name.startswith("."):
             continue
-        if entry.is_file() and entry.name == "README.md":
+        if entry.is_file() and entry.name in ("README.md", COMPARE_LIST):
             continue
         if not entry.is_dir():
-            problems.append(("site-layout", f"sites/{entry.name} is not a site's folder: sites/ holds sites/<key>/ and README.md"))
+            problems.append(("site-layout", f"sites/{entry.name} is not a site's folder: sites/ holds sites/<key>/, README.md and {COMPARE_LIST}"))
             continue
         key = entry.name
         keys.append(key)
@@ -686,14 +691,14 @@ def check_sites(sites: Path, pool: Path, lectures, series_keys, consumers):
         for p in sorted(entry.iterdir()):
             if p.name.startswith("."):
                 continue
-            if p.is_file() and (p.name in SITE_FILES or p.suffix == ".md"):
+            if p.is_file() and (p.name in SITE_FILES or p.name == COMPARE_LIST or p.suffix == ".md"):
                 if p.suffix == ".md":
                     pages.append(p.stem)
             elif not (p.is_dir() and p.name == "_static"):
                 shown = f"sites/{key}/{p.name}" + ("/" if p.is_dir() else "")
                 problems.append((
                     "site-layout",
-                    f"{shown} is none of a site's files: {', '.join(SITE_FILES)}, its pages (<name>.md) and _static/",
+                    f"{shown} is none of a site's files: {', '.join(SITE_FILES)}, its pages (<name>.md), {COMPARE_LIST} and _static/",
                 ))
         for name in SITE_FILES:
             if not (entry / name).is_file():

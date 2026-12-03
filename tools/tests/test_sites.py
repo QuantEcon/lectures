@@ -135,16 +135,20 @@ def test_a_site_folder_holds_its_files_pages_and_static_only(make_repo):
     write(site / "notes.txt", "scratch")
     write(site / "drafts" / "intro.md", "draft")
     write(repo.root / "sites" / "stray.yml", "")
+    # tools/site-compare's lists: the shared one, and a site's own.
+    write(repo.root / "sites" / "compare-expected.yml", "[]\n")
+    write(site / "compare-expected.yml", "[]\n")
 
     res = repo.pool_check()
 
     assert problems(res) == [
         "[site-layout] sites/intro/drafts/ is none of a site's files: _config.yml, _toc.yml, site.yml, its pages "
-        "(<name>.md) and _static/",
+        "(<name>.md), compare-expected.yml and _static/",
         "[site-layout] sites/intro/notes.txt is none of a site's files: _config.yml, _toc.yml, site.yml, its pages "
-        "(<name>.md) and _static/",
+        "(<name>.md), compare-expected.yml and _static/",
         "[site-layout] sites/intro/ has no site.yml",
-        "[site-layout] sites/stray.yml is not a site's folder: sites/ holds sites/<key>/ and README.md",
+        "[site-layout] sites/stray.yml is not a site's folder: sites/ holds sites/<key>/, README.md and "
+        "compare-expected.yml",
     ]
 
 

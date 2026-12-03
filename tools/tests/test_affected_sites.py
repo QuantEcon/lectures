@@ -104,6 +104,9 @@ def history(repo):
     # A site's own files: that site; sites/README.md, or a site not given: none.
     (["sites/intro/_config.yml"], ["intro"]),
     (["sites/README.md"], []),
+    # The comparison's expected lists: read after a build, by no build.
+    (["sites/intro/compare-expected.yml"], []),
+    (["sites/compare-expected.yml"], []),
     (["sites/jax/_toc.yml"], []),
     # Every other input of the build: every site.
     (["tools/stage-site"], KEYS),
