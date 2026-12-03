@@ -49,11 +49,11 @@ def test_a_cpu_series_site_gets_its_runner_container_and_time_limit(tmp_path):
     assert json.loads(res.stdout) == [
         {"key": "intro", "runs_on": "ubuntu-latest", "leg": "container", "machine": "", "environment": "series",
          "image": "ghcr.io/quantecon/quantecon-build:latest", "env_file": "mirror/intro/environment.yml",
-         "cache_tag": "", "timeout_minutes": 11 + 150, "cell_timeout": 601, "publishes": ["html", "pdf"],
+         "cache_tag": "series-", "timeout_minutes": 11 + 150, "cell_timeout": 601, "publishes": ["html", "pdf"],
          "extra_packages": [], "packages_hash": "none", "local_links": False},
         {"key": "dp", "runs_on": "ubuntu-latest", "leg": "container", "machine": "", "environment": "series",
          "image": "ghcr.io/quantecon/quantecon-build:latest", "env_file": "mirror/dp/environment.yml",
-         "cache_tag": "", "timeout_minutes": 40 + 150, "cell_timeout": 2400, "publishes": ["html"],
+         "cache_tag": "series-", "timeout_minutes": 40 + 150, "cell_timeout": 2400, "publishes": ["html"],
          "extra_packages": ["jax"], "packages_hash": hashlib.sha256(b"jax").hexdigest()[:16],
          "local_links": False},
     ]
@@ -74,7 +74,7 @@ def test_a_site_in_the_base_environment_builds_in_the_full_image_keyed_on_the_li
         "env_file": "_base/update/environment.yml", "cache_tag": "base-"}
     assert {k: dp[k] for k in ("environment", "image", "env_file", "cache_tag")} == {
         "environment": "series", "image": "ghcr.io/quantecon/quantecon-build:latest",
-        "env_file": "mirror/dp/environment.yml", "cache_tag": ""}
+        "env_file": "mirror/dp/environment.yml", "cache_tag": "series-"}
 
     res = run(root, "odd")
     assert res.returncode == 1

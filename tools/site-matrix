@@ -27,7 +27,10 @@ order named, each with the job settings its ``sites/<key>/site.yml`` decides.
     ``ghcr.io/quantecon/quantecon-build:latest``, the container dp's own
     workflows build in. The leg installs nothing but ``extra_packages``; the
     execution cache is keyed on the series' ``mirror/<key>/environment.yml``,
-    which names the environment the series declares.
+    which names the environment the series declares, and its key carries
+    ``series-`` (from 2026-12-03: the tag was empty, and naming it started
+    dp's cache afresh once, so outputs cached before pip's root-user warning
+    was quieted in this image ran again; QuantEcon/project-monorepo#26).
   - ``base``: the full image, ``ghcr.io/quantecon/quantecon:latest``, with
     ``_base/update/environment.yml``, the one package list every site is to
     build with, applied by QuantEcon/actions' ``setup-environment``; the
@@ -93,7 +96,7 @@ RUNNERS = {
 # site.yml's environment -> (container image, the file the cache key hashes, the
 # key's tag). The default is `series`; tools/pool-check allows the same values.
 ENVIRONMENTS = {
-    "series": ("ghcr.io/quantecon/quantecon-build:latest", "mirror/{key}/environment.yml", ""),
+    "series": ("ghcr.io/quantecon/quantecon-build:latest", "mirror/{key}/environment.yml", "series-"),
     "base": ("ghcr.io/quantecon/quantecon:latest", "_base/update/environment.yml", "base-"),
 }
 # Minutes a whole build from an empty cache may take, beyond one cell's limit.
