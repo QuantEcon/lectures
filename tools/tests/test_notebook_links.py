@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 
@@ -196,21 +197,57 @@ def test_a_site_ymls_url_is_checked_as_urls_are(tmp_path):
         (site / "site.yml").write_text(f"url: '{url}'\n" if isinstance(url, str) else f"url: {url}\n")
         res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
         assert res.returncode == code and says in (res.stdout if code == 0 else res.stderr), (url, res.stdout, res.stderr)
-    # A site.yml that isn't YAML, or isn't UTF-8, is a usage error naming it, not a traceback.
-    for raw in (b"url: [unclosed\n", b"url: '\xff'\n"):
+    # A site.yml that isn't YAML, or isn't UTF-8, is a usage error naming it, and for YAML the
+    # line, not a traceback; PyYAML's plain ValueError (an impossible date) names it too.
+    for raw, says in ((b"url: https://example.org/\nkey: [unclosed\n", "not valid YAML (line 3: "),
+                      (b"url: https://example.org/\n  bad: indent\n", "not valid YAML (line 2: "),
+                      (b"url: '\xff'\n", "not UTF-8 ("),
+                      (b"url: https://example.org/\ndate: 2026-02-30\n", "not valid YAML (day is out of range")):
         (site / "site.yml").write_bytes(raw)
         res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
-        assert res.returncode == 2 and named + "not readable as YAML" in res.stderr, (raw, res.stderr)
+        assert res.returncode == 2 and named + says in res.stderr and "Traceback" not in res.stderr, (raw, res.stderr)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root reads any file")
+def test_an_unreadable_site_yml_is_a_usage_error_naming_it(tmp_path):
+    probe = ("import importlib.machinery,importlib.util,sys,pathlib;"
+             f"l=importlib.machinery.SourceFileLoader('nl', r'{TOOL}');"
+             "s=importlib.util.spec_from_loader('nl', l);m=importlib.util.module_from_spec(s);l.exec_module(m);"
+             f"m.ROOT=pathlib.Path(r'{tmp_path}');sys.exit(m.main(['--site','x',r'{tmp_path}']))")
+    site = tmp_path / "sites" / "x"
+    site.mkdir(parents=True)
+    (site / "site.yml").write_text("url: https://example.org/\n")
+    (site / "site.yml").chmod(0)
+    try:
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    finally:
+        (site / "site.yml").chmod(0o644)
+    assert res.returncode == 2 and str(site / "site.yml") + ": not readable (" in res.stderr, res.stderr
+    assert "Traceback" not in res.stderr
 
 
 @pytest.mark.parametrize("url", [
     "http://example.org/", "https:///x", "https://", "https://example.org/a b/", "see https://example.org/",
     "https://example.org/?q=1", "https://example.org/#top",
+    # A query or fragment straight after the host.
+    "https://example.org?q=1", "https://example.org#top",
+    # What would end the notebook's markdown link or an HTML attribute, in the path or the host.
+    "https://example.org/a)b/", "https://example.org/a(b/", 'https://example.org/a"b/', "https://example.org/a'b/",
+    "https://example.org/a<b/", "https://example.org/a>b/", "https://example.org/a\\b/", "https://exa)mple.org/",
 ])
 def test_an_address_that_isnt_a_sites_is_refused_naming_url(tmp_path, url):
     (tmp_path / "nbs").mkdir()
     res = run("--url", url, tmp_path / "nbs")
     assert res.returncode == 2 and f"notebook-links: --url: {url!r} is not a site's address" in res.stderr, res.stderr
+
+
+@pytest.mark.parametrize("given, used", [("https://example.org//", "https://example.org/"),
+                                         ("https://example.org/a///", "https://example.org/a/")])
+def test_trailing_slashes_become_one(tmp_path, given, used):
+    write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", "[n](_static/x/n.pdf)")))
+    res = run("--url", given, tmp_path / "nbs")
+    assert res.returncode == 0 and f"written at {used}\n" in res.stdout, (res.stdout, res.stderr)
+    assert f"]({used}_static/x/n.pdf)" in (tmp_path / "nbs" / "page.ipynb").read_text()
 
 
 def test_spaces_around_a_url_are_dropped_as_site_ymls_are(tmp_path):

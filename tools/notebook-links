@@ -44,11 +44,16 @@ Usage
 
 ``--site`` reads the address from ``sites/<KEY>/site.yml``'s ``url``;
 ``--url`` gives it. Either way one rule applies: spaces around it are
-dropped, a missing last slash is added, and it must then be an https
-address with a host. Rewrites every ``*.ipynb`` under each DIR and prints
-how many it read and how many it changed. Exits 1 if a file is not a
-notebook, 2 on a usage error (no such directory, no ``url``, an address
-that isn't https with a host).
+dropped, its trailing slashes become one (added if it has none), and it
+must then be an https address with a host and nothing a link can't carry:
+no space, query or fragment, which the file's path would land after, and
+no parenthesis, quote, angle bracket or backslash, which would end the
+notebook's markdown link or HTML attribute. Rewrites every ``*.ipynb``
+under each DIR and prints how many it read and how many it changed. Exits
+1 if a file is not a notebook, 2 on a usage error: no such directory; a
+``site.yml`` missing, unreadable, not UTF-8 or not valid YAML (naming the
+line where YAML says), or with no ``url`` or one that isn't a string; an
+address the rule refuses.
 """
 
 import argparse
@@ -136,13 +141,16 @@ def rewrite(path, url):
 
 
 # The whole of it: https, a host, a path; no space, query or fragment, which
-# the file's path would land after.
-ADDRESS = re.compile(r"https://[^/\s?#]+/[^\s?#]*")
+# the file's path would land after, and nothing that ends a markdown link or
+# an HTML attribute value: a parenthesis, a quote, an angle bracket or a
+# backslash.
+ADDRESS = re.compile(r"""https://[^/\s?#()"'<>\\]+/[^\s?#()"'<>\\]*""")
 
 
 def address(url, source):
-    """A site's address, by one rule for --url and site.yml alike: spaces
-    around it dropped, its last slash added, then https with a host."""
+    """A site's address, by one rule for --url and site.yml alike (the
+    module's docstring): spaces around it dropped, its trailing slashes
+    made one, then https with a host and nothing a link can't carry."""
     given = url
     url = url.strip().rstrip("/") + "/"
     if not ADDRESS.fullmatch(url):
@@ -155,9 +163,20 @@ def site_url(key):
     if not path.is_file():
         raise ValueError(f"{path} does not exist")
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (UnicodeDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{path}: not readable as YAML ({type(e).__name__})") from None
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{path}: not UTF-8 ({e.reason})") from None
+    except OSError as e:
+        raise ValueError(f"{path}: not readable ({e.strerror or e})") from None
+    try:
+        data = yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None)
+        where = f"line {mark.line + 1}: " if mark is not None else ""
+        raise ValueError(f"{path}: not valid YAML ({where}{getattr(e, 'problem', None) or type(e).__name__})") from None
+    except ValueError as e:
+        # PyYAML's constructors raise plain ValueErrors too, such as for an impossible date.
+        raise ValueError(f"{path}: not valid YAML ({e})") from None
     url = data.get("url") if isinstance(data, dict) else None
     if url is not None and not isinstance(url, str):
         raise ValueError(f"{path}: url is not a string: {url!r}")
