@@ -199,10 +199,15 @@ def test_a_site_ymls_url_is_checked_as_urls_are(tmp_path):
         assert res.returncode == code and says in (res.stdout if code == 0 else res.stderr), (url, res.stdout, res.stderr)
     # A site.yml that isn't YAML, or isn't UTF-8, is a usage error naming it, and for YAML the
     # line, not a traceback; PyYAML's plain ValueError (an impossible date) names it too.
-    for raw, says in ((b"url: https://example.org/\nkey: [unclosed\n", "not valid YAML (line 3: "),
-                      (b"url: https://example.org/\n  bad: indent\n", "not valid YAML (line 2: "),
+    for raw, says in ((b"url: https://example.org/\nkey: [unclosed\n", "not valid YAML (line 3: expected ',' or ']'"),
+                      (b"url: https://example.org/\n  bad: indent\n",
+                       "not valid YAML (line 2: mapping values are not allowed here)"),
                       (b"url: '\xff'\n", "not UTF-8 ("),
-                      (b"url: https://example.org/\ndate: 2026-02-30\n", "not valid YAML (day is out of range")):
+                      # A control character: YAML gives a reason, not a problem and its line.
+                      (b"url: \x07\n", "not valid YAML (special characters are not allowed)"),
+                      # Python's own wording of the date error differs between versions (3.13, 3.14).
+                      (b"url: https://example.org/\ndate: 2026-02-30\n", "not valid YAML (ValueError: day "),
+                      (b"url: !!bool foo\n", "not valid YAML (KeyError: ")):
         (site / "site.yml").write_bytes(raw)
         res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
         assert res.returncode == 2 and named + says in res.stderr and "Traceback" not in res.stderr, (raw, res.stderr)
@@ -217,13 +222,15 @@ def test_an_unreadable_site_yml_is_a_usage_error_naming_it(tmp_path):
     site = tmp_path / "sites" / "x"
     site.mkdir(parents=True)
     (site / "site.yml").write_text("url: https://example.org/\n")
-    (site / "site.yml").chmod(0)
-    try:
-        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
-    finally:
-        (site / "site.yml").chmod(0o644)
-    assert res.returncode == 2 and str(site / "site.yml") + ": not readable (" in res.stderr, res.stderr
-    assert "Traceback" not in res.stderr
+    # The file unreadable, then its folder unsearchable.
+    for target, mode in ((site / "site.yml", 0o644), (site, 0o755)):
+        target.chmod(0)
+        try:
+            res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+        finally:
+            target.chmod(mode)
+        assert res.returncode == 2 and str(site / "site.yml") + ": not readable (" in res.stderr, (target, res.stderr)
+        assert "Traceback" not in res.stderr
 
 
 @pytest.mark.parametrize("url", [
@@ -233,12 +240,15 @@ def test_an_unreadable_site_yml_is_a_usage_error_naming_it(tmp_path):
     "https://example.org?q=1", "https://example.org#top",
     # What would end the notebook's markdown link or an HTML attribute, in the path or the host.
     "https://example.org/a)b/", "https://example.org/a(b/", 'https://example.org/a"b/', "https://example.org/a'b/",
-    "https://example.org/a<b/", "https://example.org/a>b/", "https://example.org/a\\b/", "https://exa)mple.org/",
+    "https://example.org/a<b/", "https://example.org/a>b/", "https://example.org/a\\b/",
+    "https://exa)mple.org/", "https://exa(mple.org/", 'https://exa"mple.org/', "https://exa'mple.org/",
+    "https://exa<mple.org/", "https://exa>mple.org/", "https://exa\\mple.org/",
 ])
 def test_an_address_that_isnt_a_sites_is_refused_naming_url(tmp_path, url):
     (tmp_path / "nbs").mkdir()
     res = run("--url", url, tmp_path / "nbs")
     assert res.returncode == 2 and f"notebook-links: --url: {url!r} is not a site's address" in res.stderr, res.stderr
+    assert "no space, query, fragment, parenthesis, quote, angle bracket or backslash" in res.stderr
 
 
 @pytest.mark.parametrize("given, used", [("https://example.org//", "https://example.org/"),
@@ -248,6 +258,12 @@ def test_trailing_slashes_become_one(tmp_path, given, used):
     res = run("--url", given, tmp_path / "nbs")
     assert res.returncode == 0 and f"written at {used}\n" in res.stdout, (res.stdout, res.stderr)
     assert f"]({used}_static/x/n.pdf)" in (tmp_path / "nbs" / "page.ipynb").read_text()
+
+
+def test_a_percent_encoded_parenthesis_is_allowed(tmp_path):
+    write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", "[n](_static/x/n.pdf)")))
+    res = run("--url", "https://example.org/a%28b%29/", tmp_path / "nbs")
+    assert res.returncode == 0 and "written at https://example.org/a%28b%29/\n" in res.stdout, res.stderr
 
 
 def test_spaces_around_a_url_are_dropped_as_site_ymls_are(tmp_path):
