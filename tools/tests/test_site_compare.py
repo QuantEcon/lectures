@@ -239,6 +239,46 @@ def test_a_loose_pattern_over_a_chain_still_renumbers_once(tmp_path, loose):
         assert res.returncode == (1 if blocks else 0), (cand, report["differences"])
 
 
+@pytest.mark.parametrize("ref_text, cand_text, blocks", [
+    ("approx ~45.1", "approx ~46.1", False),  # a `~` in the text stops nothing
+    ("approx ~45.1", "approx ~45.1", True),
+    ("Chapter 45.1", "Chapter 46.1", False),  # nor one a plain normalise left
+    ("Chapter 45.1", "Chapter 45.1", True),
+    ("(45.1) and (46.2)", "(46.1) and (47.2)", False),  # two numbers on a line, each renumbered once
+    ("(45.1) and (46.2)", "(46.1) and (46.2)", True),
+])
+def test_a_tilde_already_there_doesnt_stop_a_renumbering(tmp_path, ref_text, cand_text, blocks):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: plain\n  checks: [text]\n  normalise: '^Chapter '\n"
+                        "- reason: chain\n  checks: [text]\n  normalise: '\\b(?:45|46|47)\\b(?=\\.\\d)'\n"
+                        "  renumber: {45: 46, 46: 47}\n")
+    a = {"page.html": page(prose=(ref_text,)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a),
+                      build(tmp_path / "b", pages={**a, "page.html": page(prose=(cand_text,))}),
+                      tmp_path, "--expected", str(expected))
+    assert res.returncode == (1 if blocks else 0), report["differences"]
+    # The marker never reaches a report: a set-aside number shows as `~`.
+    lines = [line for d in report["differences"] for line in d["lines"]]
+    assert not any("\x00" in line for line in lines), lines
+    if blocks:
+        assert any("~4" in line for line in lines), lines
+
+
+def test_a_second_entry_renumbers_a_number_after_the_firsts_mark(tmp_path):
+    # The first entry renumbers only 45; the second must still renumber the
+    # 46 that follows 45's mark on the same line, and leave 45's alone.
+    loose = "'\\b(?:45|46|47)\\b(?=\\.\\d)'"
+    expected = tmp_path / "expected.yml"
+    expected.write_text(f"- reason: one\n  checks: [text]\n  normalise: {loose}\n  renumber: {{45: 46}}\n"
+                        f"- reason: two\n  checks: [text]\n  normalise: {loose}\n  renumber: {{45: 46, 46: 47}}\n")
+    a = {"page.html": page(prose=("(45.1) and (46.2)",)), "other.html": page(figures=0)}
+    for cand, blocks in (("(46.1) and (47.2)", False), ("(46.1) and (46.2)", True)):
+        out = tmp_path / cand.replace(" ", "")
+        res, report = run(build(out / "a", pages=a), build(out / "b", pages={**a, "page.html": page(prose=(cand,))}),
+                          out, "--expected", str(expected))
+        assert res.returncode == (1 if blocks else 0), (cand, report["differences"])
+
+
 def test_a_renumber_entry_applies_to_links_too(tmp_path):
     # Every paired check marks the reference's side; links stands in for the
     # ones the text and notebook tests don't reach.
@@ -260,6 +300,7 @@ def test_a_renumber_entry_applies_to_links_too(tmp_path):
                                  # not one to one, not numbers
                                  "  normalise: '\\d'\n  renumber: {2: 3, 4: 3}\n", "  normalise: '\\d'\n  renumber: {2: }\n",
                                  "  normalise: '\\d'\n  renumber: {'2': 3}\n", "  normalise: '\\d'\n  renumber: {2: [3]}\n",
+                                 "  normalise: '\\d'\n  renumber: {true: 3}\n", "  normalise: '\\d'\n  renumber: {-1: 2}\n",
                                  "  normalise: '\\d'\n  renumber: {}\n"])
 def test_a_renumber_entry_needs_its_pattern_and_a_map(tmp_path, bad):
     expected = tmp_path / "expected.yml"

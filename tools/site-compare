@@ -106,14 +106,16 @@ An entry with neither ``lines`` nor ``normalise`` covers the whole difference.
 With ``renumber``, a match is set aside as ``~`` and a number, not ``~``
 alone: on the reference's side, an old number (a key) becomes ``~`` and its
 new number; on the candidate's, a new number (a value) becomes ``~`` and
-itself; any other match is left as it is, and so is a match straight after
-a ``~``. So the two agree only where the candidate shows the number the
-reference's maps to, and, on the checks the entry names, a chapter the site
-renumbers still blocks where its old number survives, or where a reference
-names the wrong chapter. A number one entry renumbered carries its ``~``, so
-no other entry renumbers it again, whatever its pattern. The map must be of
-numbers, one to one: two old numbers mapped to one new one would let a
-reference to the wrong one of the two pass.
+itself; any other match is left as it is. So the two agree only where the
+candidate shows the number the reference's maps to, and, on the checks the
+entry names, a chapter the site renumbers still blocks where its old number
+survives, or where a reference names the wrong chapter. A number one entry
+renumbered is marked with a character no page holds until every entry has
+run, so no other entry renumbers it again (for a pattern that matches whole
+numbers); a ``~`` that was already there, in the text or from a plain
+``normalise``, stops nothing. The map must be of numbers, one to one: two
+old numbers mapped to one new one would let a reference to the wrong one
+of the two pass.
 
 Usage
 -----
@@ -599,6 +601,11 @@ def fallback(page: "Page", reference: "Page"):
     return list(dict.fromkeys(out))
 
 
+# What a renumber entry sets aside, until every entry has run: a character
+# no page holds, so neither the text nor a plain normalise can fake it.
+RENUMBERED = "\x00"
+
+
 class Entry:
     def __init__(self, raw: dict, origin: str):
         if not isinstance(raw, dict) or not raw.get("reason") or not raw.get("checks"):
@@ -628,15 +635,17 @@ class Entry:
         return check in self.checks and any(fnmatch.fnmatch(page, g) for g in self.pages)
 
     def replacement(self, reference: bool):
-        """What a normalise match becomes on one side (the module's docstring)."""
+        """What a normalise match becomes on one side (the module's docstring).
+        A renumbered number is marked with RENUMBERED, which compare() turns
+        into `~` once every entry has run."""
         if self.renumber is None:
             return "~"
-        # A match straight after a `~` is a number another entry renumbered.
-        def after_tilde(m):
-            return m.start() > 0 and m.string[m.start() - 1] == "~"
+
+        def marked(m):  # a number another entry renumbered
+            return m.start() > 0 and m.string[m.start() - 1] == RENUMBERED
         if reference:
-            return lambda m: "~" + self.renumber[m[0]] if m[0] in self.renumber and not after_tilde(m) else m[0]
-        return lambda m: "~" + m[0] if m[0] in self.renumbered and not after_tilde(m) else m[0]
+            return lambda m: RENUMBERED + self.renumber[m[0]] if m[0] in self.renumber and not marked(m) else m[0]
+        return lambda m: RENUMBERED + m[0] if m[0] in self.renumbered and not marked(m) else m[0]
 
 
 def load_expected(paths):
@@ -671,7 +680,7 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
                 if new != out:
                     e.hit_pages.add(page)
                 out = new
-        return out
+        return [x.replace(RENUMBERED, "~") for x in out]
 
     fa, fb = files(ref), files(cand)
     for rel in sorted(fa ^ fb):
