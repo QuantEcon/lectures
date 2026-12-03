@@ -173,6 +173,63 @@ def test_a_normalise_entry_sets_a_pattern_aside_and_is_counted(tmp_path):
     assert n["pages"] == 2 and n["reason"] == "the merged bibliography numbers its anchors"
 
 
+RENUMBER = "(?<=\\()(?:2|3|4)(?=\\.\\d+\\))"
+
+
+def renumber_entry(mapping, pages="['*']"):
+    return (f"- reason: 'the site renumbers chapter(s) {mapping}'\n  checks: [text, notebooks]\n  pages: {pages}\n"
+            f"  normalise: '{RENUMBER}'\n  renumber: {mapping}\n")
+
+
+@pytest.mark.parametrize("ref_text, cand_text, blocks", [
+    ("(2.7)", "(3.7)", False),  # renumbered as the site numbers it
+    ("(2.7)", "(2.7)", True),   # a page left with its old number
+    ("(2.7)", "(4.7)", True),   # the wrong chapter
+    ("(3.7)", "(3.7)", True),   # the candidate's 3 is the new number, which the reference's 3 isn't
+    ("(5.7)", "(5.7)", False),  # a number no entry finds is compared as it is
+])
+def test_a_renumber_entry_expects_the_new_number_and_nothing_else(tmp_path, ref_text, cand_text, blocks):
+    expected = tmp_path / "expected.yml"
+    expected.write_text(renumber_entry("{2: 3}"))
+    a = {"page.html": page(prose=(ref_text,)), "other.html": page(figures=0)}
+    b = {"page.html": page(prose=(cand_text,)), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a), build(tmp_path / "b", pages=b), tmp_path,
+                      "--expected", str(expected))
+    assert res.returncode == (1 if blocks else 0), report["differences"]
+    if blocks:
+        assert classes(report) == [("page.html", "text", "defect")]
+
+
+@pytest.mark.parametrize("order", [("{2: 3}", "{2: 3, 3: 4}"), ("{2: 3, 3: 4}", "{2: 3}")])
+def test_a_number_one_entry_renumbered_isnt_renumbered_again(tmp_path, order):
+    # A moved page's own entry and the entry for every reference both find its
+    # number; whichever applies first, 2 becomes 3 once, not 4.
+    expected = tmp_path / "expected.yml"
+    expected.write_text("".join(renumber_entry(m) for m in order))
+    a = {"page.html": page(prose=("(2.7)", "(3.1)")), "other.html": page(figures=0)}
+    nb = {"page.ipynb": notebook("see [(2.7)](#equation-x)", "and [(3.1)](#equation-y)")}
+    res, report = run(build(tmp_path / "a", pages=a, notebooks=nb),
+                      build(tmp_path / "b", pages={**a, "page.html": page(prose=("(3.7)", "(4.1)"))},
+                            notebooks={"page.ipynb": notebook("see [(3.7)](#equation-x)", "and [(4.1)](#equation-y)")}),
+                      tmp_path, "--expected", str(expected))
+    assert res.returncode == 0 and report["differences"] == [], report["differences"]
+    assert report["normalised"][0]["pages"] == 2  # the page and its notebook
+    # The notebook, too, must show the new number.
+    res, report = run(build(tmp_path / "c", pages=a, notebooks=nb), build(tmp_path / "d", pages=a, notebooks=nb),
+                      tmp_path, "--expected", str(expected))
+    assert res.returncode == 1
+    assert classes(report) == [("_notebooks/page.ipynb", "notebooks", "defect"), ("page.html", "text", "defect")]
+
+
+@pytest.mark.parametrize("bad", ["  renumber: {2: 3}\n", "  normalise: '\\d'\n  renumber: [2, 3]\n",
+                                 "  normalise: '\\d'\n  renumber: {}\n"])
+def test_a_renumber_entry_needs_its_pattern_and_a_map(tmp_path, bad):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: r\n  checks: [text]\n" + bad)
+    res, _ = run(build(tmp_path / "a"), build(tmp_path / "b"), tmp_path, "--expected", str(expected))
+    assert res.returncode == 2 and "renumber" in res.stderr
+
+
 def test_iteration_messages_are_not_warnings(tmp_path):
     a = {"page.html": page(outputs=("Error at iteration 10 is 0.1",)), "other.html": page(figures=0)}
     b = {"page.html": page(outputs=("Error at iteration 11 is 0.01",)), "other.html": page(figures=0)}

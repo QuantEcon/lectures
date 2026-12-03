@@ -286,6 +286,39 @@ def test_an_added_lecture_moves_the_chapters_after_it(tmp_path):
     assert r.sub("~", "(3.2)") == "(~.2)" and r.sub("~", "[(4.1)](#equation-x)") == "[(~.1)](#equation-x)"
     for kept in ("(1.2)", "a 3.2 value", "3.2)", "see (3.2) and", "(3.2) and", "see (3.2)"):
         assert r.sub("~", kept) == kept, kept
+    # Each maps the series' number to the site's, for site-compare to apply to the reference's side.
+    assert {e["pages"][0]: e["renumber"] for e in by_reason(found, "is chapter")} == {"b.html": {2: 3},
+                                                                                     "c.html": {3: 4}}
+    assert refs["renumber"] == {2: 3, 3: 4}
+
+
+def test_with_site_compare_a_renumbered_chapter_must_show_its_new_number(tmp_path):
+    root = repo(tmp_path / "repo", series=("a", "b", "c"), site=("a", "new", "b", "c"))
+    listed = tmp_path / "dp-generated.yml"
+    listed.write_text(yaml.safe_dump(CE.entries("dp", root), sort_keys=False))
+    ref = {"b.html": ["2.1.", "(2.7)", "(3.1)"], "c.html": ["3.", "(3.1)", "(2.7)"]}
+    right = {"b.html": ["3.1.", "(3.7)", "(4.1)"], "c.html": ["4.", "(4.1)", "(3.7)"]}
+
+    def compare(name, cand):
+        builds = []
+        for side, pages in (("ref", ref), (name, cand)):
+            d = tmp_path / side
+            d.mkdir(exist_ok=True)
+            for p, text in pages.items():
+                (d / p).write_text(page(text))
+            builds.append(d)
+        out = tmp_path / f"out-{name}"
+        res = subprocess.run([sys.executable, str(COMPARE), *map(str, builds), "--site", "dp",
+                              "--expected", str(listed), "--out", str(out)], capture_output=True, text=True)
+        report = json.loads((out / "report.json").read_text())
+        return res.returncode, sorted((d["page"], d["check"], d["class"]) for d in report["differences"])
+
+    assert compare("right", right) == (0, [])
+    # b left with its old number; c's reference to b's equation naming c's own chapter.
+    assert compare("stale", {**right, "b.html": ["2.1.", "(2.7)", "(4.1)"]}) == (1, [("b.html", "text", "defect")])
+    # Its section number alone left behind, which only b's own entry finds.
+    assert compare("heading", {**right, "b.html": ["2.1.", "(3.7)", "(4.1)"]}) == (1, [("b.html", "text", "defect")])
+    assert compare("wrong", {**right, "c.html": ["4.", "(4.1)", "(4.7)"]}) == (1, [("c.html", "text", "defect")])
 
 
 def test_a_reordered_contents_covers_the_root_page(tmp_path):
