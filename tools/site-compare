@@ -34,8 +34,10 @@ structure, notebook or file difference not on a list. The checks:
                  kept;
 ``code``         a page's code blocks, line by line with their indentation;
 ``structure``    counts of exercises, proofs, maths, tables and other blocks;
-``links``        a page's links (internal and external as one list) and its
-                 canonical link, with hashed asset paths set aside;
+``links``        a page's links (internal and external as one list), with
+                 hashed asset paths set aside;
+``canonical``    a page's canonical link (its address on the live site), which
+                 the site's configuration sets: never lag;
 ``targets``      a link or image the candidate's page names whose file the
                  candidate lacks, where the reference's page had no such
                  broken link (a file the candidate lost);
@@ -111,12 +113,12 @@ try:
 except ImportError:  # run without its dependency: a failure, not a finding
     yaml = None
 
-CHECKS = ("inventory", "text", "code", "structure", "links", "targets", "launch-links", "source-link",
+CHECKS = ("inventory", "text", "code", "structure", "links", "canonical", "targets", "launch-links", "source-link",
           "redirects", "warnings", "figures", "figure-bytes", "outputs", "labels", "notebooks")
 # Never blocking: two of a series' own builds differ here.
 REPORTED = {"outputs", "figure-bytes"}
 # Never lag: these block whatever moved upstream.
-NEVER_LAG = {"warnings", "inventory", "targets"}
+NEVER_LAG = {"warnings", "inventory", "targets", "canonical"}
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 KINDS = {"exercise", "solution", "proof", "theorem", "lemma", "definition", "corollary", "proposition",
@@ -130,8 +132,10 @@ OUTPUT_NOISE = re.compile(BUILD_IDS.pattern + r"|\b\d{4}-\d{2}-\d{2}([ T]\d{2}:\
                           r"\b\d+(\.\d+)? ?(s|sec|seconds|ms|µs|us|ns|min)\b")
 # In a warning's message, also every number, memory address, temporary path
 # and time of day: a run's values are reported, not blocking (the owner's rule).
+# Numbers only as whole tokens: digits inside a name (float64, log10, h5py)
+# are part of the message.
 WARN_NOISE = re.compile(OUTPUT_NOISE.pattern + r"|0x[0-9a-fA-F]+|(?:/tmp|/var/folders|/private/var)/\S+|"
-                        r"\b\d{1,2}:\d{2}(?::\d{2})?\b|[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+                        r"(?<![\w.])[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?(?![\w.])")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
@@ -216,9 +220,10 @@ class Page(HTMLParser):
         f = self.flags()
         if "skip" in f:
             # A redirect stub also sets its target in a script, which then
-            # redirects; any other script's `target = "..."` is not one.
+            # redirects to it; any other script's `target = "..."` (plotly's
+            # bundle sets `t.target="_blank"`) is not one.
             m = re.search(r"\btarget\s*=\s*[\"']([^\"']+)[\"']", data)
-            if m and self.script_target is None and re.search(r"location\.(replace|assign|href)\b", data):
+            if m and self.script_target is None and re.search(r"location\.(?:replace|assign)\(\s*target\b|location(?:\.href)?\s*=\s*target\b", data):
                 self.script_target = m.group(1)
             return
         if "output" in f:
@@ -301,11 +306,23 @@ def site_base(canonical, page_rel):
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return None
     path = unquote(parts.path)
-    if path.endswith("/" + page_rel):
-        prefix = path[:len(path) - len(page_rel)]
-    else:
-        prefix = path.rsplit("/", 1)[0] + "/"
-    return (parts.netloc.lower(), prefix)
+    # A directory-style canonical (.../sub/) names sub/index.html too.
+    names = [page_rel] + ([page_rel[:-len("index.html")]] if page_rel.endswith("index.html") else [])
+    for name in names:
+        if name == "" and path.endswith("/"):
+            return (host_of(parts), path)
+        if name and path.endswith("/" + name):
+            return (host_of(parts), path[:len(path) - len(name)])
+    return (host_of(parts), path.rsplit("/", 1)[0] + "/")
+
+
+def host_of(parts):
+    """A URL's host, lower case, without a default port."""
+    host = parts.netloc.lower()
+    for default in (":443", ":80"):
+        if host.endswith(default):
+            host = host[:-len(default)]
+    return host
 
 
 def resolve(page_rel: str, href: str, base=None):
@@ -319,16 +336,23 @@ def resolve(page_rel: str, href: str, base=None):
         return None
     path = unquote(parts.path)
     if parts.scheme or parts.netloc:
-        if not base or parts.scheme not in ("http", "https") or parts.netloc.lower() != base[0]:
+        # http, https or protocol-relative (//host/...), at the site's address.
+        if not base or parts.scheme not in ("http", "https", "") or host_of(parts) != base[0]:
             return None
         if not path.startswith(base[1]):
             return None
-        target = path[len(base[1]):]
+        target = path[len(base[1]):].lstrip("/")
     elif not path:
         return None
     elif path.startswith("/"):
-        # From the root of the site, which may sit under a path.
-        target = path[len(base[1]):] if base and path.startswith(base[1]) else path.lstrip("/")
+        # From the root of the site, which may sit under a path; a path
+        # outside it names no file of this build.
+        if base and base[1] != "/":
+            if not path.startswith(base[1]):
+                return None
+            target = path[len(base[1]):].lstrip("/")
+        else:
+            target = path.lstrip("/")
     else:
         target = posixpath.join(posixpath.dirname(page_rel), path)
     target = posixpath.normpath(target) if target else "."
@@ -434,9 +458,11 @@ def compare(ref: Path, cand: Path, entries=()):
         add(rel, "structure", [f"{k}: {x.counts[k]} -> {y.counts[k]}"
                                for k in sorted(set(x.counts) | set(y.counts)) if x.counts[k] != y.counts[k]])
         asset = lambda hrefs: [ASSET.sub(r"\1#", h) for h in hrefs]
-        canon = lambda p: [f"canonical: {p.canonical}"] if p.canonical else []
-        add(rel, "links", multiset_diff(n(rel, "links", asset(x.links) + canon(x)),
-                                        n(rel, "links", asset(y.links) + canon(y))))
+        add(rel, "links", multiset_diff(n(rel, "links", asset(x.links)), n(rel, "links", asset(y.links))))
+        # A page's canonical link comes from the site's configuration, never
+        # from a lecture, so a change is never lag.
+        add(rel, "canonical", multiset_diff(n(rel, "canonical", [x.canonical] if x.canonical else []),
+                                            n(rel, "canonical", [y.canonical] if y.canonical else [])))
         add(rel, "launch-links", multiset_diff(n(rel, "launch-links", x.launch), n(rel, "launch-links", y.launch)))
         add(rel, "source-link", multiset_diff(n(rel, "source-link", x.sources), n(rel, "source-link", y.sources)))
         base = site_base(y.canonical, rel) or site_base(x.canonical, rel)
