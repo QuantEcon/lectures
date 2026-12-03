@@ -135,15 +135,18 @@ def rewrite(path, url):
     return True
 
 
-ADDRESS = re.compile(r"https://[^/\s]+/\S*$")
+# The whole of it: https, a host, a path; no space, query or fragment, which
+# the file's path would land after.
+ADDRESS = re.compile(r"https://[^/\s?#]+/[^\s?#]*")
 
 
 def address(url, source):
     """A site's address, by one rule for --url and site.yml alike: spaces
     around it dropped, its last slash added, then https with a host."""
+    given = url
     url = url.strip().rstrip("/") + "/"
-    if not ADDRESS.match(url):
-        raise ValueError(f"{source}: {url!r} is not a site's address (https://host/...)")
+    if not ADDRESS.fullmatch(url):
+        raise ValueError(f"{source}: {given!r} is not a site's address (https://host/..., no query or fragment)")
     return url
 
 
@@ -151,7 +154,10 @@ def site_url(key):
     path = ROOT / "sites" / key / "site.yml"
     if not path.is_file():
         raise ValueError(f"{path} does not exist")
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (UnicodeDecodeError, yaml.YAMLError) as e:
+        raise ValueError(f"{path}: not readable as YAML ({type(e).__name__})") from None
     url = data.get("url") if isinstance(data, dict) else None
     if url is not None and not isinstance(url, str):
         raise ValueError(f"{path}: url is not a string: {url!r}")

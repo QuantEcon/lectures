@@ -178,19 +178,39 @@ def test_a_reference_repeated_in_one_kind_of_cell_warns_once(tmp_path):
 
 
 def test_a_site_ymls_url_is_checked_as_urls_are(tmp_path):
-    # One rule for both: site_url returns what site.yml says, and main checks it.
+    # One rule for both: site_url passes site.yml's url through address(), as main does --url.
     probe = ("import importlib.machinery,importlib.util,sys,pathlib;"
              f"l=importlib.machinery.SourceFileLoader('nl', r'{TOOL}');"
              "s=importlib.util.spec_from_loader('nl', l);m=importlib.util.module_from_spec(s);l.exec_module(m);"
              f"m.ROOT=pathlib.Path(r'{tmp_path}');sys.exit(m.main(['--site','x',r'{tmp_path}']))")
     site = tmp_path / "sites" / "x"
     site.mkdir(parents=True)
-    for url, code, says in (("https://example.org/a", 0, ""), ("https://example.org", 0, ""),
-                            (" https://example.org/a/ ", 0, ""), ("http://example.org/a/", 2, "site.yml: 'http"),
-                            ("", 2, "site.yml: no url"), (123, 2, "site.yml: url is not a string")):
+    named = str(site / "site.yml") + ": "
+    for url, code, says in (
+            ("https://example.org/a", 0, "at https://example.org/a/\n"),
+            ("https://example.org", 0, "at https://example.org/\n"),
+            (" https://example.org/a/ ", 0, "at https://example.org/a/\n"),
+            ("http://example.org/a/", 2, named + "'http://example.org/a/' is not"),
+            ("", 2, named + "no url"),
+            (123, 2, named + "url is not a string")):
         (site / "site.yml").write_text(f"url: '{url}'\n" if isinstance(url, str) else f"url: {url}\n")
         res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
-        assert res.returncode == code and says in res.stderr, (url, res.stdout, res.stderr)
+        assert res.returncode == code and says in (res.stdout if code == 0 else res.stderr), (url, res.stdout, res.stderr)
+    # A site.yml that isn't YAML, or isn't UTF-8, is a usage error naming it, not a traceback.
+    for raw in (b"url: [unclosed\n", b"url: '\xff'\n"):
+        (site / "site.yml").write_bytes(raw)
+        res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+        assert res.returncode == 2 and named + "not readable as YAML" in res.stderr, (raw, res.stderr)
+
+
+@pytest.mark.parametrize("url", [
+    "http://example.org/", "https:///x", "https://", "https://example.org/a b/", "see https://example.org/",
+    "https://example.org/?q=1", "https://example.org/#top",
+])
+def test_an_address_that_isnt_a_sites_is_refused_naming_url(tmp_path, url):
+    (tmp_path / "nbs").mkdir()
+    res = run("--url", url, tmp_path / "nbs")
+    assert res.returncode == 2 and f"notebook-links: --url: {url!r} is not a site's address" in res.stderr, res.stderr
 
 
 def test_spaces_around_a_url_are_dropped_as_site_ymls_are(tmp_path):
