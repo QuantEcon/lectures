@@ -43,5 +43,14 @@
     layout), so a link to one of them, such as a figure in a notebook,
     differs by that folder. That the old addresses keep working after a
     cutover is a contract the checklist checks (QuantEcon/project-monorepo#82).
-  checks: [links, notebooks, text]
+  checks: [links, launch-links, notebooks, text]
   normalise: '_static/(lecture_specific/)?'
+
+- reason: >-
+    A site's own pages live in sites/<key>/, and the build copies them into
+    lectures/, where git has no history for them, so the theme shows no
+    page-history link on them where the series' builds do; the lectures'
+    pages keep theirs. Whether the theme can follow a file's history across
+    such a move is QuantEcon/quantecon-book-theme#488 (the owner, 2026-12-03).
+  checks: [source-link]
+  pages: [intro.html, status.html, troubleshooting.html, zreferences.html, about.html, about_jax.html]
