@@ -13,7 +13,8 @@ name: relay-probe
 # Dispatch only, from main; a run on any other ref is refused. It runs no code
 # from this repository. The commit's subject is fixed ("relay probe: ..."),
 # not copied from the monorepo commit, so no `#N` or closing keyword reaches
-# the test double's main; copying titles is the relay's own transform (#81).
+# the test double's main; copying titles is the relay's own transform
+# (QuantEcon/project-monorepo#81).
 # Removed after its run.
 
 on:
