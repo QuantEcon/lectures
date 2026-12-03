@@ -10,7 +10,7 @@ cell_timeout: 2400
 publishes: [html, notebooks]
 # html.baseurl in _config.yml
 url: https://quantecon.github.io/lecture-dp/
-# installed before the build, as the image has no jax: mccall_risk, the site's
-# addition from intermediate, imports it without installing it (the owner's
-# decision, 2026-11-17); pip installs the CPU wheel on ubuntu-latest
-extra_packages: [jax]
+# DO NOT MERGE: a build of dp in the one environment every other site builds
+# in, for QuantEcon/project-monorepo#26's comparison of the environment change
+# (the base list carries jax, so no extra package).
+environment: base
