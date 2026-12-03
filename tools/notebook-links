@@ -44,11 +44,17 @@ Usage
 
 ``--site`` reads the address from ``sites/<KEY>/site.yml``'s ``url``;
 ``--url`` gives it. Either way one rule applies: spaces around it are
-dropped, a missing last slash is added, and it must then be an https
-address with a host. Rewrites every ``*.ipynb`` under each DIR and prints
-how many it read and how many it changed. Exits 1 if a file is not a
-notebook, 2 on a usage error (no such directory, no ``url``, an address
-that isn't https with a host).
+dropped, its trailing slashes become one (added if it has none), and it
+must then be an https address with a host, and none of these: a space, a
+query or a fragment, which the file's path would land after; a
+parenthesis, a quote or an angle bracket, which can end the notebook's
+markdown link or HTML attribute; a backslash, which markdown reads as an
+escape. Percent-encoded (``%28``), each is allowed. Rewrites every
+``*.ipynb`` under each DIR and prints how many it read and how many it
+changed. Exits 1 if a file is not a notebook, 2 on a usage error: no such
+directory; a ``site.yml`` missing, unreadable, not UTF-8 or not valid YAML
+(with the line and the problem where YAML gives them), or with no ``url``
+or one that isn't a string; an address the rule refuses.
 """
 
 import argparse
@@ -135,29 +141,48 @@ def rewrite(path, url):
     return True
 
 
-# The whole of it: https, a host, a path; no space, query or fragment, which
-# the file's path would land after.
-ADDRESS = re.compile(r"https://[^/\s?#]+/[^\s?#]*")
+# The whole of it: https, a host, a path; none of the characters the module's
+# docstring lists (a space, ?, #, a parenthesis, a quote, an angle bracket or
+# a backslash), in the host or the path.
+ADDRESS = re.compile(r"""https://[^/\s?#()"'<>\\]+/[^\s?#()"'<>\\]*""")
 
 
 def address(url, source):
-    """A site's address, by one rule for --url and site.yml alike: spaces
-    around it dropped, its last slash added, then https with a host."""
+    """A site's address, by one rule for --url and site.yml alike (the
+    module's docstring): spaces around it dropped, its trailing slashes
+    made one, then https with a host and none of the characters it lists."""
     given = url
     url = url.strip().rstrip("/") + "/"
     if not ADDRESS.fullmatch(url):
-        raise ValueError(f"{source}: {given!r} is not a site's address (https://host/..., no query or fragment)")
+        raise ValueError(f"{source}: {given!r} is not a site's address (https://host/..., with no space, query, "
+                         "fragment, parenthesis, quote, angle bracket or backslash)")
     return url
 
 
 def site_url(key):
     path = ROOT / "sites" / key / "site.yml"
-    if not path.is_file():
-        raise ValueError(f"{path} does not exist")
+    # Read straight away, not after Path.is_file(): that raises for a folder
+    # that can't be searched before Python 3.14 and answers False from it.
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (UnicodeDecodeError, yaml.YAMLError) as e:
-        raise ValueError(f"{path}: not readable as YAML ({type(e).__name__})") from None
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        raise ValueError(f"{path} does not exist") from None
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{path}: not UTF-8 ({e.reason})") from None
+    except OSError as e:
+        raise ValueError(f"{path}: not readable ({e.strerror or e})") from None
+    try:
+        data = yaml.safe_load(text) or {}
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None)
+        where = f"line {mark.line + 1}: " if mark is not None else ""
+        why = getattr(e, "problem", None) or getattr(e, "reason", None) or type(e).__name__
+        raise ValueError(f"{path}: not valid YAML ({where}{why})") from None
+    except Exception as e:
+        # PyYAML's constructors raise other exceptions too: a ValueError for an
+        # impossible date, a KeyError for `!!bool foo`, a RecursionError for
+        # very deep nesting. Each is a site.yml that can't be read.
+        raise ValueError(f"{path}: not valid YAML ({type(e).__name__}: {e})") from None
     url = data.get("url") if isinstance(data, dict) else None
     if url is not None and not isinstance(url, str):
         raise ValueError(f"{path}: url is not a string: {url!r}")
