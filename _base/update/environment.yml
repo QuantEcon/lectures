@@ -94,7 +94,7 @@ dependencies:
     - pandas==3.0.3
     - pandas-datareader==0.11.1
     - plotly==6.7.0
-    - polars==2.1.0
+    - polars==2.2.0
     - polytope==0.2.5
     - POT==0.9.7.post1
     - prettytable==3.17.0
