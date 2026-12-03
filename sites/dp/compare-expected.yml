@@ -30,3 +30,64 @@
   checks: [warnings]
   pages: [jv.html, os_egm.html, os_egm_jax.html]
   lines: "Running pip as the 'root' user"
+
+# The cutover's differences. At its cutover dp builds in the base environment
+# with local_links: true, and its comparison with its own build must still
+# show no defect (QuantEcon/project-monorepo#26). The three entries below
+# were calibrated on 2026-12-04 against the same build of dp's at its pin,
+# compared with dp built from the pool at QuantEcon/lectures 3fd4940 in the
+# base environment (site-build run 47123993057), then with local_links: true
+# as well (site-build run 47133367568), both from the closed draft
+# QuantEcon/lectures#142.
+
+- reason: >-
+    dp's own build installs packages as root in its container, so pip
+    prints its root-user warning in every install cell (37 pages), and in
+    amss alone that its cache directory isn't owned by the current user
+    (pip checks the directory's owner when it starts, whatever it installs).
+    In the base environment dp moves to at its cutover, neither shows: the
+    full image's container leg sets PIP_ROOT_USER_ACTION=ignore
+    (site-build.yml), which silences the first, and no page prints the
+    second. Both are about pip and the container, not the lectures. Only a
+    warning lost is expected; a new one still blocks.
+  checks: [warnings]
+  lines: "^(?:WARNING: Running pip as the 'root' user|WARNING: The directory '[^']*/\\.cache/pip' or its parent directory is not owned).*: [1-9][0-9]* -> 0$"
+
+- reason: >-
+    chang_credible's one stderr output in dp's own build is polytope's
+    notice that it failed to import cvxopt.glpk and will use
+    scipy.optimize.linprog. The base environment installs cvxopt
+    (_base/update/environment.yml), so polytope prints nothing there and
+    solves its linear programmes with GLPK instead (its outputs are only
+    reported), and the page has one output block fewer.
+  checks: [warnings, structure]
+  pages: [chang_credible.html]
+  lines: '^(?:output stderr: 1 -> 0|cell_output: 6 -> 5)$'
+
+- reason: >-
+    At its cutover dp builds with local_links: true (sites/README.md; the
+    owner's decision of 2026-11-26), which rewrites a link to a lecture dp
+    carries into a link within dp. dp's own copies of these nine lectures
+    link such lectures on their home series' sites, by prefix or by
+    address, so the monorepo's build links within dp where dp's own links
+    out, on the page and in its notebook. The link must still name the same
+    lecture, within dp or on its own home series' site: intermediate's
+    (python.quantecon.org, or python-intro.quantecon.org, its old address),
+    advanced's, or intro's for short_path, which dp's own also links at
+    python-intro.quantecon.org. A link within dp to a page dp lacks still
+    blocks (the targets check).
+  checks: [links, notebooks]
+  pages: [calvo.html, cons_news.html, discrete_dp.html, dyn_stack.html,
+          lagrangian_lqdp.html, perm_income_cons.html, smoothing.html,
+          smoothing_tax.html, tax_smoothing_1.html,
+          _notebooks/calvo.ipynb, _notebooks/cons_news.ipynb,
+          _notebooks/discrete_dp.ipynb, _notebooks/dyn_stack.ipynb,
+          _notebooks/lagrangian_lqdp.ipynb, _notebooks/perm_income_cons.ipynb,
+          _notebooks/smoothing.ipynb, _notebooks/smoothing_tax.ipynb,
+          _notebooks/tax_smoothing_1.ipynb]
+  # One alternative per home series, as tools/consumer-expected limits its
+  # own link entries to the site's address and the one the link's series
+  # prefix names. site-compare sets a match
+  # aside as `~`. On a page, a link within dp has no address and matches at
+  # the start of the link (`^`); in a notebook every link is a full address.
+  normalise: '(?:^|https://quantecon\.github\.io/lecture-dp/|https://python\.quantecon\.org/|https://python-intro\.quantecon\.org/)(?=(?:lagrangian_lqdp|lqcontrol|mccall_model|os_stochastic|perm_income|perm_income_cons)\.html)|(?:^|https://quantecon\.github\.io/lecture-dp/|https://python-advanced\.quantecon\.org/)(?=(?:dyn_stack|smoothing)\.html)|(?:^|https://quantecon\.github\.io/lecture-dp/|https://intro\.quantecon\.org/|https://python-intro\.quantecon\.org/)(?=short_path\.html)'
