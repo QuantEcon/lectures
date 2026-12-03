@@ -1,0 +1,68 @@
+# Dependabot: the release watch for the one environment the sites build in
+# (QuantEcon/project-monorepo#134; the owner's choice of 2026-12-03:
+# Dependabot, monthly).
+#
+# Once a month it proposes, in one pull request, each pin in
+# _base/update/environment.yml that has a newer release at least a week old.
+# Dependabot's conda support finds only a file called environment.yml, hence
+# that folder. A pull request that changes a pin is the candidate build:
+# site-build builds every site from it, strict, on the CPU and GPU legs, and
+# pool-check checks the list against the lectures' install lines. A person
+# merges it only when every check is green (_base/README.md, "Raising a
+# pin"); nothing is raised automatically.
+#
+# A HOLD is an `ignore` entry below, with a comment giving the reason and the
+# date, so this file is the list of what is held and why. Don't hold a
+# package with an `@dependabot ignore` comment on a pull request: that is
+# stored on GitHub's side, where nobody reading this file sees it.
+#
+# Not watched here: the anaconda metapackage (_base/environment.yml) and the
+# image, ghcr.io/quantecon/quantecon:latest. A new Anaconda baseline moves the
+# image, the GPU leg's base and the six packages held below together, by
+# hand. The image is QuantEcon/actions', which has its own Dependabot.
+#
+# Previews: quantecon/actions/preview-cloudflare skips a run by
+# dependabot[bot], which gets no secrets, with a notice, so these pull
+# requests build and check but deploy no preview.
+version: 2
+updates:
+  - package-ecosystem: "conda"
+    directory: "/_base/update"
+    schedule:
+      interval: "monthly"
+    # A release must be a week old before it is proposed.
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 1
+    labels:
+      - "maintenance"
+    commit-message:
+      prefix: "deps"
+    groups:
+      environment:
+        patterns:
+          - "*"
+    ignore:
+      # Jupyter Book 1 until the engine switch (QuantEcon/project-monorepo#91;
+      # the owner's decision of 2026-11-27).
+      - dependency-name: "jupyter-book"
+        update-types: ["version-update:semver-major"]
+      # At the anaconda=2026.07 metapackage's versions, the base every series
+      # builds on (the owner's decisions of 2026-11-18 and -19); they move
+      # with the next Anaconda baseline.
+      - dependency-name: "pandas"
+      - dependency-name: "plotly"
+      - dependency-name: "rich"
+      - dependency-name: "seaborn"
+      - dependency-name: "statsmodels"
+      - dependency-name: "tabulate"
+      # A lecture's install line limits these (2026-12-03), and pool-check's
+      # install-listed rule turns a raise past the limit red. Raise the
+      # lecture's limit upstream first, then lift the hold.
+      # house_auction: "prettytable<3.18"
+      - dependency-name: "prettytable"
+      # numpy_vs_numba_vs_jax: "jax==0.12.1" (the GPU leg's jax[cuda13]
+      # follows this pin too)
+      - dependency-name: "jax"
+      # input_output and networks: quantecon-book-networks==1.6
+      - dependency-name: "quantecon-book-networks"

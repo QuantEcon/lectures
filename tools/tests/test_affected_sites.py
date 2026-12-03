@@ -107,7 +107,7 @@ def history(repo):
     (["sites/jax/_toc.yml"], []),
     # Every other input of the build: every site.
     (["tools/stage-site"], KEYS),
-    (["_base/environment-update.yml"], KEYS),
+    (["_base/update/environment.yml"], KEYS),
     ([".github/workflows/site-build.yml"], KEYS),
     (["sync/manifest.yml"], KEYS),
     # tools/sync and the pins it reads: the sites in the series environment.

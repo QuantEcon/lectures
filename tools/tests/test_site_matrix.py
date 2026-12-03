@@ -71,7 +71,7 @@ def test_a_site_in_the_base_environment_builds_in_the_full_image_keyed_on_the_li
     intro, dp = json.loads(res.stdout)
     assert {k: intro[k] for k in ("environment", "image", "env_file", "cache_tag")} == {
         "environment": "base", "image": "ghcr.io/quantecon/quantecon:latest",
-        "env_file": "_base/environment-update.yml", "cache_tag": "base-"}
+        "env_file": "_base/update/environment.yml", "cache_tag": "base-"}
     assert {k: dp[k] for k in ("environment", "image", "env_file", "cache_tag")} == {
         "environment": "series", "image": "ghcr.io/quantecon/quantecon-build:latest",
         "env_file": "mirror/dp/environment.yml", "cache_tag": ""}
@@ -96,7 +96,7 @@ def test_a_gpu_site_builds_on_its_runs_on_machine_in_the_base_environment_alone(
     assert {k: programming[k] for k in ("runs_on", "leg", "environment", "image", "env_file", "cache_tag",
                                         "timeout_minutes")} == {
         "runs_on": f"runs-on=123/{machine}", "leg": "gpu", "environment": "base", "image": "",
-        "env_file": "_base/environment-update.yml", "cache_tag": "base-", "timeout_minutes": 10 + 150}
+        "env_file": "_base/update/environment.yml", "cache_tag": "base-", "timeout_minutes": 10 + 150}
     # A container site in the same run is unchanged.
     assert {k: intro[k] for k in ("runs_on", "leg", "machine", "image")} == {
         "runs_on": "ubuntu-latest", "leg": "container", "machine": "", "image": "ghcr.io/quantecon/quantecon:latest"}
