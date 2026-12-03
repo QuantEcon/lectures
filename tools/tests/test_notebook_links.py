@@ -171,7 +171,7 @@ def test_what_it_cannot_rewrite_is_a_warning_and_the_build_goes_on(tmp_path):
 def test_a_reference_repeated_in_one_kind_of_cell_warns_once(tmp_path):
     write(tmp_path / "nbs" / "page.ipynb", notebook(
         ("code", 'a = "_static/x/data.csv"'), ("code", 'b = "_static/x/data.csv"'),
-        ("markdown", "see `_static/x/data.csv`")))
+        ("markdown", "see _static/x/data.csv")))
     res = run("--url", URL, tmp_path / "nbs")
     warnings = [l for l in res.stdout.splitlines() if l.startswith("::warning::")]
     assert len(warnings) == 2 and "code cell" in warnings[0] and "markdown cell" in warnings[1], res.stdout
@@ -185,10 +185,19 @@ def test_a_site_ymls_url_is_checked_as_urls_are(tmp_path):
              f"m.ROOT=pathlib.Path(r'{tmp_path}');sys.exit(m.main(['--site','x',r'{tmp_path}']))")
     site = tmp_path / "sites" / "x"
     site.mkdir(parents=True)
-    for url, code in (("https://example.org/a", 0), ("http://example.org/a/", 2), ("", 2)):
-        (site / "site.yml").write_text(f"url: '{url}'\n")
+    for url, code, says in (("https://example.org/a", 0, ""), ("https://example.org", 0, ""),
+                            (" https://example.org/a/ ", 0, ""), ("http://example.org/a/", 2, "site.yml: 'http"),
+                            ("", 2, "site.yml: no url"), (123, 2, "site.yml: url is not a string")):
+        (site / "site.yml").write_text(f"url: '{url}'\n" if isinstance(url, str) else f"url: {url}\n")
         res = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
-        assert res.returncode == code, (url, res.stdout, res.stderr)
+        assert res.returncode == code and says in res.stderr, (url, res.stdout, res.stderr)
+
+
+def test_spaces_around_a_url_are_dropped_as_site_ymls_are(tmp_path):
+    write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", "[n](_static/x/n.pdf)")))
+    res = run("--url", " https://python.quantecon.org ", tmp_path / "nbs")
+    assert res.returncode == 0, res.stderr
+    assert "https://python.quantecon.org/_static/x/n.pdf" in (tmp_path / "nbs" / "page.ipynb").read_text()
 
 
 def test_a_clean_notebook_gives_no_warning(tmp_path):
