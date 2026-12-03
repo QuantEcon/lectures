@@ -221,6 +221,9 @@ def test_a_generated_name_both_copies_give_still_blocks(tmp_path):
     proof = "```{prf:theorem}\nT.\n```\n\n```{prf:proof}\nP.\n```\n\n"
     assert CE.generated_names(lecture("b", proof + one), "b") == {"b-solution-2"}
     assert CE.generated_names(lecture("b", ":::{exercise}\n:::\n\n" + one), "b") == {"b-exercise-0", "b-solution-2"}
+    # Directive names are case-blind (intro's eigen_I has {prf:Theorem}), and may be indented up to three spaces.
+    upper = "```{prf:Theorem}\nT.\n```\n\n```{prf:Proof}\nP.\n```\n\n   ```{prf:lemma}\nL.\n   ```\n\n"
+    assert CE.generated_names(lecture("b", upper + one), "b") == {"b-solution-3"}
     assert not by_reason(CE.entries("dp", repo(tmp_path, copies={"b": old}, pool={"b": new})), "labels")
 
 
@@ -266,6 +269,8 @@ def test_an_added_lecture_moves_the_chapters_after_it(tmp_path):
                        ("Fig. 2.1 shows", "Fig. 3.1 shows"), ("**Theorem 2.1** If", "**Theorem 3.1** If"),
                        ("Exercise 2.2", "Exercise 3.2")):
         assert b.sub("~", one) == b.sub("~", other), (one, other)
+    # Another book's section, cited in prose, is a number in prose (dp's os_stochastic: "Section 12.2 of [EDTC]").
+    assert b.sub("~", "Section 2.2 of [EDTC]") != b.sub("~", "Section 3.2 of [EDTC]")
     # Never a number in prose or code, nor another chapter's.
     for one, other in (("The value is 2.5.", "The value is 3.5."), ("[code] x = 2.5", "[code] x = 3.5"),
                        ("2.5 is", "3.5 is"), ("see (2.7) above", "see (3.7) above"), ("4.1.", "2.1.")):
@@ -293,6 +298,11 @@ def test_the_general_index_sets_aside_only_the_terms_that_differ(tmp_path):
     for line, hit in (("Job Search VII", True), ("Job Search VIII", True), ("J", True), ("Career Choice", False),
                       ("Models", False), ("C", False), ("Job Search VII and more", False)):
         assert bool(re.search(index["lines"], line)) == hit, line
+    # A term both copies have, however often, is no change.
+    twice = "(sec-b)=\n" + title.format("VII", "VII") + "```{index} single: Models; Career Choice\n```\n"
+    assert not by_reason(CE.entries("dp", repo(tmp_path / "y", copies={"b": twice + "Old.\n"},
+                                                pool={"b": "(sec-b)=\n" + title.format("VII", "VII") + "New.\n"})),
+                         "general index")
     # A lagging copy whose index entries agree gets no entry.
     same = "(sec-b)=\n" + title.format("VII", "VII")
     assert not by_reason(CE.entries("dp", repo(tmp_path / "x", copies={"b": same + "Old.\n"},
@@ -302,13 +312,26 @@ def test_the_general_index_sets_aside_only_the_terms_that_differ(tmp_path):
 def test_index_terms():
     text = ("# {index}`Title, with a comma <single: Title, with a comma>`\n\n{index}`Bellman equation`\n\n"
             "```{index} single: Models; On-the-Job Search\n```\n\n```{index}\n:name: x\npair: A; B\nBNF, grammar\n```\n")
-    terms = CE.index_terms(text)
-    for term in ("Title, with a comma", "Bellman equation", "Models", "On-the-Job Search", "A", "B", "BNF", "grammar"):
-        assert terms[term], term
-    assert not terms["Title"] and not terms[":name: x"] and not terms["single"]
-    # Sphinx splits a single entry once: the rest is one sub-entry.
-    three = CE.index_terms("```{index} single: Hyperinflation; Cagan model; Rational expectations\n```\n")
-    assert set(three) == {"Hyperinflation", "Cagan model; Rational expectations"}
+    assert CE.index_terms(text) == {"Title, with a comma", "Bellman equation", "Models", "On-the-Job Search", "A", "B",
+                                    "BNF", "grammar"}
+
+
+@pytest.mark.parametrize("entry, terms", [
+    # Sphinx splits each type on ";" so many times: the rest is one sub-entry.
+    ("single: Hyperinflation; Cagan model; Rational expectations", {"Hyperinflation", "Cagan model; Rational expectations"}),
+    ("pair: A; B; C", {"A", "B; C"}),
+    ("double: A; B; C", {"A", "B; C"}),
+    ("triple: A; B; C; D", {"A", "B", "C; D"}),
+    ("see: A; B; C", {"A", "B; C"}),
+    ("seealso: A; B; C", {"A", "B; C"}),
+    # Untyped: split by commas, each a single entry; "!" marks a main entry.
+    ("BNF, !grammar; rules", {"BNF", "grammar", "rules"}),
+])
+def test_index_entries_split_as_sphinx_splits_them(entry, terms):
+    assert CE.index_terms(f"```{{index}} {entry}\n```\n") == terms
+    # A plain role's text is one single entry, split once too; an indented directive counts.
+    assert CE.index_terms("{index}`A; B; C`") == {"A", "B; C"} and CE.index_terms("{index}`A, B`") == {"A, B"}
+    assert CE.index_terms(" ```{index} single: Indented\n ```\n") == {"Indented"}
 
 
 def test_an_added_or_dropped_lectures_index_terms_are_set_aside(tmp_path):

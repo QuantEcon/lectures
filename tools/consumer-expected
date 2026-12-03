@@ -45,7 +45,8 @@ Front matter and ``%`` comments reach no check. Its entries:
   drops (and its page's name), and the names sphinx-exercise gives such a
   copy's unlabelled solutions and exercises (``<slug>-<kind>-<n>``, n being
   Sphinx's serial number, which every exercise, solution and sphinx-proof
-  statement but a proof takes, from 0) that the pool's copy doesn't give. A label the monorepo's build adds doesn't block, so needs no entry;
+  statement but a proof takes, from 0) that the pool's copy doesn't give.
+  A label the monorepo's build adds doesn't block, so needs no entry;
 * **a lecture the site lists and the series' own contents don't** (dp's
   mccall_risk, the owner's decision of 2026-11-17), or the reverse: its page
   and notebook in the inventory, and a link to its page anywhere, since
@@ -54,9 +55,9 @@ Front matter and ``%`` comments reach no check. Its entries:
   numbered contents lines and the notebook cells that list a part's
   lectures; and the chapter numbers that moved, on each moved page (a
   section number's line, an equation's number, tag or link, and a figure's,
-  table's, listing's, section reference's, exercise's or sphinx-proof
-  statement's caption: never a number in prose or code) and in references to a moved chapter's equations. The
-  numbering is computed as Jupyter Book 1 numbers a toc whose every part is
+  table's, exercise's or sphinx-proof statement's caption: never a number
+  in prose or code, "Section 12.2 of [EDTC]" included) and in references to
+  a moved chapter's equations. The numbering is computed as Jupyter Book 1 numbers a toc whose every part is
   ``numbered: true``; another shape gets no numbering entries, with a
   warning;
 * **the general index:** the index terms one copy has and the other
@@ -105,13 +106,14 @@ CODE_DIRECTIVES = {"{code-block}", "{code}", "{sourcecode}", "{literalinclude}"}
 LABEL_DEFS = re.compile(r"^\(([^()\s]+)\)=\s*$|^\s*:(?:label|name):\s*(\S+)\s*$", re.M)
 DOC_LINK = re.compile(r"\{doc\}`(?:[^`<]*<)?([^`<>]+)>?`")
 # sphinx-exercise's directives, and sphinx-proof's, which share its counter (any fence).
-DIRECTIVE = re.compile(r"^(`{3,}|~{3,}|:{3,})\{(solution|exercise|prf:[a-z]+)(?:-start)?\}")
+DIRECTIVE = re.compile(r"^ {0,3}(`{3,}|~{3,}|:{3,})\{(solution|exercise|prf:[a-z]+)(?:-start)?\}", re.I)
 INDEX_ROLE = re.compile(r"\{index\}`([^`]*)`")
-INDEX_DIRECTIVE = re.compile(r"^(`{3,}|~{3,})\{index\}[ \t]*(.*)$")
+INDEX_DIRECTIVE = re.compile(r"^ {0,3}(`{3,}|~{3,})\{index\}[ \t]*(.*)$")
 # How many times Sphinx splits each type of index entry on ";".
-INDEX_SPLITS = {"single": 1, "pair": 1, "triple": 2, "see": 1, "seealso": 1}
+INDEX_SPLITS = {"single": 1, "pair": 1, "double": 1, "triple": 2, "see": 1, "seealso": 1}
 # The words before a numbered caption: figures, tables, sphinx-exercise and sphinx-proof.
-CAPTIONS = ("Fig.", "Figure", "Table", "Listing", "Section", "Exercise", "Solution", "Algorithm", "Assumption",
+# Not "Section": dp's prose cites other books' sections ("Section 12.2 of [EDTC]").
+CAPTIONS = ("Fig.", "Figure", "Table", "Exercise", "Solution", "Algorithm", "Assumption",
             "Axiom", "Conjecture", "Corollary", "Criterion", "Definition", "Example", "Lemma", "Observation",
             "Property", "Proposition", "Remark", "Theorem")
 
@@ -213,9 +215,11 @@ def generated_names(text: str, slug: str):
     lines = text.splitlines()
     for i, line in enumerate(lines):
         m = DIRECTIVE.match(line)
-        if not m or m.group(2) == "prf:proof":
+        # Directive names are case-blind ({prf:Theorem} in intro's eigen_I).
+        kind = m.group(2).lower() if m else None
+        if not m or kind == "prf:proof":
             continue
-        if m.group(2).startswith("prf:"):
+        if kind.startswith("prf:"):
             n += 1
             continue
         options = []
@@ -224,7 +228,7 @@ def generated_names(text: str, slug: str):
                 break
             options.append(following)
         if not any(o.startswith(":label:") for o in options):
-            names.add(f"{slug.lower()}-{m.group(2)}-{n}")
+            names.add(f"{slug.lower()}-{kind}-{n}")
         n += 1
     return names
 
@@ -234,10 +238,11 @@ def index_terms(text: str):
     of an entry, split as Sphinx splits it (``single: Models; On-the-Job
     Search`` gives both), from the ``{index}`` role (a lecture's title often
     is one) and directive."""
-    entries = []
+    values = []
     for m in INDEX_ROLE.finditer(text):
         inner = re.search(r"<([^<>]*)>\s*$", m.group(1))
-        entries.append((inner.group(1) if inner else m.group(1), bool(inner)))
+        # A role's explicit target is an entry; a plain role's text is one single entry.
+        values += index_entry(inner.group(1)) if inner else [("single", m.group(1))]
     lines = text.splitlines()
     for i, line in enumerate(lines):
         m = INDEX_DIRECTIVE.match(line)
@@ -247,19 +252,25 @@ def index_terms(text: str):
         for following in lines[i + 1:]:
             if following.strip() == m.group(1):
                 break
-            if not following.startswith(":"):
+            if not following.lstrip().startswith(":"):
                 body.append(following)
-        entries += [(b, True) for b in body if b.strip()]
-    terms = Counter()
-    for entry, typed in entries:
-        kind, sep, rest = entry.strip().lstrip("!").partition(":")
-        if sep and kind.strip() in INDEX_SPLITS:
-            parts = rest.split(";", INDEX_SPLITS[kind.strip()])
-        else:
-            # An untyped entry: one term, or, in a directive, several split by commas.
-            parts = [entry] + (entry.split(",") if typed and "," in entry else [])
-        terms.update(p.strip().lstrip("!").strip() for p in parts if p.strip().lstrip("!").strip())
+        for entry in body:
+            values += index_entry(entry)
+    terms = set()
+    for kind, value in values:
+        terms |= {part.strip() for part in value.split(";", INDEX_SPLITS[kind]) if part.strip()}
     return terms
+
+
+def index_entry(entry: str):
+    """An index entry's (type, value) pairs, as Sphinx's process_index_entry
+    reads it: ``type: value``, or untyped values split by commas, each a
+    single entry; a leading ``!`` (a main entry) set aside."""
+    entry = entry.strip().lstrip("!").lstrip()
+    for kind in INDEX_SPLITS:
+        if entry.startswith(f"{kind}:"):
+            return [(kind, entry[len(kind) + 1:])]
+    return [("single", v.strip().lstrip("!").strip()) for v in entry.split(",") if v.strip()]
 
 
 def toc_files(path: Path):
@@ -483,7 +494,8 @@ def numbering(*nums):
     line ("45.", "45.2.1."), an equation's ("(45.3)") and its tag or link in
     the notebook, and the caption of a figure, table, exercise, solution or
     sphinx-proof statement ("Theorem 45.1"). Never a number in prose or code,
-    so "2.5" against "3.5" still differs."""
+    so "2.5" against "3.5" still differs, and neither does a reference to
+    another book's section ("Section 12.2 of [EDTC]")."""
     n = "|".join(map(str, nums))
     after = "|".join(rf"(?<={re.escape(word)} )" for word in CAPTIONS)
     return (rf"^(?:{n})(?=(?:\.\d+)*\.$)"
