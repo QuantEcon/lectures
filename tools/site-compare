@@ -182,6 +182,11 @@ GPU_MARKER = re.compile(r"CudaDevice\(|GpuDevice\(|\b(?:cuda|gpu)\(id=\d|\bcuda:
 # odd one (the header, the book's title, is found per book); a code block's
 # continuation notes; and an executed cell's timings and memory addresses.
 PDF_FOOTER = re.compile(r"^\s*\d+\s*Chapter\s*\d+\.|^\s*\d+(?:\.\d+)+\.?\s.*\s\d+\s*$")
+# The same footer glued onto the page's last line of text, as pypdf can give
+# it ("init).block_until_ready()46 Chapter4. Title"): only straight after a
+# character that is neither a space nor a digit, so prose ending in a number
+# is still prose.
+PDF_GLUED_FOOTER = re.compile(r"(?<=[^\s\d])(?:\d+\s*Chapter\s*\d+\.\s*\S.*|\d+(?:\.\d+)+\.\s*\S.*\s\d+\s*)$")
 PDF_CONTINUED = {"continuesonnextpage", "continuedfrompreviouspage"}
 PDF_TIMING = re.compile(r"^\s*(?:CPU\s*times|Wall\s*time)\s*:|\d\s*(?:it/s|s/it)\b")
 # A line that is a date and time and nothing else, as nvidia-smi's first line
@@ -510,6 +515,8 @@ def pdf_book(path: Path):
             body = page[1:] if page and header is not None and letters(page[0]) == header else page
             if body and PDF_FOOTER.match(body[-1]):
                 body = body[:-1]
+            elif body:
+                body = body[:-1] + [PDF_GLUED_FOOTER.sub("", body[-1])]
             for line in body:
                 if PDF_TIMING.search(line) or PDF_DATE.match(line):
                     continue

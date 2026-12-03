@@ -1091,8 +1091,6 @@ def test_what_isnt_a_pdf_sections_text_is_set_aside(tmp_path, pages):
     ("We met on Mon Nov 9 03:15:37 2026", None),
     ("Mon Nov 9 03:15:37 2026 was the day.", None),
 ])
-
-
 def test_prose_that_looks_like_noise_is_compared(tmp_path, ref_line, cand_line):
     ref_pages = changed(BOOK, 3, None, ref_line)
     res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=BOOK), tmp_path)
@@ -1102,12 +1100,22 @@ def test_prose_that_looks_like_noise_is_compared(tmp_path, ref_line, cand_line):
 @pytest.mark.parametrize("ref_line, cand_line", [
     # nvidia-smi's first line, the date of the run: noise in the PDF, whatever the date.
     ("Mon Nov 9 03:15:37 2026", "Fri Nov 27 00:53:22 2026"),
-    ("Thu Nov 26 12:46:56 2026", "Thu Nov 26 23:53:10 2026"),
+    ("Wed Nov 11 03:15:37 2026", "Sat Dec 5 23:53:10 2026"),
 ])
 def test_a_run_date_line_is_set_aside(tmp_path, ref_line, cand_line):
     res, report = run(*books(tmp_path, ref_pages=changed(BOOK, 3, 1, ref_line),
                              cand_pages=changed(BOOK, 3, 1, cand_line)), tmp_path)
     assert not pdf_rows(report), pdf_rows(report)
+
+
+def test_a_run_date_is_any_weekday_and_month_with_or_without_spaces_or_seconds():
+    module = load_tool()
+    for day in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"):
+        for month in ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"):
+            assert module.PDF_DATE.match(f"{day} {month}  9 03:15:37 2026"), (day, month)
+    assert module.PDF_DATE.match("MonNov903:15:372026") and module.PDF_DATE.match("Mon Nov 9 03:15 2026")
+    for line in ("Mon Nov 9 03:15:37", "Mon Nov 9 2026", "Mon  Nov 9 03:15:37 2026 Tesla", "Monday Nov 9 03:15:37 2026"):
+        assert not module.PDF_DATE.match(line), line
 
 
 @pytest.mark.parametrize("prefix", ["/home/runner/work", "/opt/conda/lib", "/usr/share/miniconda/envs", "/__w/lectures"])
@@ -1152,6 +1160,39 @@ def test_only_a_pages_own_header_and_footer_lines_are_set_aside(tmp_path, ref_pa
     ref_pages[3].insert(1, "More prose.")
     res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=BOOK), tmp_path)
     assert ("_pdf/book.pdf#page", "defect") in [(r[0], r[1]) for r in pdf_rows(report)], pdf_rows(report)
+
+
+@pytest.mark.parametrize("glued", ["x.block_until_ready()4 Chapter1. LectureOne", "plt.show()1.2. ASection 5"])
+def test_a_footer_glued_to_a_pages_last_line_is_set_aside(tmp_path, glued):
+    # A page break moved: the footer is glued to a different line, as pypdf can give it.
+    ref_pages = [list(p) for p in BOOK]
+    ref_pages[3][-1:] = ["x.block_until_ready()", "1.2. ASection 5"] if "block" in glued else ["plt.show()", "1.2. ASection 5"]
+    cand_pages = [list(p) for p in BOOK]
+    cand_pages[3][-1:] = [glued]
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=cand_pages), tmp_path)
+    assert not pdf_rows(report), pdf_rows(report)
+
+
+def test_a_glued_footers_shape_inside_a_page_is_text(tmp_path):
+    # Only a page's last line is read for a glued footer, here on a page with no footer of its own.
+    ref_pages = [list(p) for p in BOOK]
+    ref_pages[4].insert(2, ")4 Chapter1. LectureOne")
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=BOOK), tmp_path)
+    assert [(r[0], r[1]) for r in pdf_rows(report)] == [("_pdf/book.pdf#bibliography", "defect")], pdf_rows(report)
+
+
+def test_a_last_line_ending_in_a_number_after_a_space_is_prose(tmp_path):
+    ref_pages, cand_pages = [list(p) for p in BOOK], [list(p) for p in BOOK]
+    ref_pages[4].append("As in 1.2. Notes we saw 5")
+    cand_pages[4].append("As in 1.2. Notes they saw 5")
+    res, report = run(*books(tmp_path, ref_pages=ref_pages, cand_pages=cand_pages), tmp_path)
+    assert [(r[0], r[1]) for r in pdf_rows(report)] == [("_pdf/book.pdf#bibliography", "defect")], pdf_rows(report)
+
+
+def test_a_change_of_case_alone_is_a_change():
+    module = load_tool()
+    assert module.section_changes(["RootFinding"], ["Rootfinding"]) == module.changed_lines(["RootFinding"],
+                                                                                           ["Rootfinding"])
 
 
 def test_a_first_line_that_starts_with_the_title_is_prose(tmp_path):
@@ -1311,6 +1352,16 @@ def test_a_cpu_fallback_on_a_gpu_site_blocks_and_is_never_lag(tmp_path, ref_out,
     assert res.returncode == 1 and ("page.html", "gpu", "defect") in classes(report), classes(report)
     res, report = run(ref, cand, tmp_path)
     assert not [d for d in report["differences"] if d["check"] == "gpu"]
+
+
+def test_each_fallback_line_is_reported_on_its_own(tmp_path):
+    a = raw_page('<div class="cell_output"><pre>[1. 2.]</pre></div>')
+    b = raw_page('<div class="cell_output"><pre>[1. 2.]\nNo GPU/TPU found, falling back to CPU.\nDone.</pre></div>'
+                 '<div class="cell_output"><pre>sh: 1: nvidia-smi: not found</pre></div>')
+    res, report = run(*two(tmp_path, a, b), tmp_path, "--gpu")
+    [d] = [d for d in report["differences"] if d["check"] == "gpu"]
+    assert d["lines"] == ["fell back to the CPU: No GPU/TPU found, falling back to CPU.",
+                          "fell back to the CPU: sh: #: nvidia-smi: not found"], d["lines"]
 
 
 def test_a_fallback_printed_in_several_cells_is_one_line(tmp_path):
