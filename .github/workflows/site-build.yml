@@ -111,7 +111,10 @@ name: site-build
 #      _build/html/_notebooks/, which was made before step 6 so
 #      the theme shows each page's "Download Notebook" button (the series
 #      build the notebooks first; the order here keeps the HTML build the
-#      one that executes, which step 7 counts);
+#      one that executes, which step 7 counts); then tools/stable-notebooks
+#      gives each copied notebook's cells ids from their content and drops
+#      its build date, so an unchanged lecture gives the same file every
+#      build (QuantEcon/project-monorepo#149);
 #   9. for a site whose site.yml publishes a pdf, installs ImageMagick and
 #      builds it the same way, with the pdflatex builder, strict, reusing the
 #      same environment, and copies it into _build/html/_pdf/, also made
@@ -254,6 +257,7 @@ on:
       - 'tools/stage-site'
       - 'tools/site-matrix'
       - 'tools/execution-report'
+      - 'tools/stable-notebooks'
       - 'tools/affected-sites'
       - 'sync/manifest.yml'
       - 'sync/state.yml'
@@ -268,6 +272,7 @@ on:
       - 'tools/stage-site'
       - 'tools/site-matrix'
       - 'tools/execution-report'
+      - 'tools/stable-notebooks'
       - 'tools/affected-sites'
       - 'sync/manifest.yml'
       - 'sync/state.yml'
@@ -720,6 +725,11 @@ jobs:
             exit 1
           fi
           echo "$n notebooks copied into _build/html/_notebooks/"
+          # sphinx-tojupyter gives every cell a random id and stamps the
+          # build time, so each release would rewrite every notebook in the
+          # companion repository: ids from each cell's content, and no date
+          # (QuantEcon/project-monorepo#149).
+          python tools/stable-notebooks _build/html/_notebooks
 
       # The PDF, as the series build theirs (pdflatex builder, -n -W), reusing
       # the HTML build's Sphinx environment, so it re-reads and executes no

@@ -1,0 +1,130 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
+"""tools/stable-notebooks — the same notebook from the same lecture, every build.
+
+A site's notebooks are written by sphinx-tojupyter, which gives every cell a
+new random id (nbformat 4.5) and stamps the notebook with the time of the
+build (``metadata.date``). So two builds of an unchanged lecture give
+different files, and each release rewrites every notebook in the site's
+companion ``.notebooks`` repository, the one its "Open in Colab" links read
+(QuantEcon/project-monorepo#149). This rewrites each notebook in place so that
+it depends on its content alone:
+
+* **A cell's id is a hash of its type and its source**, the first 8
+  hexadecimal digits of their SHA-256. A cell that repeats an earlier one, the
+  same type and source, gets the first's id with ``-2``, ``-3``, ... added, in
+  the order the cells come, so the ids stay unique within the notebook, as
+  nbformat requires (``^[a-zA-Z0-9-_]+$``, 1 to 64 characters). Inserting,
+  removing or editing a cell changes no other cell's id, unlike ids numbered
+  by position. A notebook older than nbformat 4.5 has no ids and is given
+  none.
+* **``metadata.date`` is removed.** Nothing reads it (a search of the
+  QuantEcon organisation's code finds only sphinx-tojupyter setting it), and
+  the companion's commit and the release already say when it was built.
+
+Nothing else changes, and the file is written back the way nbformat writes
+it (one-space indent, sorted keys), so a notebook already stable is left
+byte for byte as it was.
+
+Usage
+-----
+    python tools/stable-notebooks DIR [DIR ...]
+
+Rewrites every ``*.ipynb`` under each DIR and prints how many it read and
+how many it changed. site-build.yml runs it on ``_build/html/_notebooks/``
+after copying the notebooks in, so the site's Download Notebook files, the
+release asset and the companion repository all get the stable notebooks.
+Exits 1 if a file is not a notebook (not JSON, or no ``cells`` list).
+"""
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+ID_LENGTH = 8
+
+
+def source_text(cell):
+    """A cell's source as one string, whether it is stored as one string or
+    as a list of lines."""
+    source = cell.get("source", "")
+    return "".join(source) if isinstance(source, list) else source
+
+
+def content_id(cell):
+    """The first ID_LENGTH hexadecimal digits of the SHA-256 of the cell's
+    type and source."""
+    key = cell.get("cell_type", "") + "\n" + source_text(cell)
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:ID_LENGTH]
+
+
+def has_ids(nb):
+    """Whether the notebook's format has cell ids: nbformat 4.5 or later."""
+    major = nb.get("nbformat", 0)
+    minor = nb.get("nbformat_minor", 0)
+    return major > 4 or (major == 4 and minor >= 5)
+
+
+def stabilise(nb):
+    """Give every cell its content id and drop ``metadata.date``, in place."""
+    if has_ids(nb):
+        seen = {}
+        for cell in nb["cells"]:
+            base = content_id(cell)
+            seen[base] = seen.get(base, 0) + 1
+            cell["id"] = base if seen[base] == 1 else f"{base}-{seen[base]}"
+    metadata = nb.get("metadata")
+    if isinstance(metadata, dict):
+        metadata.pop("date", None)
+    return nb
+
+
+def dumps(nb):
+    """The notebook as nbformat writes it (nbformat.v4.nbjson): one-space
+    indent, sorted keys, no ASCII escaping, no trailing newline."""
+    return json.dumps(nb, indent=1, sort_keys=True, ensure_ascii=False)
+
+
+def rewrite(path):
+    """Stabilise one notebook file; return whether its bytes changed."""
+    before = path.read_text(encoding="utf-8")
+    try:
+        nb = json.loads(before)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path}: not JSON ({e})") from None
+    if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+        raise ValueError(f"{path}: not a notebook (no cells list)")
+    after = dumps(stabilise(nb))
+    if after == before:
+        return False
+    path.write_text(after, encoding="utf-8")
+    return True
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.split("Usage\n-----\n")[1].split("\n\n")[0].strip())
+        return 0 if argv else 2
+    read = changed = 0
+    for top in argv:
+        root = Path(top)
+        if not root.is_dir():
+            print(f"stable-notebooks: {top} is not a directory", file=sys.stderr)
+            return 2
+        for path in sorted(root.rglob("*.ipynb")):
+            try:
+                changed += rewrite(path)
+            except ValueError as e:
+                print(f"::error::stable-notebooks: {e}", file=sys.stderr)
+                return 1
+            read += 1
+    print(f"stable-notebooks: {read} notebook(s) read, {changed} given content ids and no build date")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
