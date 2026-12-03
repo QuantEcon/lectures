@@ -9,16 +9,19 @@ name: tests
 # (PEP 723), so there is no project file or lockfile to keep in step.
 #
 # Pull requests and manual runs only: a push to a branch triggers nothing.
-# test_site_matrix.py, test_site_build_shells.py and others also read
-# site-build.yml, and test_site_matrix.py the sites' site.yml, so a change to
-# either runs the suite too.
+# test_site_matrix.py reads the sites' site.yml, so a change to one runs the
+# suite too, as a change to a workflow or to .github/dependabot.yml does
+# (below).
 
 on:
   pull_request:
     paths:
       - 'tools/**'
-      - '.github/workflows/tests.yml'
-      - '.github/workflows/site-build.yml'
+      # The tests read the workflows (site-build.yml, publish.yml,
+      # drift-check.yml, pool-check.yml and this one) and Dependabot's
+      # configuration, so a change to any of them runs the suite too.
+      - '.github/workflows/**'
+      - '.github/dependabot.yml'
       - 'sites/*/site.yml'
   workflow_dispatch:
 

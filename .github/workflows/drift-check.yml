@@ -51,7 +51,9 @@ name: drift-check
 # PERMISSIONS: the refresh pull request is pushed and opened with a token from
 # the quantecon-lectures App, for this repository alone, with contents and
 # pull-requests write, minted in the step that uses it
-# (QuantEcon/project-monorepo#27, step 8), so "Allow GitHub Actions to create
+# (QuantEcon/project-monorepo#27, step 8) from the App's two secrets, which
+# are in the lectures-app environment, admitting main alone (the refresh job
+# declares it), so "Allow GitHub Actions to create
 # and approve pull requests" can be off here. GITHUB_TOKEN keeps the rest:
 # reading the repository, and the drift issues (issues: write, in the check
 # job).
@@ -216,6 +218,10 @@ jobs:
       (github.event_name == 'workflow_run' ||
        (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on: ubuntu-latest
+    # The App's secrets are in this environment, which admits main alone, so
+    # a workflow on another branch cannot mint the App's token
+    # (QuantEcon/project-monorepo#82; the owner, 2026-12-03).
+    environment: lectures-app
     permissions:
       contents: read
     steps:

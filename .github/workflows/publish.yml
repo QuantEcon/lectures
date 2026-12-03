@@ -14,10 +14,11 @@ name: publish
 # the publishing rehearsal (QuantEcon/project-monorepo#27). A site with no
 # entry is refused before anything is built. Nothing here runs on its own: a
 # person dispatches it, from main, and a run on any other branch is refused
-# before anything is built too. That guards against a mistake, not against a
-# branch that edits it out: before a live series joins TARGETS, the App's two
-# secrets move to an environment that admits main alone
-# (QuantEcon/project-monorepo#82). A test double is sent the site as its
+# before anything is built too. That guards against a mistake; against a branch
+# that edits it out, the App's two secrets are in the lectures-app environment,
+# which admits main alone, and the release job declares it (from 2026-12-03,
+# QuantEcon/project-monorepo#82). Until main has branch protection, anyone who
+# can push to main can still reach them. A test double is sent the site as its
 # cutover will publish it, built from the site's own _config.yml, so its pages
 # keep the live site's addresses: their canonical links (html.baseurl), their
 # Download Notebook links (download_nb_path), the addresses in the notebooks
@@ -121,6 +122,8 @@ jobs:
   release:
     needs: [target, build]
     runs-on: ubuntu-latest
+    # The App's secrets are in this environment, which admits main alone.
+    environment: lectures-app
     permissions:
       contents: read
     steps:
