@@ -87,6 +87,7 @@ The repository is organised around three layers.
 │   ├── stage-site    # copies one site's pages, files, _config.yml and _toc.yml into lectures/ for a build, and out again
 │   ├── site-matrix   # reads each built site's site.yml into the build workflow's matrix
 │   ├── execution-report # after a build: what it executed or took from the cache, page by page
+│   ├── stable-notebooks # after a build: each notebook's cell ids from its content, no build date
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
     ├── sync.yml         # daily job that refreshes the pinned SHAs (pin-only)
@@ -216,6 +217,7 @@ Each published site is a folder in [`sites/`](sites/README.md): its series' `_co
 | `git diff --no-renames --name-only -z BASE HEAD \| tools/affected-sites -z --base BASE dp intro` | Print the sites, of those named, that the changed paths reach. `--no-renames` lists a renamed file by its old name as well as its new one, and `-z` keeps a name git would quote. A lecture or its own `_static/<slug>/` reaches the sites whose `_toc.yml` lists it, and a `_shared/` asset the sites of the lectures the ledger says use it. A site's own file reaches that site. `tools/sync` and `sync/state.yml` reach the sites in the `series` environment (today dp), the only ones that run `tools/sync`, and any other build input (the bibliography, a build tool, `_base/`, `sync/manifest.yml`, the workflow) every site. Anything else reaches none. With `--base`, a lecture a change drops still reaches the sites that listed it, and a shared asset its old users' sites. |
 | `tools/site-matrix dp` | Print the matrix entry for each site named, as JSON. It refuses a site whose runner class or type has no leg yet. |
 | `python tools/execution-report --since "$since" --site dp` | After `jb build`, write `_build/execution_status.json`: one row per page the build executed or took from the cache, with its status, seconds, kernel and which of the two. Run it with the Python that ran the build: it reads Sphinx's environment. |
+| `python tools/stable-notebooks _build/html/_notebooks` | After the notebooks build, give each cell an id from a hash of its type and source (a repeated cell gets `-2`, `-3`, …) and drop `metadata.date`, so an unchanged lecture gives a byte-identical notebook every build and a release changes only the notebooks whose lectures changed (QuantEcon/project-monorepo#149). |
 
 [`sites/README.md`](sites/README.md) has the `jb build` command, the build in CI and its cache, the execution report's fields, every deviation from the series' files and why, and the cross-reference rules.
 

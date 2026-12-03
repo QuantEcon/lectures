@@ -73,6 +73,7 @@ BUILD_INPUTS = (
     "tools/stage-site",
     "tools/site-matrix",
     "tools/execution-report",
+    "tools/stable-notebooks",
     "tools/affected-sites",
     "sync/manifest.yml",
     "_base/**",
