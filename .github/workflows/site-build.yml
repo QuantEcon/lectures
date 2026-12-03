@@ -48,10 +48,10 @@ name: site-build
 #     anaconda=2026.07 is what every series' environment.yml names, with
 #     _base/update/environment.yml, the one package list every site is to
 #     build with, applied by QuantEcon/actions' setup-environment (conda env
-#     update in the image's environment). The image runs as root, so the
-#     container leg sets PIP_ROOT_USER_ACTION=ignore: without it every install
-#     cell's output carries pip's root-user warning, which the series' own
-#     builds (not root) do not print. It also builds matplotlib's font cache
+#     update in the image's environment). Both images run as root, so a
+#     container leg, in either environment, sets PIP_ROOT_USER_ACTION=ignore:
+#     without it every install cell's output carries pip's root-user warning,
+#     which the series' own builds (not root) do not print. It also builds matplotlib's font cache
 #     before the build, so no lecture's first plot prints that it is building
 #     it.
 #
@@ -515,10 +515,13 @@ jobs:
           python -m pip install --no-input "jax[cuda13]==$version"
           python -c "import jax; d = jax.devices(); print('jax', jax.__version__, d); assert d[0].platform == 'gpu', d"
 
-      # The full image runs as root; the series' own builds do not, and print
-      # no root-user warning in their install cells.
+      # Both images run as root; the series' own builds do not, and print no
+      # root-user warning in their install cells. In the series image too: a
+      # pool lecture newer than dp's copy installs with pip (jv's
+      # `!pip install jax`), and dp's build showed the warning
+      # (QuantEcon/project-monorepo#26's first dp comparison, 2026-12-03).
       - name: Quiet pip's root-user warning
-        if: ${{ matrix.site.leg == 'container' && matrix.site.environment == 'base' }}
+        if: ${{ matrix.site.leg == 'container' }}
         run: echo "PIP_ROOT_USER_ACTION=ignore" >> "$GITHUB_ENV"
 
       - name: Build matplotlib's font cache
