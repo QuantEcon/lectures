@@ -14,3 +14,6 @@ url: https://quantecon.github.io/lecture-dp/
 # in, for QuantEcon/project-monorepo#26's comparison of the environment change
 # (the base list carries jax, so no extra package).
 environment: base
+# DO NOT MERGE (commit 2): with the cutover's link setting, links to lectures
+# dp carries become links within the site (tools/stage-site --local-links).
+local_links: true
