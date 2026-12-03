@@ -174,7 +174,8 @@ FALLBACK = re.compile(r"falling back to cpu|no gpu/tpu found|cuda-enabled jaxlib
                       r"failed to initiali[sz]e nvml|nvidia-smi has failed|nvidia-smi: (?:command )?not found|"
                       r"command not found: nvidia-smi|no devices were found", re.I)
 # What a page's outputs show when it ran on the GPU (JAX's device, new and
-# old, nvidia-smi's table, and back_prop's "JAX backend: gpu").
+# old, nvidia-smi's table, and "JAX backend: gpu", which back_prop and the
+# status pages print).
 GPU_MARKER = re.compile(r"CudaDevice\(|GpuDevice\(|\b(?:cuda|gpu)\(id=\d|\bcuda:\d|NVIDIA-SMI \d|JAX backend: gpu\b")
 # In the PDF, as pypdf reads it (spaces often lost): a page's running footer,
 # its last line, "82 Chapter5. Title" on an even page, "5.9. Section 83" on an
@@ -183,6 +184,10 @@ GPU_MARKER = re.compile(r"CudaDevice\(|GpuDevice\(|\b(?:cuda|gpu)\(id=\d|\bcuda:
 PDF_FOOTER = re.compile(r"^\s*\d+\s*Chapter\s*\d+\.|^\s*\d+(?:\.\d+)+\.?\s.*\s\d+\s*$")
 PDF_CONTINUED = {"continuesonnextpage", "continuedfrompreviouspage"}
 PDF_TIMING = re.compile(r"^\s*(?:CPU\s*times|Wall\s*time)\s*:|\d\s*(?:it/s|s/it)\b")
+# A line that is a date and time and nothing else, as nvidia-smi's first line
+# is ("Mon Nov 9 03:15:37 2026"): too few letters for the output rule.
+PDF_DATE = re.compile(r"^\s*(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+                      r"\s*\d{1,2}\s*\d{1,2}:\d\d(?::\d\d)?\s*\d{4}\s*$")
 PDF_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
 ENV_PATH = re.compile(r"(?:/home/runner|/opt/conda|/usr/share/miniconda|/__w)\S*")
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
@@ -506,7 +511,7 @@ def pdf_book(path: Path):
             if body and PDF_FOOTER.match(body[-1]):
                 body = body[:-1]
             for line in body:
-                if PDF_TIMING.search(line):
+                if PDF_TIMING.search(line) or PDF_DATE.match(line):
                     continue
                 kept = letters(PDF_ADDRESS.sub("", ENV_PATH.sub("", line)))
                 if kept and kept not in PDF_CONTINUED:
