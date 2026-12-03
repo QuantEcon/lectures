@@ -817,3 +817,22 @@ def test_a_figure_at_an_absolute_address_missing_from_both_builds_is_no_differen
     img = '<img src="https://python.quantecon.org/_images/remote.png">'
     res, report = run(*two(tmp_path, raw_page(img, head=canon), raw_page(img, head=canon)), tmp_path)
     assert res.returncode == 0 and report["differences"] == [], classes(report)
+
+
+@pytest.mark.parametrize("cand, defect", [("_static/x/notes.pdf", False), ("_static/x/other.pdf", True)])
+def test_the_shared_lists_layout_entry_covers_launch_links(tmp_path, cand, defect):
+    link = '<a href="{}">PDF</a>'
+    ref, cand = two(tmp_path, raw_page(toolbar=link.format("_static/lecture_specific/x/notes.pdf")),
+                    raw_page(toolbar=link.format(cand)))
+    res, report = run(ref, cand, tmp_path, "--expected", str(SHARED))
+    assert any(d["check"] == "launch-links" and d["class"] == "defect" for d in report["differences"]) == defect
+
+
+@pytest.mark.parametrize("name, cls", [("intro.html", "expected"), ("page.html", "defect")])
+def test_the_shared_lists_site_pages_entry_covers_only_those_pages(tmp_path, name, cls):
+    hist = '<a href="https://github.com/QuantEcon/lecture-python.myst/commits/main/lectures/x.md">history</a>'
+    root_a, root_b = build(tmp_path / "a"), build(tmp_path / "b")
+    (root_a / name).write_text(raw_page(toolbar=hist))
+    (root_b / name).write_text(raw_page())
+    res, report = run(root_a, root_b, tmp_path, "--expected", str(SHARED))
+    assert (name, "source-link", cls) in classes(report), classes(report)
