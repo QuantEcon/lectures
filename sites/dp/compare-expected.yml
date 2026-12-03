@@ -43,17 +43,22 @@
 - reason: >-
     dp's own build installs packages as root in its container, so pip
     prints its root-user warning in every install cell (37 pages), and in
-    amss also that its cache directory isn't writable. The base environment
-    dp moves to at its cutover runs the full image's container leg, which
-    sets PIP_ROOT_USER_ACTION=ignore (site-build.yml), and pip prints
-    neither there. A difference of environment, not of the lectures.
+    amss, where it downloads quantecon, that its cache directory isn't
+    writable. In the base environment dp moves to at its cutover, the full
+    image's container leg sets PIP_ROOT_USER_ACTION=ignore (site-build.yml),
+    and quantecon is already installed, so pip downloads nothing in amss:
+    neither warning shows. Only a warning lost is expected; a new one still
+    blocks.
   checks: [warnings]
-  lines: "Running pip as the 'root' user|The directory '[^']*/\\.cache/pip' or its parent directory is not owned"
+  lines: "^(?:WARNING: Running pip as the 'root' user|WARNING: The directory '[^']*/\\.cache/pip' or its parent directory is not owned).*: [1-9][0-9]* -> 0$"
 
 - reason: >-
-    chang_credible's one stderr output in dp's own build holds only pip's
-    root-user warning (the entry above), so in the base environment that
-    cell prints no stderr, and the page has one output block fewer.
+    chang_credible's one stderr output in dp's own build is polytope's
+    notice that it failed to import cvxopt.glpk and will use
+    scipy.optimize.linprog. The base environment installs cvxopt
+    (_base/update/environment.yml), so polytope prints nothing there and
+    solves its linear programmes with GLPK instead (its outputs are only
+    reported), and the page has one output block fewer.
   checks: [warnings, structure]
   pages: [chang_credible.html]
   lines: '^(?:output stderr: 1 -> 0|cell_output: 6 -> 5)$'
@@ -65,9 +70,11 @@
     link such lectures on their home series' sites, by prefix or by
     address, so the monorepo's build links within dp where dp's own links
     out, on the page and in its notebook. The link must still name the same
-    lecture, at one of the addresses tools/stage-site rewrites: the site's
-    own, its intersphinx hosts and python-intro.quantecon.org. A link
-    within dp to a page dp lacks still blocks (the targets check).
+    lecture, within dp or on its own home series' site: intermediate's
+    (python.quantecon.org, or python-intro.quantecon.org, its old address),
+    advanced's, or intro's for short_path, which dp's own also links at
+    python-intro.quantecon.org. A link within dp to a page dp lacks still
+    blocks (the targets check).
   checks: [links, notebooks]
   pages: [calvo.html, cons_news.html, discrete_dp.html, dyn_stack.html,
           lagrangian_lqdp.html, perm_income_cons.html, smoothing.html,
@@ -77,7 +84,8 @@
           _notebooks/lagrangian_lqdp.ipynb, _notebooks/perm_income_cons.ipynb,
           _notebooks/smoothing.ipynb, _notebooks/smoothing_tax.ipynb,
           _notebooks/tax_smoothing_1.ipynb]
-  # site-compare sets a match aside as `~`; a link within dp, written with
-  # no address, matches at the start of the link (as tools/consumer-expected
-  # writes its own link entries).
-  normalise: '(?:^|https://quantecon\.github\.io/lecture-dp/|https://intro\.quantecon\.org/|https://python\.quantecon\.org/|https://python-advanced\.quantecon\.org/|https://python-intro\.quantecon\.org/)(?=(?:dyn_stack|lagrangian_lqdp|lqcontrol|mccall_model|os_stochastic|perm_income|perm_income_cons|short_path|smoothing)\.html)'
+  # One alternative per home series, as tools/consumer-expected limits its
+  # own link entries to a lecture's home site. site-compare sets a match
+  # aside as `~`. On a page, a link within dp has no address and matches at
+  # the start of the link (`^`); in a notebook every link is a full address.
+  normalise: '(?:^|https://quantecon\.github\.io/lecture-dp/|https://python\.quantecon\.org/|https://python-intro\.quantecon\.org/)(?=(?:lagrangian_lqdp|lqcontrol|mccall_model|os_stochastic|perm_income|perm_income_cons)\.html)|(?:^|https://quantecon\.github\.io/lecture-dp/|https://python-advanced\.quantecon\.org/)(?=(?:dyn_stack|smoothing)\.html)|(?:^|https://quantecon\.github\.io/lecture-dp/|https://intro\.quantecon\.org/|https://python-intro\.quantecon\.org/)(?=short_path\.html)'
