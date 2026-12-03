@@ -19,8 +19,9 @@
   pages: ['_notebooks/_static/lecture_specific/short_path/Graph-networkx2.ipynb']
 
 - reason: >-
-    The pool's jv, os_egm and os_egm_jax install jax with pip, where dp's
-    older copies don't, and both builds run as root, so pip's root-user
+    The pool's jv, os_egm and os_egm_jax install packages with pip (jax,
+    quantecon, or both), where dp's older copies don't, and both builds run
+    as root, so pip's root-user
     warning appears in the monorepo's build alone. dp's own build prints the
     same warning in its other install cells (37 pages), so it is a
     difference of source, not of build; it goes at dp's cutover, which is in

@@ -15,36 +15,48 @@ differences, from the sources alone, for tools/site-compare
 (QuantEcon/project-monorepo#26). It is generated for each comparison and
 never kept, since the copies keep moving.
 
-Its entries:
+Two copies are compared after setting aside what the monorepo does to every
+copy, so that only a real lag counts: the pool's asset layout (promote's
+``_static/<slug>/`` and ``_static/_shared/`` for the series'
+``_static/lecture_specific/<slug>/``, and the ``_admonition/`` include), and
+a cross-reference's series prefix (``{doc}`intro:short_path``` against
+``{doc}`short_path```). Its entries:
 
-* **a lecture whose pool copy differs from the series' copy** at its pin
-  (``mirror/<key>/lectures/``): its page and notebook, on the checks a
-  source difference reaches (text, code, structure, links, launch links,
-  figures, notebooks). Never warnings, inventory, targets, canonical,
-  redirects or source-link: those block whatever the source says, as for
-  lag;
-* **the labels those lectures define**, in ``objects.inv``: a label either
-  copy defines (``(name)=``, ``:label:``, ``:name:``), or one named for the
-  lecture (``<slug>-…``, as sphinx-exercise names a solution);
+* **a lecture whose copy lags:** its page, on the checks the change can
+  reach, chosen by where it is: a code cell's change reaches code,
+  structure and figures; a static code block's, code; prose's, text,
+  links, structure and figures. Its notebook too, with the kernel line
+  left out unless the copies declare different kernels. Never warnings,
+  inventory, targets, canonical, redirects, source-link or launch links,
+  which block whatever the source says, as for lag;
+* **a cross-reference whose series prefix differs** between the copies: the
+  link's address set aside up to the lecture it names, on that page and
+  notebook, so the link must still name the same lecture;
+* **the labels a lagging copy defines and the pool's doesn't,** in
+  ``objects.inv``: by name, and, where dp's copy leaves more solutions or
+  exercises unlabelled, the names sphinx-exercise gives them
+  (``<slug>-solution-<n>``);
 * **a lecture the site lists and the series' own contents don't** (dp's
   mccall_risk, the owner's decision of 2026-11-17), or the reverse: its page
-  and notebook in the inventory, and a link to its page on any page, since
+  and notebook in the inventory, and a link to its page anywhere, since
   every page's navigation lists the contents;
-* **when the contents differ:** the root page's contents list (its text,
-  links and notebook); the general index, which lists every lecture's title;
-  on each page whose chapter number moved, that chapter number wherever it
-  numbers something (a section ``43.1.``, an equation ``(43.7)``, a figure),
-  set aside before comparing; and, on any page, a reference to a moved
-  chapter's equation.
+* **when the contents differ:** the root page's numbered contents lines and
+  the notebook cells that list a part's lectures; the general index's text,
+  which lists the sources' index entries; and the chapter numbers that
+  moved, on each moved page and in references to a moved chapter's
+  equations, set aside. The numbering is computed as Jupyter Book 1 numbers
+  a toc whose every part is ``numbered: true``; another shape gets no
+  numbering entries, with a warning.
 
 Usage
 -----
     python tools/consumer-expected --site KEY [--out FILE]
 
 Reads ``sites/<KEY>/_toc.yml``, the series' own contents and lectures in
-``mirror/<KEY>/lectures/`` (run ``tools/sync KEY`` first) and the pool's
-``lectures/``. Writes the list as YAML to FILE, or to standard output. Exits
-2 when an input is missing.
+``mirror/<KEY>/lectures/`` (run ``tools/sync KEY`` first), the pool's
+``lectures/`` and ``sync/manifest.yml``'s series keys. Writes the list as
+YAML, headed by the pool commit and the series' pin it was made from, to
+FILE or standard output. Exits 2 when an input is missing.
 """
 
 from __future__ import annotations
@@ -52,26 +64,127 @@ from __future__ import annotations
 import argparse
 import difflib
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-# The checks a source difference reaches, and so the ones a lecture whose copy
-# differs is expected to differ on. warnings, inventory, targets, canonical,
-# redirects and source-link block whatever the source says.
-SOURCE_CHECKS = ["text", "code", "structure", "links", "launch-links", "figures", "notebooks"]
+# Prefixes the pool still accepts besides the series keys (tools/pool-check).
+OLD_PREFIXES = ("dynam", "pyprog", "tools")
+# What a change in each kind of source line can reach.
+CHECKS_BY_KIND = {
+    "code-cell": ["code", "structure", "figures"],
+    "code-block": ["code"],
+    "prose": ["text", "links", "structure", "figures"],
+}
 LABEL_DEFS = re.compile(r"^\(([^()\s]+)\)=\s*$|^\s*:(?:label|name):\s*(\S+)\s*$", re.M)
+DOC_LINK = re.compile(r"\{doc\}`(?:[^`<]*<)?([^`<>]+)>?`")
+DIRECTIVE = re.compile(r"^(`{3,}|~{3,})\{(solution|exercise)(?:-start)?\}")
+
+
+def series_prefixes(root: Path):
+    manifest = yaml.safe_load((root / "sync" / "manifest.yml").read_text(encoding="utf-8")) or {}
+    return tuple(sorted(set(manifest.get("series", {})) | set(OLD_PREFIXES)))
+
+
+def normalise(text: str, prefixes) -> str:
+    """The source with what the monorepo does to every copy set aside: the
+    pool's asset layout and cross-references' series prefixes."""
+    text = re.sub(r"/?_static/lecture_specific/", "_static/", text)
+    text = re.sub(r"/?_static/_shared/", "_static/", text)
+    text = re.sub(r"(?<![\w/])/?_admonition/", "_static/_admonition/", text)
+    text = text.replace("_static/_static/", "_static/")
+    alt = "|".join(re.escape(p) for p in prefixes)
+    return re.sub(rf"([`<])(?:{alt}):", r"\1", text)
+
+
+def doc_targets(text: str, prefixes):
+    """Each {doc} link's (prefix, target), the prefix empty when it has none."""
+    out = set()
+    for target in DOC_LINK.findall(text):
+        prefix, _, name = target.rpartition(":")
+        out.add((prefix if prefix in prefixes else "", name if prefix in prefixes else target))
+    return out
+
+
+def regions(text: str):
+    """For each line, the kind of source it is: a code cell's, a static code
+    block's, or prose (a directive's body, such as a figure's or an
+    exercise's, is prose)."""
+    kinds, stack = [], []
+    for line in text.splitlines():
+        if stack and line.strip() == stack[-1][0]:
+            kinds.append(stack[-1][1])
+            stack.pop()
+            continue
+        m = re.match(r"^(`{3,}|~{3,})\s*(\S*)", line)
+        in_code = bool(stack) and stack[-1][1] != "prose"
+        if m and not in_code and (m.group(2) or not stack):
+            info = m.group(2)
+            kind = "code-cell" if info == "{code-cell}" else "prose" if info.startswith("{") else "code-block"
+            stack.append((m.group(1), kind))
+            kinds.append(kind)
+            continue
+        kinds.append(stack[-1][1] if stack else "prose")
+    return kinds
+
+
+def changed_kinds(a: str, b: str):
+    """The kinds of source line that differ between two normalised copies."""
+    ka, kb = regions(a), regions(b)
+    kinds = set()
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a.splitlines(), b.splitlines(),
+                                                       autojunk=False).get_opcodes():
+        if tag != "equal":
+            kinds |= set(ka[i1:i2]) | set(kb[j1:j2])
+    return kinds
+
+
+def kernelspec(text: str):
+    m = re.match(r"---\n(.*?)\n---\n", text, re.S)
+    try:
+        front = yaml.safe_load(m.group(1)) if m else {}
+    except yaml.YAMLError:
+        return None
+    return (front or {}).get("kernelspec") if isinstance(front, dict) else None
+
+
+def labels(text: str):
+    return {(a or b).lower() for a, b in LABEL_DEFS.findall(text)}
+
+
+def unlabelled(text: str):
+    """How many solutions and exercises a copy leaves without a label."""
+    counts = {"solution": 0, "exercise": 0}
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = DIRECTIVE.match(line)
+        if not m:
+            continue
+        options = []
+        for following in lines[i + 1:]:
+            if not following.startswith(":"):
+                break
+            options.append(following)
+        if not any(o.startswith(":label:") for o in options):
+            counts[m.group(2)] += 1
+    return counts
 
 
 def toc_files(path: Path):
-    """The root and the files a Jupyter Book toc lists, in order, by name."""
+    """The root, the files a Jupyter Book toc lists in order, by name, and
+    whether every part is numbered with no sections (the numbering this
+    computes)."""
     toc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    found = []
+    found, simple = [], True
 
     def walk(node):
+        nonlocal simple
         if isinstance(node, dict):
+            if "sections" in node:
+                simple = False
             if "file" in node:
                 found.append(str(node["file"]).split("/")[-1].removesuffix(".md"))
             for key, value in node.items():
@@ -81,37 +194,34 @@ def toc_files(path: Path):
             for value in node:
                 walk(value)
 
+    parts = toc.get("parts") or []
+    if not parts or any(not p.get("numbered") for p in parts if isinstance(p, dict)):
+        simple = False
     walk({k: v for k, v in toc.items() if k != "root"})
-    return str(toc.get("root", "")).split("/")[-1].removesuffix(".md"), found
-
-
-def labels(text: str):
-    return {(a or b).lower() for a, b in LABEL_DEFS.findall(text)}
-
-
-def changed_lines(a: str, b: str):
-    return sum(1 for line in difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm="", n=0)
-               if line[:1] in "+-" and line[:3] not in ("+++", "---"))
+    return str(toc.get("root", "")).split("/")[-1].removesuffix(".md"), found, simple
 
 
 def pages(slug):
     return [f"{slug}.html", f"_notebooks/{slug}.ipynb"]
 
 
-def entries(key: str, root: Path = ROOT):
+def alternation(names):
+    return "|".join(re.escape(n) for n in sorted(names))
+
+
+def entries(key: str, root: Path = ROOT, warn=lambda message: None):
     site_toc = root / "sites" / key / "_toc.yml"
     series_dir = root / "mirror" / key / "lectures"
     series_toc = series_dir / "_toc.yml"
     for path in (site_toc, series_toc):
         if not path.is_file():
             raise FileNotFoundError(f"{path} does not exist" + (f" (run tools/sync {key})" if "mirror" in str(path) else ""))
-    site_root, site_files = toc_files(site_toc)
-    _, series_files = toc_files(series_toc)
+    prefixes = series_prefixes(root)
+    site_root, site_files, site_simple = toc_files(site_toc)
+    _, series_files, series_simple = toc_files(series_toc)
     own = {p.stem for p in (root / "sites" / key).glob("*.md")}
-    out = []
+    out, lost_labels, auto_labels = [], set(), []
 
-    # Lectures whose copies differ, and the labels they define.
-    differing, label_names = [], set()
     for slug in site_files:
         if slug in own:
             continue
@@ -121,84 +231,120 @@ def entries(key: str, root: Path = ROOT):
         a, b = series.read_text(encoding="utf-8"), pool.read_text(encoding="utf-8")
         if a == b:
             continue
-        differing.append(slug)
-        label_names |= labels(a) | labels(b)
+        na, nb = normalise(a, prefixes), normalise(b, prefixes)
+        if na != nb:
+            kinds = changed_kinds(na, nb)
+            checks = [c for c in ["text", "code", "structure", "links", "figures"]
+                      if any(c in CHECKS_BY_KIND[k] for k in kinds)]
+            kernels_differ = kernelspec(a) != kernelspec(b)
+            out.append({
+                "reason": f"{key}'s copy of {slug} lags the pool's, its home series' current copy, in its "
+                          f"{', '.join(sorted(kinds))}: {key} republishes the lecture as it stood when it "
+                          "copied it.",
+                "checks": checks + (["notebooks"] if kernels_differ else []),
+                "pages": pages(slug)[:1] if not kernels_differ else pages(slug),
+            })
+            if not kernels_differ:
+                out.append({
+                    "reason": f"{slug}'s notebook follows its lagging copy; its kernel does not.",
+                    "checks": ["notebooks"],
+                    "pages": pages(slug)[1:],
+                    "lines": r"^(?!\[kernelspec\])",
+                })
+            lost_labels |= labels(a) - labels(b)
+            ua, ub = unlabelled(a), unlabelled(b)
+            auto_labels += [f"{re.escape(slug.lower())}-{kind}-\\d+" for kind in ua if ua[kind] != ub[kind]]
+        moved_prefix = {t for _, t in doc_targets(a, prefixes) ^ doc_targets(b, prefixes)}
+        if moved_prefix:
+            out.append({
+                "reason": f"{slug} links {', '.join(sorted(moved_prefix))} with a series prefix in one copy "
+                          "and not the other, so the link's site differs; it must still name the same lecture.",
+                "checks": ["links", "notebooks"],
+                "pages": pages(slug),
+                # site-compare sets a match aside as `~`: a link with no address
+                # (the series' own page) matches at its start.
+                "normalise": f"(?:^|https?://[^\\s)\\]\"'<>]*/)(?=(?:{alternation(moved_prefix)})\\.html)",
+            })
+    if lost_labels or auto_labels:
+        alts = [alternation(lost_labels)] if lost_labels else []
         out.append({
-            "reason": f"{key}'s copy of {slug} differs from the pool's, its home series' current copy, in "
-                      f"{changed_lines(a, b)} line(s): {key} republishes the lecture as it stood when it "
-                      "copied it.",
-            "checks": SOURCE_CHECKS,
-            "pages": pages(slug),
-        })
-    if differing:
-        names = "|".join(re.escape(n) for n in sorted(label_names))
-        slugs = "|".join(re.escape(s.lower()) for s in sorted(differing))
-        alternatives = f"(?:{slugs})-\\S+" + (f"|{names}" if names else "")
-        out.append({
-            "reason": f"The labels the {len(differing)} lecture(s) whose copies differ define, or that are "
-                      "named for them, differ with their sources.",
+            "reason": "The labels a lagging copy defines and the pool's copy doesn't, or the names "
+                      "sphinx-exercise gives the solutions and exercises a copy leaves unlabelled.",
             "checks": ["labels"],
             "pages": ["objects.inv"],
-            "lines": f"^\\S+ (?:{alternatives})$",
+            "lines": f"^\\S+ (?:{'|'.join(alts + auto_labels)})$",
         })
 
-    # Lectures in one contents and not the other.
     added = [s for s in site_files if s not in series_files and s not in own]
     removed = [s for s in series_files if s not in site_files and s not in own]
     for slug, where in [(s, "the site lists it and the series' own contents don't") for s in added] + \
                        [(s, "the series' own contents list it and the site doesn't") for s in removed]:
-        out.append({
-            "reason": f"{slug}: {where}.",
-            "checks": ["inventory"],
-            "pages": pages(slug),
-        })
+        out.append({"reason": f"{slug}: {where}.", "checks": ["inventory"], "pages": pages(slug)})
     if added or removed:
-        moved = "|".join(re.escape(s) for s in added + removed)
         out.append({
             "reason": "Every page's navigation lists the contents, so a link to a page in one contents and "
                       "not the other differs everywhere.",
             "checks": ["links"],
-            "lines": f"^(?:{moved})\\.html(?:#\\S*)?$",
+            "lines": f"^(?:{alternation(added + removed)})\\.html(?:#\\S*)?$",
         })
         if site_root:
             out.append({
-                "reason": "The root page's contents list follows the site's contents, which differ from the "
-                          "series' own.",
-                "checks": ["text", "links", "notebooks"],
-                "pages": pages(site_root),
+                "reason": "The root page's numbered contents follow the site's contents, which differ from "
+                          "the series' own.",
+                "checks": ["text"],
+                "pages": [f"{site_root}.html"],
+                "lines": r"^\d+\. ",
             })
-    if added or removed or differing:
+            out.append({
+                "reason": "The root page's notebook lists each part's lectures, which follow the site's "
+                          "contents.",
+                "checks": ["notebooks"],
+                "pages": [f"_notebooks/{site_root}.ipynb"],
+                "lines": r"^\[markdown\] # .* - \[",
+            })
+    if added or removed or lost_labels or out:
         out.append({
-            "reason": "The general index lists every lecture's title and page, which follow the copies and "
-                      "the contents.",
-            "checks": ["text", "links"],
+            "reason": "The general index lists the sources' index entries, some of them titled after a "
+                      "lecture, which follow the copies.",
+            "checks": ["text"],
             "pages": ["genindex.html"],
         })
 
-    # Chapter numbers that moved with the contents.
+    if not (site_simple and series_simple):
+        warn("a toc part isn't numbered, or has sections: no numbering entries")
+        return out
     old = {s: i + 1 for i, s in enumerate(series_files)}
     new = {s: i + 1 for i, s in enumerate(site_files)}
     moved = sorted({n for s in site_files if s in old and old[s] != new[s] for n in (old[s], new[s])})
     if moved:
-        numbers = "|".join(str(n) for n in moved)
-        # A reference to another chapter's equation, (43.7), from any page.
         out.append({
             "reason": "A reference to an equation of a chapter whose number moved with the contents carries "
                       "that chapter's number, on whichever page it is.",
             "checks": ["text", "notebooks"],
-            "normalise": f"(?<=\\()(?:{numbers})(?=\\.\\d+\\))",
+            "normalise": f"(?<=\\()(?:{'|'.join(map(str, moved))})(?=\\.\\d+\\))",
         })
     for slug in site_files:
         if slug in old and old[slug] != new[slug]:
-            numbers = f"{old[slug]}|{new[slug]}"
             out.append({
                 "reason": f"{slug} is chapter {new[slug]} of the site and {old[slug]} of the series' own "
                           "contents, so the number of its sections, equations and figures moved with it.",
                 "checks": ["text", "notebooks"],
                 "pages": pages(slug),
-                "normalise": f"(?<![\\d.])(?:{numbers})(?=\\.(?:\\d|\\s|$|\\)))",
+                "normalise": f"(?<![\\d.])(?:{old[slug]}|{new[slug]})(?=\\.(?:\\d|\\s|$|\\)))",
             })
     return out
+
+
+def provenance(key: str, root: Path):
+    try:
+        pool = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        pool = "unknown"
+    state = root / "sync" / "state.yml"
+    pin = ((yaml.safe_load(state.read_text(encoding="utf-8")) or {}).get(key) or {}).get("sha", "unknown") \
+        if state.is_file() else "unknown"
+    return pool, pin
 
 
 def main(argv=None):
@@ -207,12 +353,14 @@ def main(argv=None):
     ap.add_argument("--out", type=Path)
     args = ap.parse_args(argv)
     try:
-        found = entries(args.site)
+        found = entries(args.site, warn=lambda m: print(f"::warning::consumer-expected: {m}", file=sys.stderr))
     except FileNotFoundError as e:
         print(f"consumer-expected: {e}", file=sys.stderr)
         return 2
-    head = (f"# Generated by tools/consumer-expected --site {args.site}: the differences {args.site}'s own build\n"
-            "# is expected to show against the monorepo's, from the sources. Not kept: regenerate it.\n")
+    pool, pin = provenance(args.site, ROOT)
+    head = (f"# Generated by tools/consumer-expected --site {args.site}, from the pool at {pool} and\n"
+            f"# {args.site}'s pin {pin}: the differences {args.site}'s own build is expected to show\n"
+            "# against the monorepo's, from the sources. Not kept: regenerate it for each comparison.\n")
     text = head + yaml.safe_dump(found, sort_keys=False, width=1000, allow_unicode=True)
     if args.out:
         args.out.write_text(text, encoding="utf-8")
