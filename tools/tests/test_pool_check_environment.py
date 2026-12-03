@@ -1,4 +1,4 @@
-"""tools/pool-check: the one environment, _base/environment-update.yml,
+"""tools/pool-check: the one environment, _base/update/environment.yml,
 lists every package a pool lecture installs (QuantEcon/project-monorepo#77)."""
 
 import pytest
@@ -19,7 +19,7 @@ dependencies:
     - quantecon==0.13.1
     - quantecon-book-networks==1.6
 """
-WHERE = "_base/environment-update.yml"
+WHERE = "_base/update/environment.yml"
 
 
 def cell(*lines, tags=None, fence="```"):
@@ -34,8 +34,8 @@ def write_lecture(repo, slug, *blocks):
 
 
 def write_environment(repo, text=ENVIRONMENT):
-    path = repo.root / "_base" / "environment-update.yml"
-    path.parent.mkdir(exist_ok=True)
+    path = repo.root / "_base" / "update" / "environment.yml"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
 

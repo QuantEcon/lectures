@@ -1,6 +1,6 @@
 # The base environment the site-build workflow's GPU leg creates on its RunsOn
 # machine (QuantEcon/project-monorepo#77), before it applies
-# environment-update.yml: Python 3.13 and the anaconda=2026.07 metapackage,
+# update/environment.yml: Python 3.13 and the anaconda=2026.07 metapackage,
 # the base the full image, ghcr.io/quantecon/quantecon, carries for the
 # container leg and every series' environment.yml names. So a GPU site builds
 # in the same environment as a CPU site, with jax[cuda13] added. The GPU

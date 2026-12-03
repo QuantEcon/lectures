@@ -29,7 +29,7 @@ order named, each with the job settings its ``sites/<key>/site.yml`` decides.
     execution cache is keyed on the series' ``mirror/<key>/environment.yml``,
     which names the environment the series declares.
   - ``base``: the full image, ``ghcr.io/quantecon/quantecon:latest``, with
-    ``_base/environment-update.yml``, the one package list every site is to
+    ``_base/update/environment.yml``, the one package list every site is to
     build with, applied by QuantEcon/actions' ``setup-environment``; the
     cache is keyed on that list, and its key carries ``base-``, so it never
     meets a cache built in the series' environment. On the GPU leg there is
@@ -94,7 +94,7 @@ RUNNERS = {
 # key's tag). The default is `series`; tools/pool-check allows the same values.
 ENVIRONMENTS = {
     "series": ("ghcr.io/quantecon/quantecon-build:latest", "mirror/{key}/environment.yml", ""),
-    "base": ("ghcr.io/quantecon/quantecon:latest", "_base/environment-update.yml", "base-"),
+    "base": ("ghcr.io/quantecon/quantecon:latest", "_base/update/environment.yml", "base-"),
 }
 # Minutes a whole build from an empty cache may take, beyond one cell's limit.
 BUILD_ALLOWANCE = 150

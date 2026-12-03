@@ -83,17 +83,17 @@ too, so a site's folder stays true to the pool it is built from:
   a valid value (``SITE_FIELDS``), and no other field but the optional ones
   (``SITE_OPTIONAL_FIELDS``: ``extra_packages``, pip requirements the build
   installs; ``environment``, what it builds in: ``series``, the default,
-  or ``base``, the full image with ``_base/environment-update.yml``; and
+  or ``base``, the full image with ``_base/update/environment.yml``; and
   ``local_links``, ``true`` or ``false``, which only a consumer series' site
   may set ``true``: ``tools/stage-site --local-links``), and its ``url`` is
   ``html.baseurl``.
 
-The environment the sites are to build in, ``_base/environment-update.yml``,
+The environment the sites are to build in, ``_base/update/environment.yml``,
 is checked against the lectures, so a package a lecture installs is never
 left to the newest release a build happens to find:
 
 * ``install-listed`` — every package a pool lecture's code cells install is
-  listed in ``_base/environment-update.yml``, by name (as PEP 503 compares
+  listed in ``_base/update/environment.yml``, by name (as PEP 503 compares
   them, and across its pip and conda lists), and a pip requirement's own
   version limit (``"prettytable<3.18"``) allows the listed version; a conda
   install is matched by name alone. The check reads the notebook cells
@@ -111,7 +111,7 @@ left to the newest release a build happens to find:
   read (a requirements file, an editable, an address, an open quote) is
   reported, not skipped. Python that installs (``subprocess``,
   ``os.system``) is not read.
-* ``environment``   — ``_base/environment-update.yml`` is a Conda
+* ``environment``   — ``_base/update/environment.yml`` is a Conda
   environment file whose every package is pinned to one version, each
   once: ``name==version`` in its pip list and in its conda list (``pip``
   itself aside), where a single ``=`` is a prefix (``=1.3`` is ``1.3.*``).
@@ -142,7 +142,7 @@ Usage
     tools/pool-check --installs # also list the installs that would replace a pin in a build
 
 Exit status: 0 clean, 1 a rule broken, 2 an error. It reads ``lectures/``,
-``sites/``, ``_base/environment-update.yml``, the series keys in
+``sites/``, ``_base/update/environment.yml``, the series keys in
 ``sync/manifest.yml`` and ``sync/ledger.yml``, and writes nothing. Run it
 on a tree with no site staged: a staged site's pages and files in
 ``lectures/`` are not the pool's (``tools/stage-site --clean``).
@@ -213,7 +213,7 @@ SITE_FIELDS = ("type", "runner", "cell_timeout", "publishes", "url")
 # as tools/site-matrix reads it.
 SITE_OPTIONAL_FIELDS = ("extra_packages", "environment", "local_links")
 # series: the lean image and the series' own environment, as dp's own
-# workflows build; base: the full image with _base/environment-update.yml.
+# workflows build; base: the full image with _base/update/environment.yml.
 SITE_ENVIRONMENTS = ("series", "base")
 # One pip requirement: a name, optional [extras] and version specifiers, with
 # no space, no environment marker or URL, and no leading `-`, so that no value
@@ -228,7 +228,7 @@ POOL_PATH_TO_DOCS = POOL_DIR.name
 
 # The environment the sites are to build in (``install-listed``,
 # ``environment``).
-ENVIRONMENT_PATH = ROOT / "_base" / "environment-update.yml"
+ENVIRONMENT_PATH = ROOT / "_base" / "update" / "environment.yml"
 # A fence as MyST-NB's reader finds one: at most three spaces in, and colon
 # fences (``:::{note}``) as well, whose bodies are no more top level than a
 # backtick directive's.

@@ -29,8 +29,11 @@
 # every series' build. The six series were
 # brought to this baseline upstream by 2026-11-20, one pull request each.
 #
-# A person changes a pin, after testing (a workflow that watches for new
-# releases is QuantEcon/project-monorepo#134). An entry without a version
+# A person changes a pin, after testing. Dependabot proposes the raises once a
+# month, in one pull request that builds every site (.github/dependabot.yml,
+# QuantEcon/project-monorepo#134); its conda support finds only a file called
+# environment.yml or .yaml, and _base/environment.yml is the GPU leg's base,
+# hence this folder. An entry without a version
 # would not stay put: conda installs the pip list with `pip install -U`, so
 # it would take the newest release on every build.
 #

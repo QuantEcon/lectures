@@ -46,7 +46,7 @@ name: site-build
 #   base (every site but dp; the GPU sites on the GPU leg, below): in a
 #     container, ghcr.io/quantecon/quantecon:latest, the full image, whose
 #     anaconda=2026.07 is what every series' environment.yml names, with
-#     _base/environment-update.yml, the one package list every site is to
+#     _base/update/environment.yml, the one package list every site is to
 #     build with, applied by QuantEcon/actions' setup-environment (conda env
 #     update in the image's environment). The image runs as root, so the
 #     container leg sets PIP_ROOT_USER_ACTION=ignore: without it every install
@@ -62,7 +62,7 @@ name: site-build
 # alone. It builds the same environment as the container's: setup-miniconda
 # creates _base/environment.yml (Python 3.13 and anaconda=2026.07, what the
 # full image carries), as the GPU series' own workflows create theirs;
-# `conda env update` applies _base/environment-update.yml to it
+# `conda env update` applies _base/update/environment.yml to it
 # (setup-environment would update the machine image's own environment, which
 # has no anaconda); and jax[cuda13], at the list's jax version, adds the CUDA
 # plugin, with a check that jax finds the GPU. The owner chose this shape on
@@ -81,7 +81,7 @@ name: site-build
 #      (tools/sync <key>: a sparse, shallow fetch of the series' lectures/
 #      and environment.yml, a few seconds), for the one file the cache key
 #      needs, environment.yml; in the base environment, applies
-#      _base/environment-update.yml instead (on the GPU leg, creates the base
+#      _base/update/environment.yml instead (on the GPU leg, creates the base
 #      first and adds jax for CUDA after: above), and builds the font cache;
 #   3. installs site.yml's extra_packages, if it has any, with pip into the
 #      environment jb runs in. dp's is jax, the CPU wheel: the
@@ -137,14 +137,16 @@ name: site-build
 #   - the tag: empty in the series environment, `base-` in the base one;
 #   - the env hash: of mirror/<key>/environment.yml, whole, in the series
 #     environment (as dp's own cache keys hash it); in the base one, of
-#     _base/environment-update.yml's entries, its lines without comments or
+#     _base/update/environment.yml's entries, its lines without comments or
 #     blank lines, so editing a comment keeps the key;
 #   - the hash of site.yml's extra_packages (tools/site-matrix);
 #   - the image hash: in a container, of the image's
 #     /etc/quantecon-container, which names the image and the time it was
-#     built. The images are built only when their Dockerfiles change
-#     (QuantEcon/actions, build-containers.yml, with no schedule), so a new
-#     hash is a new image, not a rebuild of the same one. On the GPU leg, of
+#     built. The images are built only when something under containers/
+#     changes, their Dockerfiles or their environment.yml, or by hand
+#     (QuantEcon/actions, build-containers.yml, with no schedule; its
+#     Dependabot raises that environment.yml weekly), so a new hash is a new
+#     image, not a rebuild of the same one. On the GPU leg, of
 #     the RunsOn spec, which names the machine image by its AMI ID (an AMI
 #     never changes), and of _base/environment.yml's entries, the base the
 #     leg creates;
@@ -192,8 +194,10 @@ name: site-build
 # run executes nothing: it checks the current image's Sphinx stack and the
 # pages' rendering, not their execution. sync.yml pushes its pin commits with
 # GITHUB_TOKEN, which starts no run here. drift-check.yml's refresh pull
-# request touches lectures/, so it is built like any other (its run waits for
-# a maintainer's approval, as that workflow notes), and so is its merge.
+# request touches lectures/, so it is built like any other (the
+# quantecon-lectures App opens it, so its run starts without approval), and so
+# is its merge. Dependabot's monthly pull request raising pins in
+# _base/update/environment.yml builds every site (.github/dependabot.yml).
 #
 # PREVIEWS (QuantEcon/project-monorepo#79): on a pull request, the `preview`
 # job deploys each site whose build kept its HTML to the site's own Cloudflare
@@ -469,7 +473,7 @@ jobs:
         if: ${{ matrix.site.leg == 'container' && matrix.site.environment == 'base' }}
         uses: quantecon/actions/setup-environment@v0
         with:
-          environment-update: _base/environment-update.yml
+          environment-update: _base/update/environment.yml
 
       # The GPU leg (above): the base the full image carries, created as the
       # GPU series' own workflows create theirs. setup-miniconda activates it
@@ -488,7 +492,7 @@ jobs:
       - name: Apply the environment list (GPU)
         if: ${{ matrix.site.leg == 'gpu' }}
         shell: bash -leo pipefail {0}
-        run: conda env update -n quantecon -f _base/environment-update.yml
+        run: conda env update -n quantecon -f _base/update/environment.yml
 
       # The list's jax is the CPU wheel; the [cuda13] extra at the same version
       # adds the CUDA plugin and the CUDA libraries it bundles, which need only
@@ -498,9 +502,9 @@ jobs:
         shell: bash -leo pipefail {0}
         run: |
           nvidia-smi
-          version=$(sed -n 's/^ *- jax==\([^ ]*\).*/\1/p' _base/environment-update.yml)
+          version=$(sed -n 's/^ *- jax==\([^ ]*\).*/\1/p' _base/update/environment.yml)
           if [ -z "$version" ]; then
-            echo "::error::_base/environment-update.yml pins no jax version"
+            echo "::error::_base/update/environment.yml pins no jax version"
             exit 1
           fi
           python -m pip install --no-input "jax[cuda13]==$version"
