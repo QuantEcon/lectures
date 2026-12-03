@@ -89,6 +89,7 @@ The repository is organised around three layers.
 │   ├── site-matrix   # reads each built site's site.yml into the build workflow's matrix
 │   ├── execution-report # after a build: what it executed or took from the cache, page by page
 │   ├── stable-notebooks # after a build: each notebook's cell ids from its content, no build date
+│   ├── site-compare  # a site built here against the series' own build, every difference classified
 │   ├── site-compare  # a monorepo site build against a series' own build, every difference classified
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
