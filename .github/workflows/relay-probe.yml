@@ -88,6 +88,12 @@ jobs:
           set -euo pipefail
           repo="$TARGET_OWNER/$TARGET_NAME"
           branch="relay/probe-$GITHUB_RUN_ID"
+          # The stand-in must be on the test double's main first, or the merge
+          # below would start nothing and this run would still end green.
+          if ! gh api "repos/$repo/contents/.github/workflows/sync-translations-standin.yml?ref=main" --jq .path > /dev/null; then
+            echo "::error::$repo has no .github/workflows/sync-translations-standin.yml on main: merge the stand-in first"
+            exit 1
+          fi
           bot_id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)
           # The token reaches git through this step's environment, not a file
           # or the command line.
@@ -104,6 +110,9 @@ jobs:
             git commit -q -a -m "relay probe: QuantEcon/lectures@${SHA:0:7}" \
               -m "A probe of the translation relay's delivery, for the publishing rehearsal's step 7." \
               -m "Relayed-from: QuantEcon/lectures@$SHA"
+          # A pull_request run is recorded under the pull request's head
+          # commit, which the rebase merge rewrites, so keep it to find the run.
+          head=$(git rev-parse HEAD)
           git push -q origin "$branch"
           url=$(gh pr create -R "$repo" --base main --head "$branch" \
             --title "relay probe: QuantEcon/lectures@${SHA:0:7}" \
@@ -124,6 +133,7 @@ jobs:
           gh api -X DELETE "repos/$repo/git/refs/heads/$branch" > /dev/null || echo "::warning::could not delete $branch in $repo"
           {
             echo "url=$url"
+            echo "head=$head"
             echo "merged=$merged"
           } >> "$GITHUB_OUTPUT"
 
@@ -133,13 +143,18 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           URL: ${{ steps.relay.outputs.url }}
+          HEAD_SHA: ${{ steps.relay.outputs.head }}
           MERGED: ${{ steps.relay.outputs.merged }}
+          AUTHOR_NAME: ${{ steps.author.outputs.name }}
+          AUTHOR_EMAIL: ${{ steps.author.outputs.email }}
         run: |
           repo="$TARGET_OWNER/$TARGET_NAME"
           commit=$(gh api "repos/$repo/commits/$MERGED" --jq '"author: \(.commit.author.name) <\(.commit.author.email)> \(.commit.author.date)\ncommitter: \(.commit.committer.name) <\(.commit.committer.email)>\nparents: \([.parents[].sha] | join(" "))"')
+          kept=$(gh api "repos/$repo/commits/$MERGED" --jq '"\(.commit.author.name) <\(.commit.author.email)>"')
+          if [ "$kept" = "$AUTHOR_NAME <$AUTHOR_EMAIL>" ]; then kept="yes, $kept"; else kept="NO: $kept, not $AUTHOR_NAME <$AUTHOR_EMAIL>"; fi
           run=""
           for _ in $(seq 1 18); do
-            run=$(gh api "repos/$repo/actions/workflows/sync-translations-standin.yml/runs?head_sha=$MERGED" --jq '.workflow_runs[0].html_url // empty' 2> /dev/null || true)
+            run=$(gh api "repos/$repo/actions/workflows/sync-translations-standin.yml/runs?event=pull_request&head_sha=$HEAD_SHA" --jq '.workflow_runs[0].html_url // empty' 2> /dev/null || true)
             [ -n "$run" ] && break
             sleep 10
           done
@@ -147,7 +162,8 @@ jobs:
             echo "### Relay probe"
             echo ""
             echo "- Pull request: $URL"
-            echo "- Merged commit on main: \`$MERGED\`"
+            echo "- The pull request's head commit: \`$HEAD_SHA\`; merged on main as \`$MERGED\`"
+            echo "- The monorepo commit's author kept: $kept"
             echo "- The stand-in's run: ${run:-not found from here within three minutes: look in the Actions tab of $repo}"
             echo ""
             echo '```'
