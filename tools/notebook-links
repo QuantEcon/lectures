@@ -1,0 +1,155 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml"]
+# ///
+"""tools/notebook-links — a notebook's links to the site's own files, in full.
+
+A pool lecture links a file it keeps beside it relatively,
+``_static/<slug>/notes.pdf``: promote's rule 7 pools the file and rewrites the
+link, so the pool stays self-contained. On the site that works. But the
+notebooks a site offers are read elsewhere, opened in Colab or downloaded,
+where a relative link reaches nothing; the series' own notebooks link the
+live site's full address (QuantEcon/lectures#45). This rewrites, in each
+notebook's markdown cells, a link whose target is a relative ``_static/``
+path into the same path at the site's own address (``site.yml``'s ``url``):
+
+* sphinx-tojupyter's download link, ``<a href=_static/x/notes.pdf
+  download>text</a>``, which a markdown link to a local file becomes: it is
+  written back as the markdown link it was, ``[text](<address>)``, as the
+  series' notebooks have it;
+* any other raw HTML ``href=`` or ``src=``, quoted or not;
+* a markdown link, ``[text](_static/x/notes.pdf)``.
+
+The site serves the file at that address: the HTML build copies
+``lectures/_static/`` into the site's ``_static/``. Nothing else changes: an
+absolute link, a link elsewhere, and code cells are left as they are, and
+the file is written back the way nbformat writes it (one-space indent,
+sorted keys), so a notebook with no such link is left byte for byte as it
+was. site-build.yml runs it before tools/stable-notebooks, whose cell ids
+then hash the rewritten source.
+
+Usage
+-----
+    python tools/notebook-links --site KEY DIR [DIR ...]
+    python tools/notebook-links --url URL DIR [DIR ...]
+
+``--site`` reads the address from ``sites/<KEY>/site.yml``'s ``url``;
+``--url`` gives it. Rewrites every ``*.ipynb`` under each DIR and prints how
+many it read and how many it changed. Exits 1 if a file is not a notebook,
+2 on a usage error (no such directory, no ``url``).
+"""
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+# A relative link to the lecture's files: in raw HTML, the attribute's value
+# (quoted or not); in markdown, the target in brackets. `./` is allowed.
+# sphinx-tojupyter's download link, as it writes one, with no other
+# attribute and text with no markup.
+DOWNLOAD_LINK = re.compile(r"""<a href=(["']?)(?:\./)?(_static/[^"'\s>]+)\1 download>([^<>\[\]]*)</a>""")
+HTML_LINK = re.compile(r"""(\b(?:href|src)=)(["']?)(?:\./)?(_static/[^"'\s>]+)""")
+MARKDOWN_LINK = re.compile(r"(\]\()(?:\./)?(_static/[^)\s]+)")
+
+
+def source_text(cell):
+    source = cell.get("source", "")
+    return "".join(source) if isinstance(source, list) else source
+
+
+def absolute(text, url):
+    """The text with each relative _static/ link at the site's address."""
+    text = DOWNLOAD_LINK.sub(lambda m: f"[{m.group(3)}]({url}{m.group(2)})", text)
+    text = HTML_LINK.sub(lambda m: m.group(1) + m.group(2) + url + m.group(3), text)
+    return MARKDOWN_LINK.sub(lambda m: m.group(1) + url + m.group(2), text)
+
+
+def rewrite_notebook(nb, url):
+    """Rewrite each markdown cell's links in place; return how many cells changed."""
+    changed = 0
+    for cell in nb["cells"]:
+        if cell.get("cell_type") != "markdown":
+            continue
+        before = source_text(cell)
+        after = absolute(before, url)
+        if after != before:
+            # Kept as a list of lines if it was one, as nbformat writes it.
+            cell["source"] = after.splitlines(keepends=True) if isinstance(cell.get("source"), list) else after
+            changed += 1
+    return changed
+
+
+def dumps(nb):
+    """As tools/stable-notebooks writes it: one-space indent, sorted keys."""
+    return json.dumps(nb, indent=1, sort_keys=True, ensure_ascii=False)
+
+
+def rewrite(path, url):
+    """Rewrite one notebook file; return whether its bytes changed."""
+    try:
+        before = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{path}: not UTF-8 ({e.reason})") from None
+    try:
+        nb = json.loads(before)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path}: not JSON ({e})") from None
+    if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+        raise ValueError(f"{path}: not a notebook (no cells list)")
+    if not rewrite_notebook(nb, url):
+        return False
+    path.write_text(dumps(nb), encoding="utf-8")
+    return True
+
+
+def site_url(key):
+    path = ROOT / "sites" / key / "site.yml"
+    if not path.is_file():
+        raise ValueError(f"{path} does not exist")
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    url = data.get("url") if isinstance(data, dict) else None
+    if not isinstance(url, str) or not re.match(r"https?://[^/\s]+/", url):
+        raise ValueError(f"{path}: url {url!r} is not a site's address (https://host/...)")
+    return url
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="tools/notebook-links", description=__doc__.split("\n\n")[0])
+    where = ap.add_mutually_exclusive_group(required=True)
+    where.add_argument("--site", help="read the address from sites/<SITE>/site.yml's url")
+    where.add_argument("--url", help="the site's address, such as https://python.quantecon.org/")
+    ap.add_argument("dirs", nargs="+", type=Path)
+    args = ap.parse_args(argv)
+    try:
+        url = site_url(args.site) if args.site else args.url
+    except ValueError as e:
+        print(f"notebook-links: {e}", file=sys.stderr)
+        return 2
+    if not re.match(r"https?://[^/\s]+/", url):
+        print(f"notebook-links: {url!r} is not a site's address (https://host/...)", file=sys.stderr)
+        return 2
+    url = url.rstrip("/") + "/"
+    read = changed = 0
+    for root in args.dirs:
+        if not root.is_dir():
+            print(f"notebook-links: {root} is not a directory", file=sys.stderr)
+            return 2
+        for path in sorted(root.rglob("*.ipynb")):
+            try:
+                changed += rewrite(path, url)
+            except ValueError as e:
+                print(f"::error::notebook-links: {e}", file=sys.stderr)
+                return 1
+            read += 1
+    print(f"notebook-links: {read} notebook(s) read, {changed} with links to the site's files written at {url}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
