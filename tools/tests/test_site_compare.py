@@ -301,6 +301,8 @@ def test_a_renumber_entry_applies_to_links_too(tmp_path):
                                  "  normalise: '\\d'\n  renumber: {2: 3, 4: 3}\n", "  normalise: '\\d'\n  renumber: {2: }\n",
                                  "  normalise: '\\d'\n  renumber: {'2': 3}\n", "  normalise: '\\d'\n  renumber: {2: [3]}\n",
                                  "  normalise: '\\d'\n  renumber: {true: 3}\n", "  normalise: '\\d'\n  renumber: {-1: 2}\n",
+                                 # a key with no value, not read as no renumbering
+                                 "  normalise: '\\d'\n  renumber:\n", "  normalise: '\\d'\n  renumber: null\n",
                                  "  normalise: '\\d'\n  renumber: {}\n"])
 def test_a_renumber_entry_needs_its_pattern_and_a_map(tmp_path, bad):
     expected = tmp_path / "expected.yml"

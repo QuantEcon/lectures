@@ -619,7 +619,9 @@ class Entry:
         self.lines = re.compile(raw["lines"]) if raw.get("lines") else None
         self.normalise = re.compile(raw["normalise"]) if raw.get("normalise") else None
         renumber = raw.get("renumber")
-        if renumber is not None and (
+        # A key that is there with no value (`renumber:` or null) is refused too,
+        # not read as no renumbering, which would set both numbers aside.
+        if "renumber" in raw and (
                 self.normalise is None or not isinstance(renumber, dict) or not renumber
                 or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0
                            for x in (*renumber, *renumber.values()))
