@@ -34,7 +34,8 @@ tools/stable-notebooks, whose cell ids then hash the rewritten source.
 left in a markdown cell (a form not listed above, such as ``../_static/``),
 or in a code cell (promote's rule 7 makes a QuantEcon address in code
 relative too, and a notebook reading one fails in Colab), is reported as a
-``::warning::`` naming the notebook and the reference. The build goes on.
+``::warning::`` naming the notebook and the reference, once for each kind of
+cell it is in. The build goes on.
 
 Usage
 -----
@@ -42,9 +43,12 @@ Usage
     python tools/notebook-links --url URL DIR [DIR ...]
 
 ``--site`` reads the address from ``sites/<KEY>/site.yml``'s ``url``;
-``--url`` gives it. Rewrites every ``*.ipynb`` under each DIR and prints how
-many it read and how many it changed. Exits 1 if a file is not a notebook,
-2 on a usage error (no such directory, no ``url``).
+``--url`` gives it. Either way one rule applies: spaces around it are
+dropped, a missing last slash is added, and it must then be an https
+address with a host. Rewrites every ``*.ipynb`` under each DIR and prints
+how many it read and how many it changed. Exits 1 if a file is not a
+notebook, 2 on a usage error (no such directory, no ``url``, an address
+that isn't https with a host).
 """
 
 import argparse
@@ -122,24 +126,44 @@ def rewrite(path, url):
     if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
         raise ValueError(f"{path}: not a notebook (no cells list)")
     changed = rewrite_notebook(nb, url)
-    for kind, ref in left_over(nb):
-        print(f"::warning::notebook-links: {path}: a relative link in a {kind} cell is left as it is, "
-              f"and won't reach the file in Colab or downloaded: {ref}")
+    for kind, ref in dict.fromkeys(left_over(nb)):
+        print(f"::warning::notebook-links: {path}: a relative _static/ reference in a {kind} cell is left as "
+              f"it is, and won't reach the file in Colab or a downloaded notebook: {ref}")
     if not changed:
         return False
     path.write_text(dumps(nb), encoding="utf-8")
     return True
 
 
+# The whole of it: https, a host, a path; no space, query or fragment, which
+# the file's path would land after.
+ADDRESS = re.compile(r"https://[^/\s?#]+/[^\s?#]*")
+
+
+def address(url, source):
+    """A site's address, by one rule for --url and site.yml alike: spaces
+    around it dropped, its last slash added, then https with a host."""
+    given = url
+    url = url.strip().rstrip("/") + "/"
+    if not ADDRESS.fullmatch(url):
+        raise ValueError(f"{source}: {given!r} is not a site's address (https://host/..., no query or fragment)")
+    return url
+
+
 def site_url(key):
     path = ROOT / "sites" / key / "site.yml"
     if not path.is_file():
         raise ValueError(f"{path} does not exist")
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (UnicodeDecodeError, yaml.YAMLError) as e:
+        raise ValueError(f"{path}: not readable as YAML ({type(e).__name__})") from None
     url = data.get("url") if isinstance(data, dict) else None
-    if not isinstance(url, str) or not re.match(r"https?://[^/\s]+/", url):
-        raise ValueError(f"{path}: url {url!r} is not a site's address (https://host/...)")
-    return url
+    if url is not None and not isinstance(url, str):
+        raise ValueError(f"{path}: url is not a string: {url!r}")
+    if not url or not url.strip():
+        raise ValueError(f"{path}: no url")
+    return address(url, path)
 
 
 def main(argv=None):
@@ -150,13 +174,9 @@ def main(argv=None):
     ap.add_argument("dirs", nargs="+", type=Path)
     args = ap.parse_args(argv)
     try:
-        url = site_url(args.site) if args.site else args.url
+        url = site_url(args.site) if args.site else address(args.url, "--url")
     except ValueError as e:
         print(f"notebook-links: {e}", file=sys.stderr)
-        return 2
-    url = url.rstrip("/") + "/"
-    if not re.match(r"https://[^/\s]+/\S*$", url):
-        print(f"notebook-links: {url!r} is not a site's address (https://host/...)", file=sys.stderr)
         return 2
     read = changed = 0
     for root in args.dirs:
