@@ -977,6 +977,25 @@ def test_the_shared_lists_site_pages_entry_covers_only_those_pages(tmp_path, nam
     assert (name, "source-link", cls) in classes(report), classes(report)
 
 
+@pytest.mark.parametrize("cand_path, present, defect", [
+    ("_static/_shared/x/fig.png", True, False),   # the pool's shared folder
+    ("_static/_shared/y/fig.png", True, True),    # another folder under it
+    ("_static/_shared/x/other.png", True, True),  # another file
+    ("_static/_shared/x/fig.png", False, True),   # a file the candidate lacks (targets)
+])
+def test_the_shared_lists_layout_entry_covers_the_shared_folder(tmp_path, cand_path, present, defect):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    site = "https://python.quantecon.org/"
+    ref, cand = two(tmp_path, raw_page(head=canon), raw_page(head=canon),
+                    notebooks={"page.ipynb": notebook(f"![fig]({site}_static/lecture_specific/x/fig.png)")})
+    (cand / "_notebooks" / "page.ipynb").write_text(notebook(f"![fig]({site}{cand_path})"), encoding="utf-8")
+    add_file(ref, "_static/lecture_specific/x/fig.png")
+    if present:
+        add_file(cand, cand_path)
+    res, report = run(ref, cand, tmp_path, "--expected", str(SHARED))
+    assert (res.returncode == 1) == defect, classes(report)
+
+
 # --- The PDF book (pdf) ---------------------------------------------------
 
 def make_pdf(path, pages, outline=(), title="Book"):
