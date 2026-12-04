@@ -1,0 +1,718 @@
+"""``tools/promote --switch`` for a series that owns lectures
+(QuantEcon/project-monorepo#104, the third pull request).
+
+The switch makes the pool the source of truth for a series' lectures: each
+entry canonical in it becomes ``canonical: pool`` with ``switched_at``, the
+files only pool lectures use become the pool's, a shared file canonical in
+it moves to the next series that holds the pool's version, and the series'
+rows leave every other record, so nothing needs its mirror again. It
+refuses, writing nothing and listing every reason, unless no canonical-map
+line or interim entry names the series (R2), the pool holds its copies at
+its pin, by content (R3), each shared file has another source at the pool's
+version (R4), and it feeds no bibliography (R5); R1, every mirror at its
+pin, is promote's own check. A re-run after the pin moved accepts the pin
+only if no switched lecture changed since, or with ``--accept-pin``."""
+
+import hashlib
+import shutil
+from datetime import datetime, timezone
+
+import yaml
+
+from conftest import lecture_text
+
+GPU_V1 = "```{admonition} GPU\nThis lecture runs on a GPU.\n```\n"
+GPU_V2 = "```{admonition} GPU\nThis lecture runs on a GPU (v2).\n```\n"
+VENN = "_static/lecture_specific/pandas_panel/venn_diag.png"
+COMMON = "_static/lecture_specific/common/fig.png"
+OWN = "_static/lecture_specific/names/global.png"
+SHARED_GPU = "_static/_shared/_admonition/gpu.md"
+POOL_VENN = "_static/pandas_panel/venn_diag.png"
+POOL_OWN = "_static/names/global.png"
+SHARED_COMMON = "_static/_shared/common/fig.png"
+REFRESH_NOTE = (
+    "The refresh: merge the refresh pull request the drift-check opens (or run `tools/promote --refresh` (CI adds "
+    "`--exclude $PROMOTE_EXCLUDE`, from .github/workflows/drift-check.yml) after `tools/sync`), then run "
+    "`tools/promote --switch programming` again on that main."
+)
+
+
+def today():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def gpu_lecture(title):
+    return lecture_text(title) + "\n```{include} _admonition/gpu.md\n```\n"
+
+
+def files(repo):
+    """The bytes of every file under sync/ and lectures/."""
+    return {
+        p.relative_to(repo.root).as_posix(): p.read_bytes()
+        for folder in ("sync", "lectures")
+        for p in sorted((repo.root / folder).rglob("*"))
+        if p.is_file()
+    }
+
+
+def pool_files(repo):
+    return {k: v for k, v in files(repo).items() if k.startswith("lectures/")}
+
+
+def names_series(repo, series):
+    """Every ledger record that names ``series`` (a cut-over series has none)."""
+    found = []
+    for key, entry in repo.ledger().items():
+        if key == "assets":
+            for dest, meta in entry.items():
+                found += [dest for i in meta.get("sources") or [] if i.get("series") == series]
+                found += [dest] if meta.get("canonical") == series else []
+            continue
+        found += [key] if entry.get("canonical") == series else []
+        for field in ("sources", "divergent", "superseded"):
+            found += [key for i in entry.get(field) or [] if i.get("series") == series]
+        found += [key for s in entry.get("promoted_at") or {} if s == series]
+    return found
+
+
+def assets(repo):
+    return repo.ledger().get("assets") or {}
+
+
+def estate(make_repo):
+    """October's fixture, rebuilt and extended (C1-7). programming owns numba
+    (it includes the GPU admonition, which intermediate's mccall_model and
+    jax's kesten include too), pandas_panel (intermediate holds the same
+    lecture and its figure), autodiff (jax holds the same lecture) and names
+    (its own figure, and one it shares with intro's lake). dp, a consumer,
+    republishes numba and mccall_model. Every toc is watched, and the
+    drift-check is clean."""
+    repo = make_repo(["intro", "programming", "intermediate", "dp", "jax"], consumers=("dp",))
+    for s in ("programming", "intermediate", "jax"):
+        repo.mirror_file(s, "_admonition/gpu.md", GPU_V1)
+    for s in ("programming", "dp"):
+        repo.lecture(s, "numba", gpu_lecture("Numba"))
+    for s in ("programming", "intermediate"):
+        repo.mirror_file(s, VENN, b"venn diagram")
+        repo.lecture(s, "pandas_panel", lecture_text("Pandas panel", refs=[VENN]))
+    for s in ("programming", "jax"):
+        repo.lecture(s, "autodiff", lecture_text("Autodiff"))
+    for s in ("intro", "programming"):
+        repo.mirror_file(s, COMMON, b"a figure two series share")
+    repo.mirror_file("programming", OWN, b"names' own figure")
+    repo.lecture("programming", "names", lecture_text("Names", refs=[OWN, COMMON]))
+    repo.lecture("intro", "lake", lecture_text("Lake", refs=[COMMON]))
+    for s in ("intermediate", "dp"):
+        repo.lecture(s, "mccall_model", gpu_lecture("McCall"))
+    repo.lecture("jax", "kesten", gpu_lecture("Kesten"))
+    repo.toc("intro", ["lake"])
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names"])
+    repo.toc("intermediate", ["mccall_model", "pandas_panel"])
+    repo.toc("jax", ["kesten", "autodiff"])
+    repo.toc("dp", ["numba", "mccall_model"])
+    return repo
+
+
+def promoted(repo):
+    for series in ("intro", "programming", "intermediate", "jax", "dp"):
+        res = repo.promote("--toc", series)
+        assert res.returncode == 0, res.stdout + res.stderr
+    assert repo.drift_check("--accept-toc", *repo.order).returncode == 0
+    res = repo.drift_check()
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert assets(repo)[SHARED_GPU]["canonical"] == "programming"
+    assert assets(repo)[SHARED_COMMON]["canonical"] == "intro"
+    return repo
+
+
+def published(repo, upstreams, env):
+    """Each series' mirror committed to its upstream, the pins there, and
+    the mirrors rebuilt by tools/sync, as CI's sync leaves them."""
+    pins = {}
+    for series in repo.order:
+        root = repo.root / "mirror" / series / "lectures"
+        pins[series] = upstreams.commit(series, {
+            f"lectures/{p.relative_to(root).as_posix()}": p.read_text(encoding="utf-8")
+            for p in sorted(root.rglob("*")) if p.is_file()
+        })
+    repo.write_state(pins)
+    res = repo.sync(env=env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return repo
+
+
+# --------------------------------------------------------------------------- #
+# The switch                                                                  #
+# --------------------------------------------------------------------------- #
+def test_switch_frees_the_series_mirror(make_repo, upstreams, fake_uv):
+    # C1-7: after the switch no record names programming, and nothing needs
+    # its mirror: the drift-check (with and without --reconstruct), the
+    # refresh and pool-check all run clean with it deleted.
+    env = {**upstreams.env, **fake_uv[0]}
+    repo = promoted(published(estate(make_repo), upstreams, env))
+    assert repo.promote("--switch", "dp").returncode == 0  # dp cuts over first, as planned
+    pin = repo.pin("programming")
+    copies = {slug: (repo.root / "mirror" / "programming" / "lectures" / f"{slug}.md").read_bytes()
+              for slug in ("numba", "pandas_panel", "autodiff", "names")}
+    manifest = (repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8")
+    before = files(repo)
+    said = (f"programming: 4 lectures and 2 files now the pool's, 1 file's canonical moved, toc watch removed, cut "
+            f"over at {pin} ({today()}); no file in lectures/ changed")
+    listed = [
+        "[autodiff] switched: canonical programming -> pool",
+        "[names] switched: canonical programming -> pool",
+        "[numba] switched: canonical programming -> pool",
+        "[pandas_panel] switched: canonical programming -> pool",
+        f"[{POOL_OWN}] switched: canonical programming -> pool, only pool lectures use it",
+        f"[{POOL_VENN}] switched: canonical programming -> pool, only pool lectures use it",
+        f"[{SHARED_GPU}] canonical moved: programming -> intermediate (still used by kesten, mccall_model)",
+        "[autodiff] watched: jax's copy stays recorded",
+        "[pandas_panel] watched: intermediate's copy stays recorded",
+        f"[{POOL_VENN}] watched: intermediate's copy stays recorded",
+    ]
+
+    res = repo.promote("--switch", "programming", "--dry-run")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines() == listed + [said + " (dry run: nothing written)"]
+    assert files(repo) == before
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.splitlines() == listed + [said]
+    # The mark: one line at the end of the stanza.
+    assert (repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8") == manifest.replace(
+        "    repo: test/programming\n", f"    repo: test/programming\n    cutover: {{date: '{today()}', pin: {pin}}}\n")
+    # Each lecture is the pool's, its other series' copies watched.
+    for slug, watched in (("numba", []), ("pandas_panel", ["intermediate"]), ("autodiff", ["jax"]), ("names", [])):
+        entry = repo.entry(slug)
+        assert entry["canonical"] == "pool"
+        assert entry["switched_at"] == {
+            "series": "programming", "pin": pin, "date": today(),
+            "digest": sha256(copies[slug]), "pool": sha256(repo.pool(f"{slug}.md").read_bytes()),
+        }
+        assert [i["series"] for i in entry["sources"]] == watched
+        assert sorted(entry["promoted_at"]) == watched
+    assert [i["series"] for i in repo.entry("numba").get("superseded") or []] == []  # dp's went at dp's switch
+    # Each file: the pool's when only pool lectures use it; the next series'
+    # at the pool's version when another series' lecture still does.
+    recorded = assets(repo)
+    assert recorded[POOL_VENN]["canonical"] == "pool" and recorded[POOL_OWN]["canonical"] == "pool"
+    assert recorded[POOL_VENN]["switched_at"] == {"series": "programming", "pin": pin, "date": today()}
+    assert [i["series"] for i in recorded[POOL_VENN]["sources"]] == ["intermediate"]
+    assert recorded[POOL_OWN]["sources"] == []
+    assert recorded[SHARED_GPU] == {
+        "canonical": "intermediate", "digest": sha256(GPU_V1.encode()),
+        "sources": [{"series": "intermediate", "path": "_admonition/gpu.md"}, {"series": "jax", "path": "_admonition/gpu.md"}],
+    }
+    assert recorded[SHARED_COMMON]["canonical"] == "intro"
+    assert [i["series"] for i in recorded[SHARED_COMMON]["sources"]] == ["intro"]
+    assert names_series(repo, "programming") == []
+    assert "programming" not in yaml.safe_load((repo.root / "sync" / "toc.yml").read_text(encoding="utf-8"))
+    assert pool_files(repo) == {k: v for k, v in before.items() if k.startswith("lectures/")}
+
+    # Idempotent.
+    after = files(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"programming: already cut over at {pin} ({today()}), at its pin; no file in lectures/ "
+                          "changed\n")
+    assert files(repo) == after
+
+    # Nothing needs programming's mirror any more.
+    shutil.rmtree(repo.root / "mirror" / "programming")
+    res = repo.drift_check()
+    assert res.returncode == 0, res.stdout + res.stderr
+    res = repo.run("drift-check", "--reconstruct", env=env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "reconstructing mirror/ for: jax intro intermediate\n" in res.stdout
+    assert not (repo.root / "mirror" / "programming").exists()
+    res = repo.promote("--refresh")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "nothing to refresh" in res.stdout
+    assert repo.pool_check().returncode == 0
+    assert files(repo) == after
+
+    # C1-6: a coordinated edit to the shared include, made in the series
+    # still synced, reaches the pool's lecture too; nothing names programming.
+    for series in ("intermediate", "jax"):
+        repo.mirror_file(series, "_admonition/gpu.md", GPU_V2)
+        repo.move_pin(series)
+    res = repo.promote("--refresh")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert repo.pool(SHARED_GPU).read_text(encoding="utf-8") == GPU_V2
+    assert repo.pool("numba.md").read_bytes() == after["lectures/numba.md"]
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+
+def test_switch_writes_what_hand_switch_writes(make_repo):
+    # The pool regime's tests (test_pool_regime.py) build their records with
+    # ScratchRepo.hand_switch: they are the records the switch writes.
+    by_hand = promoted(estate(make_repo))
+    by_tool = promoted(estate(make_repo))
+    by_hand.hand_switch("programming", date=today())
+
+    res = by_tool.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert by_tool.ledger() == by_hand.ledger()
+    for rel in ("sync/manifest.yml", "lectures/numba.md", f"lectures/{SHARED_GPU}"):
+        assert (by_tool.root / rel).read_text(encoding="utf-8") == (by_hand.root / rel).read_text(encoding="utf-8")
+    toc = [yaml.safe_load((r.root / "sync" / "toc.yml").read_text(encoding="utf-8")) for r in (by_tool, by_hand)]
+    assert {k: v["sha"] for k, v in toc[0].items()} == {k: v["sha"] for k, v in toc[1].items()}
+    assert "programming" not in toc[0]
+
+
+def test_switch_after_the_switch_promote_retire_and_toc(make_repo):
+    # What the pool regime does with a lecture the switch made the pool's.
+    repo = promoted(estate(make_repo))
+    assert repo.promote("--switch", "programming").returncode == 0
+    site = repo.root / "sites" / "programming"
+    site.mkdir(parents=True)
+    (site / "_toc.yml").write_text("format: jb-book\nroot: intro\nchapters:\n- file: pandas_panel\n- file: numba\n",
+                                   encoding="utf-8")
+    before = files(repo)
+
+    res = repo.promote("pandas_panel")
+    assert res.returncode == 1
+    assert (f"[pandas_panel] FAILED: lectures/pandas_panel.md is canonical in the pool (switched from programming on "
+            f"{today()}): promotion would overwrite it") in res.stderr
+    res = repo.promote("--toc", "intermediate")
+    assert res.returncode == 0, res.stderr
+    assert (f"[pandas_panel] SKIP: canonical in the pool (switched from programming on {today()}); intermediate's "
+            "copy is recorded as a watched copy") in res.stdout
+    res = repo.promote("--retire", "pandas_panel")
+    assert res.returncode == 1
+    assert "sites/programming/_toc.yml still lists it" in res.stderr
+    assert files(repo) == before
+
+    (site / "_toc.yml").write_text("format: jb-book\nroot: intro\nchapters:\n- file: numba\n", encoding="utf-8")
+    res = repo.promote("--retire", "pandas_panel")
+    assert res.returncode == 0, res.stderr
+    assert "lectures/pandas_panel.md" not in repo.ledger()
+    assert not repo.pool("pandas_panel.md").exists() and not repo.pool(POOL_VENN).exists()
+    assert POOL_VENN not in assets(repo)
+    assert repo.drift_check().returncode == 1  # intermediate's toc lists a lecture the pool no longer holds
+    shutil.rmtree(site)  # not a whole site: pool-check reads the pool alone
+    assert repo.pool_check().returncode == 0
+
+
+# --------------------------------------------------------------------------- #
+# What it refuses                                                             #
+# --------------------------------------------------------------------------- #
+def test_switch_refuses_an_entry_behind_its_pin(make_repo):
+    # C1-9 and R3: the pool must hold programming's copies at its pin. A
+    # mirror behind its pin is promote's own refusal (R1); a lecture or a
+    # file changed upstream that the pool has not taken is the switch's.
+    repo = promoted(estate(make_repo))
+    old = repo.pin("programming")
+    repo.lecture("programming", "numba", gpu_lecture("Numba, revised"))
+    repo.mirror_file("programming", OWN, b"names' own figure, redrawn")
+    repo.move_pin("programming", mirror=False)
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert (f"error: mirror/programming is at {old[:7]}, its pin is {repo.pin('programming')[:7]}.\n"
+            "       Run `tools/sync programming`, then this command again") in res.stderr
+    assert files(repo) == before
+
+    repo.write_mirror_pin("programming", repo.pin("programming"))  # tools/sync rebuilt it
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        f"       [lectures/numba.md] programming's copy at its pin {repo.pin('programming')[:7]} is not the one the "
+        f"pool took (at {old[:7]}): the pool must take it first, by the refresh\n"
+        f"       [lectures/{POOL_OWN}] programming's copy, lectures/{OWN}, changed upstream and the pool has not "
+        "taken the change yet: the pool must take it first, by the refresh\n"
+        f"       {REFRESH_NOTE}\n"
+    )
+    assert files(repo) == before
+
+    assert repo.promote("--refresh").returncode == 0
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert repo.entry("numba")["switched_at"]["pin"] == repo.pin("programming")
+
+
+def test_switch_refuses_a_lecture_gone_upstream(make_repo):
+    # A lecture programming removed or renamed upstream has no copy for the
+    # pool to have been taken from: it is retired or re-homed first.
+    repo = promoted(estate(make_repo))
+    (repo.root / "mirror" / "programming" / "lectures" / "autodiff.md").unlink()
+    repo.move_pin("programming")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert ("       [lectures/autodiff.md] programming's copy, lectures/autodiff.md, is gone upstream (removed or "
+            "renamed): retire it or re-home it first. If it was removed or renamed, `tools/promote --toc "
+            "programming` retires it") in res.stderr
+    assert repo.entry("autodiff")["canonical"] == "programming"
+
+
+def test_a_file_record_no_lecture_uses_becomes_the_pools(make_repo):
+    # A file canonical in programming that no lecture uses (a record a hand
+    # edit left) becomes the pool's like the rest, so no record names
+    # programming once it is cut over; the pool never deletes its bytes.
+    repo = promoted(estate(make_repo))
+    repo.pool("_static/names/old.png").write_bytes(b"an old figure")
+    repo.mirror_file("programming", "_static/lecture_specific/names/old.png", b"an old figure")
+    ledger = repo.ledger()
+    ledger["assets"]["_static/names/old.png"] = {
+        "canonical": "programming", "digest": sha256(b"an old figure"),
+        "sources": [{"series": "programming", "path": "_static/lecture_specific/names/old.png"}],
+    }
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert "[_static/names/old.png] switched: canonical programming -> pool, no lecture uses it" in res.stdout
+    assert assets(repo)["_static/names/old.png"] == {
+        "canonical": "pool", "switched_at": {"series": "programming", "pin": repo.pin("programming"), "date": today()},
+        "digest": sha256(b"an old figure"), "sources": [],
+    }
+    assert names_series(repo, "programming") == []
+
+
+def test_a_pin_move_that_changes_no_lecture_does_not_block_the_switch(make_repo):
+    # A checklist commit after the series' last release moves its pin and
+    # changes no lecture: the drift-check finds nothing, so no refresh runs,
+    # and the entries' promoted_at pins lag. The switch checks content.
+    repo = promoted(estate(make_repo))
+    old = repo.pin("programming")
+    repo.move_pin("programming")
+    assert repo.drift_check().returncode == 0
+    assert repo.entry("numba")["promoted_at"]["programming"] == old
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    pin = repo.pin("programming")
+    assert repo.entry("numba")["switched_at"]["pin"] == pin
+    assert f"cutover: {{date: '{today()}', pin: {pin}}}" in (repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8")
+
+
+def test_switch_refuses_a_hand_edited_pool_file(make_repo):
+    # C1-10: a pool edit to a lecture or a file the series owns would become
+    # the pool's text unseen. Every reason is listed at once.
+    repo = promoted(estate(make_repo))
+    numba = repo.pool("numba.md").read_bytes()
+    repo.pool("numba.md").write_bytes(numba + b"\nA fix made in the pool.\n")
+    repo.pool(POOL_OWN).write_bytes(b"redrawn in the pool")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [lectures/numba.md] the pool file is not programming's copy with its recorded rewrites: it was edited "
+        "in the pool (the drift-check's `pool-edited`), and the switch would make the edit the pool's text unseen: "
+        "revert it, or make the change in programming and let the refresh bring it\n"
+        f"       [lectures/{POOL_OWN}] the pool file is not its recorded version: it was edited in the pool (the "
+        "drift-check's `asset-edited`), and the switch would make the edit the pool's unseen: revert it\n"
+    )
+    assert files(repo) == before
+
+    repo.pool("numba.md").write_bytes(numba)
+    repo.pool(POOL_OWN).write_bytes(b"names' own figure")
+    assert repo.promote("--switch", "programming").returncode == 0
+
+
+def test_switch_refuses_while_the_canonical_map_names_the_series(make_repo):
+    # R2 (C1-7, C1-11): a collision the map settles in programming's favour
+    # is settled upstream first; both the line and the interim entry are named.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "mccall_model", lecture_text("A different McCall"))
+    repo.write_canonical_map({"mccall_model": "programming"})
+    assert repo.promote("mccall_model").returncode == 0
+    assert repo.entry("mccall_model")["interim"] is True
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert ("       [sync/canonical.yml] names programming for mccall_model: settle the collision it settles upstream "
+            "(a rename or a merge) and delete the line first, since after the switch no series' copy competes for "
+            "the name\n") in res.stderr
+    assert ("       [lectures/mccall_model.md] is interim: canonical in programming over differing copies "
+            "(intermediate) by sync/canonical.yml; settle the collision upstream first\n") in res.stderr
+    assert files(repo) == before
+
+
+def test_a_shared_file_moves_to_the_next_series_at_the_pools_version(make_repo):
+    # R4 (C1-7): the GPU include, canonical in programming and still used by
+    # intermediate's and jax's lectures, needs another source at the pool's
+    # version once programming is no longer read.
+    repo = promoted(estate(make_repo))
+    for series in ("programming", "jax"):  # intermediate's copy falls behind
+        repo.mirror_file(series, "_admonition/gpu.md", GPU_V2)
+        repo.move_pin(series)
+    assert repo.promote("--refresh").returncode == 0
+    gpu = assets(repo)[SHARED_GPU]
+    assert gpu["canonical"] == "programming" and "stale_since" in gpu["sources"][1]
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert f"[{SHARED_GPU}] canonical moved: programming -> jax (still used by kesten, mccall_model)" in res.stdout
+    gpu = assets(repo)[SHARED_GPU]
+    assert gpu["canonical"] == "jax"
+    assert [i["series"] for i in gpu["sources"]] == ["intermediate", "jax"]
+    assert gpu["sources"][1] == {"series": "jax", "path": "_admonition/gpu.md"}
+    assert repo.drift_check().returncode == 0
+
+
+def test_switch_refuses_a_shared_file_no_other_series_holds_at_the_pools_version(make_repo):
+    repo = promoted(estate(make_repo))
+    repo.mirror_file("programming", "_admonition/gpu.md", GPU_V2)  # programming leads; the others fall behind
+    repo.move_pin("programming")
+    assert repo.promote("--refresh").returncode == 0
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert (f"       [lectures/{SHARED_GPU}] is canonical in programming and still used by kesten, mccall_model from "
+            "other series, and no other series it is recorded in holds the pool's version (intermediate's copy is "
+            "not the pool's version; jax's copy is not the pool's version): bring a copy up to the pool's version "
+            "upstream, so the file has a source once programming is no longer read\n") in res.stderr
+    assert files(repo) == before
+
+    # A series this run leaves out is never taken: its copy was not read.
+    repo.mirror_file("jax", "_admonition/gpu.md", GPU_V2)
+    repo.move_pin("jax")
+    res = repo.promote("--switch", "programming", "--exclude", "jax")
+    assert res.returncode == 1
+    assert "(intermediate's copy is not the pool's version; jax's copy is not read in this run)" in res.stderr
+    assert repo.promote("--switch", "programming").returncode == 0
+    assert assets(repo)[SHARED_GPU]["canonical"] == "jax"
+
+
+def test_switch_lists_what_it_leaves_guarded(make_repo):
+    # C1-11: programming's copies of lectures canonical elsewhere are no longer
+    # recorded, each listed, with a word when the copy had changed (the
+    # drift-check's `diverged`, which nothing reports once the row is gone).
+    repo = promoted(estate(make_repo))
+    for series in ("intro", "programming"):
+        repo.lecture(series, "solow", lecture_text("Solow"))
+    repo.lecture("programming", "lake", lecture_text("Lake", refs=[COMMON]))
+    assert repo.promote("lake", "solow").returncode == 0
+    assert [i["series"] for i in repo.entry("lake")["sources"]] == ["intro", "programming"]
+    assert repo.entry("solow")["canonical"] == "intro"
+    repo.lecture("programming", "solow", lecture_text("Solow, edited in programming"))
+    repo.move_pin("programming")
+    assert "[diverged] lectures/solow.md" in repo.drift_check().stdout
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert ("[lake] programming's copy of lake is no longer recorded (sources); lake stays canonical in intro\n"
+            in res.stdout)
+    assert ("[solow] programming's copy of solow is no longer recorded (sources); solow stays canonical in intro "
+            "(programming's copy had changed since it was recorded)\n") in res.stdout
+    assert "2 rows on other series' lectures removed" in res.stdout
+    for slug in ("lake", "solow"):
+        assert [i["series"] for i in repo.entry(slug)["sources"]] == ["intro"]
+        assert sorted(repo.entry(slug)["promoted_at"]) == ["intro"]
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+
+def test_switch_drops_a_divergent_copy_and_the_interim_mark(make_repo):
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "kesten", lecture_text("A different Kesten"))
+    repo.write_canonical_map({"kesten": "jax"})
+    assert repo.promote("kesten").returncode == 0
+    assert repo.entry("kesten")["interim"] is True
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert ("[kesten] programming's copy of kesten is no longer recorded (divergent); kesten stays canonical in "
+            "jax") in res.stdout
+    entry = repo.entry("kesten")
+    assert "divergent" not in entry and "interim" not in entry
+    res = repo.promote("kesten")  # the map's line now settles nothing
+    assert "the map entry settles nothing and can be removed" in res.stdout
+
+
+def test_switch_refuses_a_bibliography_source(make_repo):
+    # R5 (K4): the merged bibliography is still generated from the files of
+    # the series sync/bib.yml lists; a home for a cut-over series' own comes
+    # first (QuantEcon/project-monorepo#163). Another series listed is no bar.
+    repo = promoted(estate(make_repo))
+    repo.bib_rulings(["intro", "programming"])
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [sync/bib.yml] lists programming as a source of the merged bibliography, which is still generated "
+        "from the series' own files: once programming is cut over its file would be frozen in its mirror while its "
+        "authors cite new keys in the pool. A home for a cut-over series' bibliography "
+        "(QuantEcon/project-monorepo#163) lands first, and its cutover check with it\n"
+    )
+    assert files(repo) == before
+    repo.bib_rulings(["intro"])
+    assert repo.promote("--switch", "programming").returncode == 0
+
+
+# --------------------------------------------------------------------------- #
+# The re-run                                                                  #
+# --------------------------------------------------------------------------- #
+def test_pin_moves_between_switch_and_merge(make_repo):
+    # C3-1: a sync re-pins programming between the cutover pull request's
+    # last regeneration and its merge. The drift-check's issue asks for the
+    # re-run, which accepts a pin under which no switched lecture changed,
+    # and refuses one under which one did, unless --accept-pin.
+    repo = promoted(estate(make_repo))
+    assert repo.promote("--switch", "programming").returncode == 0
+    pin, when = repo.pin("programming"), today()
+    ledger = repo.ledger_path.read_bytes()
+    repo.move_pin("programming")  # a checklist commit: no lecture changed
+    moved = repo.pin("programming")
+    res = repo.drift_check()
+    assert res.returncode == 1 and "[cutover-pin]" in res.stdout
+
+    before = files(repo)
+    res = repo.promote("--switch", "programming", "--dry-run")
+    assert res.returncode == 0 and files(repo) == before
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert (f"programming: cut over at {pin} ({when}); its pin moved to {moved} after the switch, accepted on "
+            f"{today()} (no switched lecture changed; the mark's pin, the page-history boundary, is unchanged); no "
+            "file in lectures/ changed") in res.stdout
+    assert f"check that the accepted pin {moved} comes after the mark's pin {pin}" in res.stdout
+    marks = yaml.safe_load((repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
+    assert marks["programming"]["cutover"] == {"date": when, "pin": pin, "accepted": {"pin": moved, "date": today()}}
+    assert repo.ledger_path.read_bytes() == ledger  # switched_at never moves
+    assert repo.drift_check().returncode == 0
+
+    # Again, and this time a switched lecture changed: refused, and listed.
+    repo.lecture("programming", "numba", gpu_lecture("Numba, revised after the switch"))
+    repo.move_pin("programming", n=3)
+    later = repo.pin("programming")
+    before = files(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr == (
+        f"error: programming's pin moved after its switch, from {moved} to {later}, and 1 switched lecture changed "
+        "in programming since: the pool does not have that change. Nothing was written.\n"
+        f"       [lectures/numba.md] programming's copy changed since the switch at {pin[:7]}\n"
+        f"       Port each change into the pool by pull request (`git diff {moved[:12]} {later[:12]} -- lectures/` in "
+        "programming's repository shows them), or decide to drop it; then run `tools/promote --switch programming "
+        f"--accept-pin`, which records {later} as `accepted`. The mark's pin, the page-history boundary, never "
+        "changes.\n"
+    )
+    assert files(repo) == before
+
+    res = repo.promote("--switch", "programming", "--accept-pin")
+    assert res.returncode == 0, res.stderr
+    assert ("accepted on " + today() + " (1 switched lecture changed since, which --accept-pin says was ported into "
+            "the pool or dropped: numba; the mark's pin, the page-history boundary, is unchanged)") in res.stdout
+    marks = yaml.safe_load((repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
+    assert marks["programming"]["cutover"] == {"date": when, "pin": pin, "accepted": {"pin": later, "date": today()}}
+    assert repo.ledger_path.read_bytes() == ledger
+
+    # Back at the mark's own pin, the accepted pin goes.
+    repo.write_state({**{k: repo.pin(k) for k in repo.order}, "programming": pin})
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    marks = yaml.safe_load((repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
+    assert marks["programming"]["cutover"] == {"date": when, "pin": pin}
+
+
+def test_a_hand_written_mark_completes_the_switch(make_repo):
+    # A stanza the switch cannot edit: it writes nothing and prints the line;
+    # written by hand, at the pin, the re-run completes the switch and leaves
+    # the line as it is. A mistyped pin is refused, as for a consumer.
+    repo = promoted(estate(make_repo))
+    path = repo.root / "sync" / "manifest.yml"
+    plain = path.read_text(encoding="utf-8")
+    stanza = "  programming:\n    repo: test/programming\n"
+    path.write_text(plain.replace(stanza, "  programming: {repo: test/programming}\n"), encoding="utf-8")
+    pin = repo.pin("programming")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert "error: cannot write programming's mark into sync/manifest.yml: no line `programming:` on its own" in res.stderr
+    assert f"         cutover: {{date: '{today()}', pin: {pin}}}\n" in res.stderr
+    assert files(repo) == before
+
+    typo = pin[:-1] + ("0" if pin[-1] != "0" else "1")
+    block = stanza + f"    cutover:\n      date: '2026-12-10'\n      pin: {typo}\n"
+    path.write_text(plain.replace(stanza, block), encoding="utf-8")
+    before = files(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert (f"error: programming's `cutover:` mark in sync/manifest.yml names pin {typo}, but programming's pin in "
+            f"sync/state.yml is {pin}, and programming's records are still there (4 lectures canonical in "
+            "programming, 4 files' records naming programming in sync/ledger.yml and its toc watch in "
+            "sync/toc.yml), which the switch hands to the pool or removes before it writes a mark") in res.stderr
+    assert "Revert its merge commit" in res.stderr
+    assert files(repo) == before
+
+    path.write_text(plain.replace(stanza, block.replace(typo, pin)), encoding="utf-8")
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert f"cut over at {pin} (2026-12-10), the mark written by hand; no file in lectures/ changed" in res.stdout
+    assert path.read_text(encoding="utf-8") == plain.replace(stanza, block.replace(typo, pin))
+    assert repo.entry("numba")["canonical"] == "pool"
+    assert repo.drift_check().returncode == 0
+
+
+def test_records_back_beside_switched_lectures_are_refused(make_repo):
+    # A pull request from before the cutover, merged after it, brings
+    # programming's records back: switching them again would make whatever
+    # text it brought the pool's. A switched ledger without its mark would
+    # move the boundary. Both are refused, naming the remedy.
+    repo = promoted(estate(make_repo))
+    stale = repo.ledger_path.read_bytes()
+    manifest = (repo.root / "sync" / "manifest.yml").read_bytes()
+    assert repo.promote("--switch", "programming").returncode == 0
+    switched = repo.ledger_path.read_bytes()
+    restored = yaml.safe_load(switched)
+    restored["lectures/numba.md"] = yaml.safe_load(stale)["lectures/numba.md"]  # the stale pull request's
+    repo.ledger_path.write_text(yaml.safe_dump(restored, sort_keys=False), encoding="utf-8")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert ("error: programming is cut over (`cutover:` in sync/manifest.yml), and 3 lectures switched from it are "
+            "the pool's, but programming's records are back (1 lecture canonical in programming in sync/ledger.yml)"
+            ) in res.stderr
+    assert "Revert its merge commit" in res.stderr
+    assert files(repo) == before
+
+    repo.ledger_path.write_bytes(switched)
+    (repo.root / "sync" / "manifest.yml").write_bytes(manifest)  # the mark lost
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert ("error: 4 lectures were switched from programming (`switched_at`), but programming has no `cutover:` "
+            "mark in sync/manifest.yml: restore programming's `cutover:` line in sync/manifest.yml (git history has "
+            "it), then run this again") in res.stderr
+
+
+def test_accept_pin_goes_with_a_re_run(make_repo):
+    repo = promoted(estate(make_repo))
+    assert repo.promote("--refresh", "--accept-pin").returncode == 2
+    assert repo.promote("--switch", "dp", "--accept-pin").returncode == 2
+    res = repo.promote("--switch", "programming", "--accept-pin")
+    assert res.returncode == 1
+    assert ("error: --accept-pin is for a re-run of the switch, after programming's pin moved; programming has not "
+            "been switched yet. Nothing was written.") in res.stderr
