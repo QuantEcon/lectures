@@ -1267,3 +1267,32 @@ def test_only_the_newest_release_is_judged_with_no_tag(tool, scratch, tmp_path, 
     monkeypatch.setattr(tool, "gh_api", FakeGitHub(tool, releases=[(repo, r) for r in rels]))
     rc, _ = run_release(tool, tmp_path, "--site", "programming")
     assert rc == 1
+
+
+def test_a_conda_build_string_is_read_and_an_unread_entry_is_listed(tool):
+    env = """dependencies:
+  - python=3.13.*
+  - numpy=1.26=py312_0
+  - scipy>=1.11
+  - scikit-learn 1.5 py312_0
+  - pip
+  - pip:
+    - quantecon==0.13.1
+    - -e .
+    - git+https://github.com/QuantEcon/QuantEcon.py
+"""
+    freeze = tool.read_freeze("numpy==2.0.1\nscipy==1.16.0\nquantecon==0.13.1\n")
+    rows = tool.env_rows(tool.conda_declared(env, "environment.yml"), freeze, python="3.13.14")
+    got = {r[1]: (r[3], r[4]) for r in rows}
+
+    assert got == {
+        "python=3.13.*": ("3.13.14", "match"),
+        "numpy=1.26=py312_0": ("2.0.1", "differs"),
+        "scipy>=1.11": ("1.16.0", "range"),
+        "scikit-learn 1.5 py312_0": (None, "unparsed"),
+        "quantecon==0.13.1": ("0.13.1", "match"),
+        "-e .": (None, "unparsed"),
+        "git+https://github.com/QuantEcon/QuantEcon.py": (None, "unparsed"),
+    }
+    md = tool.env_markdown(rows, {"release": {"tag": "t", "commit": "8" * 40}}, ["environment.yml"], 3)
+    assert "| `scikit-learn 1.5 py312_0` (environment.yml) | none | a form this does not read: compare it by hand |" in md
