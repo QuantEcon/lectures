@@ -429,6 +429,29 @@ def git_here(args):
     return proc.returncode, proc.stdout
 
 
+class GitFailed(Exception):
+    """A git command the boundary needs failed: the message names it."""
+
+
+def git_read(args):
+    """``git`` in this repository: its stdout, or ``GitFailed`` naming the
+    command and git's own error."""
+    proc = subprocess.run(["git", "-C", str(REPO_ROOT), *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        said = proc.stderr.strip().splitlines()
+        raise GitFailed(f"`git {' '.join(args)}` failed: " + (said[-1] if said else f"exit {proc.returncode}"))
+    return proc.stdout
+
+
+# The commits on HEAD's first-parent line whose diff against their first
+# parent adds or removes a line holding the pin. A merge is diffed against
+# its first parent, so a mark merged from a branch is found at the merge
+# commit, the one on main. git before 2.31 has no --diff-merges, and there
+# -m with --first-parent does the same. --no-patch: only the commits are
+# wanted, and a recent git prints a merge's patch with --diff-merges.
+FIRST_PARENT_LOGS = (["--first-parent", "--diff-merges=first-parent"], ["--first-parent", "-m"])
+
+
 def utc_time(epoch: str) -> str:
     return datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -439,13 +462,18 @@ def boundary(key: str) -> int:
 
     The series side is the mark's ``pin``: the commit the pool was taken at,
     written once by the switch and never changed. The monorepo side is the
-    most recent commit that added that pin to ``sync/manifest.yml``: git's
-    ``-S`` finds the commits that change how often the 40 hex digits occur
-    there, and the first, newest first, in which the count rose is the one
-    that added the mark. So an ``accepted`` field added later, a comment
-    edit or another series' mark never moves it, and after a revert and a
-    re-apply the re-apply wins. It needs the full history: a shallow clone's
-    oldest commit would seem to add everything.
+    most recent commit on HEAD's first-parent line (on main, the cutover
+    pull request's merge commit) at which the series' own ``cutover.pin``,
+    read by parsing ``sync/manifest.yml``, became the mark's pin: git's
+    ``-G`` finds the commits whose diff against their first parent touches
+    a line holding the pin, and the first, newest first, at which the
+    series' mark has that pin and its first parent's does not is the one.
+    So an ``accepted`` field added later, a comment quoting the pin before
+    or after, a stanza moved or another series' mark never moves it, and
+    after a revert and a re-apply the re-apply wins. It needs the full
+    history: a shallow clone's oldest commit would seem to add everything.
+    A git command that fails (a partial clone offline, say) is an error of
+    its own.
     """
     manifest = load_manifest()
     if key not in manifest:
@@ -470,22 +498,47 @@ def boundary(key: str) -> int:
         )
         return 2
     pin = mark["pin"]
-    rel = "./sync/manifest.yml"
+    rel = "sync/manifest.yml"
 
-    def count(rev):
-        rc, text = git_here(["show", f"{rev}:{rel}"])
-        return text.count(pin) if rc == 0 else 0
+    def pin_at(rev):
+        """``key``'s mark pin in sync/manifest.yml at ``rev``; None when there
+        is no manifest there, no mark, or one that does not parse."""
+        if not git_read(["ls-tree", "--name-only", rev, "--", rel]).strip():
+            return None
+        try:
+            node = yaml.safe_load(git_read(["show", f"{rev}:{rel}"]))
+        except yaml.YAMLError:
+            return None
+        for field in ("series", key, CUTOVER_FIELD, "pin"):
+            node = node.get(field) if isinstance(node, dict) else None
+        return node if isinstance(node, str) else None
+
+    def first_parent_log():
+        failed = None
+        for flags in FIRST_PARENT_LOGS:
+            try:
+                return git_read(["log", *flags, "--no-patch", f"-G{pin}", "--format=%H %ct", "HEAD", "--", rel])
+            except GitFailed as exc:
+                failed = failed or exc
+        raise failed
 
     added = None
-    if count("HEAD"):
-        rc, out = git_here(["log", f"-S{pin}", "--format=%H %ct", "HEAD", "--", rel])
-        for line in out.splitlines():
-            sha, stamp = line.split()
-            rc, parents = git_here(["rev-list", "--parents", "-n", "1", sha])
-            parent = parents.split()[1] if len(parents.split()) > 1 else None
-            if count(sha) > (count(parent) if parent else 0):
-                added = (sha, utc_time(stamp))
-                break
+    try:
+        if pin_at("HEAD") == pin:
+            for line in first_parent_log().splitlines():
+                if not line.strip():
+                    continue
+                sha, stamp = line.split()
+                parents = git_read(["rev-list", "--parents", "-n", "1", sha]).split()
+                if pin_at(sha) == pin and (len(parents) < 2 or pin_at(parents[1]) != pin):
+                    added = (sha, utc_time(stamp))
+                    break
+    except GitFailed as exc:
+        sys.stderr.write(
+            f"error: git could not read the history of sync/manifest.yml, and the boundary is read from it: "
+            f"{exc}. In a partial (blobless) clone, fetch with the network on, or clone in full.\n"
+        )
+        return 2
     if added is None:
         sys.stderr.write(
             f"error: no commit adds the mark: {key}'s `{CUTOVER_FIELD}:` line (pin {pin[:12]}) is not in "
