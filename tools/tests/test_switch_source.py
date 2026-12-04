@@ -165,8 +165,8 @@ def test_switch_frees_the_series_mirror(make_repo, upstreams, fake_uv):
               for slug in ("numba", "pandas_panel", "autodiff", "names")}
     manifest = (repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8")
     before = files(repo)
-    said = (f"programming: 4 lectures and 2 files now the pool's, 1 file's canonical moved, toc watch removed, cut "
-            f"over at {pin} ({today()}); no file in lectures/ changed")
+    said = (f"programming: 4 lectures and 2 files now the pool's, 1 file's canonical moved, 1 row on other series' "
+            f"files removed, toc watch removed, cut over at {pin} ({today()}); no file in lectures/ changed")
     listed = [
         "[autodiff] switched: canonical programming -> pool",
         "[names] switched: canonical programming -> pool",
@@ -178,6 +178,8 @@ def test_switch_frees_the_series_mirror(make_repo, upstreams, fake_uv):
         "[autodiff] watched: jax's copy stays recorded",
         "[pandas_panel] watched: intermediate's copy stays recorded",
         f"[{POOL_VENN}] watched: intermediate's copy stays recorded",
+        f"[{SHARED_COMMON}] programming's copy (lectures/{COMMON}) is no longer recorded; the file stays canonical in "
+        "intro",
     ]
 
     res = repo.promote("--switch", "programming", "--dry-run")
@@ -533,6 +535,36 @@ def test_switch_lists_what_it_leaves_guarded(make_repo):
     assert repo.drift_check().returncode == 0
 
 
+def test_switch_lists_the_file_rows_it_drops(make_repo):
+    # The series' rows on files canonical in other series go too, each
+    # listed, with a word when its copy was behind the pool's version or a
+    # different file under the name (the main test lists a current one).
+    repo = promoted(estate(make_repo))
+    repo.mirror_file("intro", COMMON, b"intro redrew the shared figure")  # programming's copy falls behind
+    repo.move_pin("intro")
+    assert repo.promote("--refresh").returncode == 0
+    since = assets(repo)[SHARED_COMMON]["sources"][1]["stale_since"]
+    fig = "_static/lecture_specific/solow/fig.png"
+    repo.mirror_file("intro", fig, b"intro's solow figure")
+    repo.mirror_file("programming", fig, b"programming's solow figure, a different file")
+    for series in ("intro", "programming"):
+        repo.lecture(series, "solow", lecture_text("Solow", refs=[fig]))
+    assert repo.promote("solow").returncode == 0
+    assert assets(repo)["_static/solow/fig.png"]["sources"][1]["differs"] is True
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert (f"[{SHARED_COMMON}] programming's copy (lectures/{COMMON}) is no longer recorded (programming's copy "
+            f"was behind the pool's version, since {since}); the file stays canonical in intro\n") in res.stdout
+    assert (f"[_static/solow/fig.png] programming's copy (lectures/{fig}) is no longer recorded (a different file "
+            "under the name, which programming's own lectures showed; the pool's show intro's); the file stays "
+            "canonical in intro\n") in res.stdout
+    assert ", 1 row on other series' lectures removed, 2 rows on other series' files removed," in res.stdout
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+
 def test_switch_drops_a_divergent_copy_and_the_interim_mark(make_repo):
     repo = promoted(estate(make_repo))
     repo.lecture("programming", "kesten", lecture_text("A different Kesten"))
@@ -543,8 +575,12 @@ def test_switch_drops_a_divergent_copy_and_the_interim_mark(make_repo):
     res = repo.promote("--switch", "programming")
 
     assert res.returncode == 0, res.stderr
-    assert ("[kesten] programming's copy of kesten is no longer recorded (divergent); kesten stays canonical in "
-            "jax") in res.stdout
+    # A different text under the name: said in other words than an
+    # identical copy's, since the cut-over site will publish jax's text.
+    assert ("[kesten] programming's own version of kesten is dropped (divergent): it differs from jax's, which the "
+            "pool holds, so where programming's site lists kesten it will publish jax's text; kesten stays canonical "
+            "in jax\n") in res.stdout
+    assert "programming's copy of kesten is no longer recorded" not in res.stdout
     entry = repo.entry("kesten")
     assert "divergent" not in entry and "interim" not in entry
     res = repo.promote("kesten")  # the map's line now settles nothing

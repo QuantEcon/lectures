@@ -2568,6 +2568,7 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     # moves to the first other series holding the pool's version.
     new_assets = copy.deepcopy(ledger_assets)
     moved = []  # (dest, new canonical, the lectures from other series that use it)
+    lost_files = []  # (dest, item, canonical): the series' row on a file canonical elsewhere, dropped
     for dest in files:
         meta = new_assets[dest]
         recorded = ledger_asset_digest(dest, meta)
@@ -2584,6 +2585,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                     ))
                     refresh_first = True
         rest = [i for i in items if not names(i)]
+        if meta.get("canonical") != series:
+            lost_files += [(dest, item, meta.get("canonical")) for item in items if names(item)]
         guarded = sorted(slug_of(k[len("lectures/"):]) for k in users.get(dest, ()) if not is_pool(new_lectures[k]))
         if meta.get("canonical") == series and guarded:
             found, lagging = None, []
@@ -2742,9 +2745,31 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             lines.append(f"[{dest}] watched: {item.get('series')}'s copy stays recorded")
     for key, field, canonical, changed in lost:
         slug = slug_of(key[len("lectures/"):])
+        if field == "divergent":
+            # A different text under the name: the series' own version goes,
+            # and its cut-over site publishes the canonical series' text.
+            lines.append(
+                f"[{slug}] {series}'s own version of {slug} is dropped (divergent): it differs from {canonical}'s, "
+                f"which the pool holds, so where {series}'s site lists {slug} it will publish {canonical}'s text; "
+                f"{slug} stays canonical in {canonical}"
+                + (f" ({series}'s copy had changed since it was recorded)" if changed else "")
+            )
+            continue
         lines.append(
             f"[{slug}] {series}'s copy of {slug} is no longer recorded ({field}); {slug} stays canonical in "
             f"{canonical}" + (f" ({series}'s copy had changed since it was recorded)" if changed else "")
+        )
+    for dest, item, canonical in lost_files:
+        if item.get("differs"):
+            how = f" (a different file under the name, which {series}'s own lectures showed; the pool's show {canonical}'s)"
+        elif "digest" in item:
+            how = f" ({series}'s copy was behind the pool's version" + (
+                f", since {item['stale_since']})" if item.get("stale_since") else ")")
+        else:
+            how = ""
+        lines.append(
+            f"[{dest}] {series}'s copy (lectures/{item.get('path')}) is no longer recorded{how}; "
+            + ("the file is now the pool's" if is_pool(new_assets[dest]) else f"the file stays canonical in {canonical}")
         )
     for note in follow_notes + [n for n in regime_notes if n.split(": ", 1)[0] not in now_pool]:
         lines.append(f"[ledger] follows the pool: {note}")
@@ -2755,6 +2780,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         done.append(plural(len(moved), "file's canonical", "files' canonicals") + " moved")
     if lost:
         done.append(plural(len(lost), "row") + " on other series' lectures removed")
+    if lost_files:
+        done.append(plural(len(lost_files), "row") + " on other series' files removed")
     if watched:
         done.append("toc watch removed")
     if mark is None:
