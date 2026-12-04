@@ -517,12 +517,13 @@ def boundary(key: str) -> int:
         return node if isinstance(node, str) else None
 
     def first_parent_log():
-        failed = None
+        # The last failure is the one to report: on a git before 2.31 the
+        # first is only its refusal of --diff-merges.
         for flags in FIRST_PARENT_LOGS:
             try:
                 return git_read(["log", *flags, "--no-patch", f"-G{pin}", "--format=%H %ct", "HEAD", "--", rel])
             except GitFailed as exc:
-                failed = failed or exc
+                failed = exc
         raise failed
 
     added = None

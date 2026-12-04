@@ -204,3 +204,9 @@ def test_a_git_failure_is_reported_as_one(make_repo, tmp_path):
     assert ("error: git could not read the history of sync/manifest.yml, and the boundary is read from it: "
             "`git show HEAD:sync/manifest.yml` failed: fatal: could not fetch 1234 from promisor remote") in res.stderr
     assert "no commit adds the mark" not in res.stderr
+
+    # A git log that fails in both forms names the fallback's failure: on a
+    # git before 2.31 the first form's is only its refusal of --diff-merges.
+    res = repo.sync("--boundary", "dp", env=fake_git(tmp_path, "-G*", "fatal: bad object"))
+    assert res.returncode == 2
+    assert "`git log --first-parent -m --no-patch -G" in res.stderr and "failed: fatal: bad object" in res.stderr
