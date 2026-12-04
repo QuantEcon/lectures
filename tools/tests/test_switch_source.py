@@ -46,17 +46,17 @@ REFRESH_NOTE = (
 PIN_NOTE = (
     "       The pin: run `tools/promote --refresh` (CI adds `--exclude $PROMOTE_EXCLUDE`, from "
     ".github/workflows/drift-check.yml) locally first, then `tools/promote --switch programming` again. If `git diff "
-    "origin/main -- lectures/` is then empty, the pool is as it was, and the refresh changed only sync/ledger.yml, bringing its "
-    "records up to today's pins: `promoted_at` pins, and the record of any copy that caught up (the drift-check's "
-    "`asset-caught-up` or `converged`), and it dropped the row of a copy another series removed upstream "
-    "(`source-removed`). The switch removes programming's; another series' that lagged too stay, so "
-    "the cutover pull request's sync/ledger.yml can carry those lines beside the switch's own: they are true, and "
-    "change nothing in the pool. If it changed a file under lectures/, that is a change the pool had not taken "
-    "(programming's, or another series' whose refresh is pending): land it by its own pull request first, as the "
-    "nightly refresh's would be, then switch again on that main. If the refresh itself refuses, on a lecture whose "
-    "copies differ across series (the drift-check's `diverged`), the pin cannot be met until that is reconciled in "
-    "the other series' repository, since the switch refuses a sync/canonical.yml line naming programming: the cutover "
-    "waits for it.\n"
+    "origin/main -- lectures/` is then empty, the pool is as it was, and the refresh changed only sync/ledger.yml, "
+    "bringing its records up to today's pins as the nightly refresh would (`promoted_at` pins, and the rows of copies "
+    "that caught up, were added or were removed upstream). The switch removes programming's; another series' that "
+    "lagged too stay, so the cutover pull request's sync/ledger.yml can carry those lines beside the switch's own: "
+    "they are true, and change nothing in the pool. If it changed a file under lectures/, that is a change the pool "
+    "had not taken (programming's, or another series' whose refresh is pending): land it by its own pull request "
+    "first, as the nightly refresh's would be, then switch again on that main. If the refresh itself refuses, on a "
+    "lecture whose copies differ across series (the drift-check's `diverged`), the pin cannot be met until the copies "
+    "are one lecture again upstream: the edit goes into programming and flows down, or the other series' copy is "
+    "brought back or renamed. A sync/canonical.yml line, the refresh's other remedy, does not help: the switch refuses "
+    "one naming programming.\n"
 )
 
 
@@ -448,7 +448,7 @@ def test_a_pin_move_that_changes_no_lecture_needs_a_local_refresh(make_repo):
 
     ledger = repo.ledger()
     assert repo.promote("--refresh").returncode == 0
-    assert pool_files(repo) == pool_files_of(before)  # `git status -- lectures/` is empty
+    assert pool_files(repo) == pool_files_of(before)  # `git diff origin/main -- lectures/` is empty
     for key in ("lectures/autodiff.md", "lectures/names.md", "lectures/numba.md", "lectures/pandas_panel.md"):
         ledger[key]["promoted_at"]["programming"] = pin
     assert repo.ledger() == ledger  # only promoted_at pins
