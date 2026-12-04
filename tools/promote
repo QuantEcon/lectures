@@ -71,14 +71,16 @@ next series that holds the pool's version, the series' rows leave every
 other record, and its toc watch goes; it refuses, writing nothing, while
 ``sync/canonical.yml`` names the series, a lecture or file it holds has a
 change the pool has not taken (or the pool's copy was edited by hand), a
-shared file has no other series at the pool's version, or the series feeds
-the merged bibliography. No file in ``lectures/`` changes. Run again, it
-changes nothing while the series' pin is the mark's; if the pin moved after
-the switch (a sync before the cutover pull request merged), it records the
-new pin as ``accepted: {pin, date}`` (for a source series, only if no
-switched lecture changed since the switch, or with ``--accept-pin``) and
-never changes the mark's ``pin``, which is the page-history boundary's
-series side (``tools/sync --boundary``). Dates are UTC.
+shared file has no other series at the pool's version, the series feeds
+the merged bibliography, or its toc is not the one ``sync/toc.yml`` records
+or lists a lecture the pool lacks. No file in ``lectures/`` changes. Run
+again, it changes nothing while the series' pin is the mark's; if the pin
+moved after the switch (a sync before the cutover pull request merged), it
+records the new pin as ``accepted: {pin, date}`` (for a source series, only
+if no switched lecture's text changed since the switch, or with
+``--accept-pin``) and never changes the mark's ``pin``, which is the
+page-history boundary's series side (``tools/sync --boundary``). Dates are
+UTC.
 
 Lectures and files the pool owns. A lecture whose entry says ``canonical:
 pool`` (its series cut over, recorded with ``switched_at``; or written in
@@ -2328,7 +2330,11 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     * (R5) the series feeds no bibliography (``sync/bib.yml``'s ``series``):
       the merged bibliography is still generated from the series' files,
       and a cut-over series' file would be frozen in its mirror
-      (QuantEcon/project-monorepo#163).
+      (QuantEcon/project-monorepo#163);
+    * (R6) the series' toc at its pin is the one ``sync/toc.yml`` records
+      (no outstanding ``toc-changed``), and every lecture it lists is in the
+      pool (no ``toc-unpromoted``): once the series is cut over nothing reads
+      its toc, so a lecture it lists that the pool lacks would be lost unseen.
 
     Then each entry canonical in it becomes ``canonical: pool`` with
     ``switched_at: {series, pin, date, digest, pool}`` (its copy at the pin,
@@ -2633,6 +2639,44 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             "new keys in the pool. A home for a cut-over series' bibliography (QuantEcon/project-monorepo#163) "
             "lands first, and its cutover check with it",
         ))
+
+    # R6: the series' toc at its pin is the one sync/toc.yml records, and
+    # every lecture it lists is in the pool. Once the series is cut over
+    # nothing reads its toc (the drift-check's toc watch, names check and
+    # sites check all skip it), so a lecture it lists that the pool does not
+    # hold would be left out for good, unseen.
+    toc_path = mirror_lectures(series) / "_toc.yml"
+    toc_record = (toc_state or {}).get(series) if watched else None
+    toc_record = toc_record if isinstance(toc_record, dict) else {}
+    toc_command = (
+        f"`tools/promote --toc {series}` with the refresh's exclusions (`--exclude $PROMOTE_EXCLUDE`, from "
+        ".github/workflows/drift-check.yml)"
+    )
+    if watched and not toc_path.is_file():
+        reasons.append((
+            TOC_STATE_PATH.relative_to(REPO_ROOT).as_posix(),
+            f"watches {series}'s lectures/_toc.yml, which is gone at its pin {pin[:7]} (the drift-check's "
+            "`toc-removed`): settle what replaced it upstream, and what follows it here, first",
+        ))
+    elif watched and sha256_file(toc_path) != toc_record.get("digest"):
+        reasons.append((
+            TOC_STATE_PATH.relative_to(REPO_ROOT).as_posix(),
+            f"records {series}'s lectures/_toc.yml at {str(toc_record.get('sha') or '')[:7]}, and its toc at its "
+            f"pin {pin[:7]} differs (the drift-check's `toc-changed`): once {series} is cut over nothing reads its "
+            "toc, so a lecture it newly lists would never reach the pool. Bring what follows the toc into step "
+            f"first: {toc_command} promotes a lecture newly listed and retires one dropped, and "
+            f"`sites/{series}/_toc.yml` follows the toc if it copies it (a deliberate divergence needs neither); "
+            f"then record the toc with `tools/drift-check --accept-toc {series}`",
+        ))
+    elif toc_path.is_file():
+        for slug in toc_slugs(series):
+            if slug not in SITE_PAGES and f"lectures/{slug}.md" not in ledger_lectures:
+                reasons.append((
+                    f"lectures/{slug}.md",
+                    f"is listed in {series}'s lectures/_toc.yml and is not in the pool (the drift-check's "
+                    f"`toc-unpromoted`): once {series} is cut over nothing reads its toc, so it would never reach "
+                    f"the pool. Promote it first: {toc_command}",
+                ))
 
     # Whatever still names the series once the plan is applied: none should.
     toc_after = {k: v for k, v in (toc_state or {}).items() if k != series}

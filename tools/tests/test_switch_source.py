@@ -9,7 +9,8 @@ rows leave every other record, so nothing needs its mirror again. It
 refuses, writing nothing and listing every reason, unless no canonical-map
 line or interim entry names the series (R2), the pool holds its copies at
 its pin, by content (R3), each shared file has another source at the pool's
-version (R4), and it feeds no bibliography (R5); R1, every mirror at its
+version (R4), it feeds no bibliography (R5), and its toc is the one
+recorded, every lecture it lists in the pool (R6); R1, every mirror at its
 pin, is promote's own check. A re-run after the pin moved accepts the pin
 only if no switched lecture changed since, or with ``--accept-pin``."""
 
@@ -567,6 +568,112 @@ def test_switch_refuses_a_bibliography_source(make_repo):
     assert files(repo) == before
     repo.bib_rulings(["intro"])
     assert repo.promote("--switch", "programming").returncode == 0
+
+
+TOC_COMMAND = ("`tools/promote --toc programming` with the refresh's exclusions (`--exclude $PROMOTE_EXCLUDE`, from "
+               ".github/workflows/drift-check.yml)")
+
+
+def new_lecture_in_the_toc(repo):
+    """programming writes a lecture and lists it in its toc, and its pin
+    moves: the drift-check's `toc-changed`, which a person settles (no
+    nightly refresh does)."""
+    repo.lecture("programming", "brand_new", lecture_text("Brand new"))
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names", "brand_new"])
+    repo.move_pin("programming")
+    assert "[toc-changed] programming: lectures/_toc.yml changed" in repo.drift_check().stdout
+    return repo
+
+
+def test_switch_refuses_a_toc_it_has_not_recorded(make_repo):
+    # R6: once programming is cut over nothing reads its toc (the toc watch,
+    # the names check and the sites check all skip it), so a lecture it newly
+    # lists would be left out of the pool for good, with clean checks. The
+    # switch refuses until the toc's change is settled as the drift-check's
+    # issue says: promote what follows it, then record it.
+    repo = promoted(estate(make_repo))
+    recorded = yaml.safe_load((repo.root / "sync" / "toc.yml").read_text(encoding="utf-8"))["programming"]["sha"]
+    new_lecture_in_the_toc(repo)
+    pin = repo.pin("programming")
+    refusal = (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        f"       [sync/toc.yml] records programming's lectures/_toc.yml at {recorded[:7]}, and its toc at its pin "
+        f"{pin[:7]} differs (the drift-check's `toc-changed`): once programming is cut over nothing reads its toc, "
+        "so a lecture it newly lists would never reach the pool. Bring what follows the toc into step first: "
+        f"{TOC_COMMAND} promotes a lecture newly listed and retires one dropped, and `sites/programming/_toc.yml` "
+        "follows the toc if it copies it (a deliberate divergence needs neither); then record the toc with "
+        "`tools/drift-check --accept-toc programming`\n"
+    )
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == refusal
+    assert files(repo) == before
+
+    # Promoted but not recorded: still refused, since the toc's change is
+    # still outstanding.
+    assert repo.promote("--toc", "programming").returncode == 0
+    assert repo.entry("brand_new")["canonical"] == "programming"
+    before = files(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr == refusal
+    assert files(repo) == before
+
+    # Recorded: the switch takes the new lecture with the rest.
+    assert repo.drift_check("--accept-toc", "programming").returncode == 0
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert "[brand_new] switched: canonical programming -> pool" in res.stdout
+    assert repo.entry("brand_new")["canonical"] == "pool"
+    assert repo.drift_check().returncode == 0
+
+
+def test_switch_refuses_a_recorded_toc_listing_a_lecture_the_pool_lacks(make_repo):
+    # R6, the other half: a toc recorded before what it lists was promoted
+    # (the drift-check's `toc-unpromoted`) is refused too, naming the lecture.
+    repo = new_lecture_in_the_toc(promoted(estate(make_repo)))
+    assert repo.drift_check("--accept-toc", "programming").returncode == 0
+    assert ("[toc-unpromoted] programming: the accepted lectures/_toc.yml lists 1 lecture(s) the pool does not "
+            "hold: brand_new") in repo.drift_check().stdout
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [lectures/brand_new.md] is listed in programming's lectures/_toc.yml and is not in the pool (the "
+        "drift-check's `toc-unpromoted`): once programming is cut over nothing reads its toc, so it would never "
+        f"reach the pool. Promote it first: {TOC_COMMAND}\n"
+    )
+    assert files(repo) == before
+    assert repo.promote("--toc", "programming").returncode == 0
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert repo.entry("brand_new")["canonical"] == "pool"
+
+
+def test_switch_refuses_a_watched_toc_gone_upstream(make_repo):
+    # R6: a watched toc gone at the pin (the drift-check's `toc-removed`) is
+    # settled first; nothing it listed can be checked.
+    repo = promoted(estate(make_repo))
+    (repo.root / "mirror" / "programming" / "lectures" / "_toc.yml").unlink()
+    repo.move_pin("programming")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [sync/toc.yml] watches programming's lectures/_toc.yml, which is gone at its pin "
+        f"{repo.pin('programming')[:7]} (the drift-check's `toc-removed`): settle what replaced it upstream, and "
+        "what follows it here, first\n"
+    )
+    assert files(repo) == before
 
 
 # --------------------------------------------------------------------------- #
