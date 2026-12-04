@@ -35,7 +35,10 @@ is reported under a tag:
   ``LEGACY_PREFIXES`` until the cross-reference policy settles them
   (QuantEcon/project-monorepo#22), and what follows names a site page
   or a pool lecture that series holds (the ledger's record of its copies;
-  not checked for a legacy prefix, or with no ledger). Text in code cells,
+  not checked for a legacy prefix, or with no ledger). A series that has
+  cut over (marked ``cutover:`` in ``sync/manifest.yml``) holds no ledger
+  row: what it holds is what its site publishes, the lectures its
+  ``sites/<key>/_toc.yml`` lists. Text in code cells,
   literal blocks, inline literals and ``%`` comments is not read as a link.
 
 The sites, ``sites/<key>/`` (one folder per published site), are checked
@@ -144,8 +147,9 @@ Usage
     tools/pool-check --installs # also list the installs that would replace a pin in a build
 
 Exit status: 0 clean, 1 a rule broken, 2 an error. It reads ``lectures/``,
-``sites/``, ``_base/update/environment.yml``, the series keys in
-``sync/manifest.yml`` and ``sync/ledger.yml``, and writes nothing. Run it
+``sites/``, ``_base/update/environment.yml``, the series keys, classes and
+cut-over marks in ``sync/manifest.yml`` and ``sync/ledger.yml``, and writes
+nothing. Run it
 on a tree with no site staged: a staged site's pages and files in
 ``lectures/`` are not the pool's (``tools/stage-site --clean``).
 """
@@ -423,9 +427,11 @@ def read_lecture(pool: Path, slug: str) -> str:
         raise PoolCheckError(f"lectures/{slug}.md is not UTF-8 text: {exc}")
 
 
-def holders_by_lecture(ledger_path: Path):
+def holders_by_lecture(ledger_path: Path, marks=(), sites: Path = None):
     """``{slug: series that hold a copy}`` from the ledger, or None when
-    there is no ledger to read."""
+    there is no ledger to read. A cut-over series (``marks``) holds what its
+    site publishes: every lecture its ``sites/<key>/_toc.yml`` lists, read in
+    place of the ledger, which records none of its copies."""
     if not ledger_path.is_file():
         return None
     import yaml
@@ -441,11 +447,21 @@ def holders_by_lecture(ledger_path: Path):
         series = {entry.get("canonical")}
         for field in ("sources", "divergent", "superseded"):
             series |= {item.get("series") for item in entry.get(field) or [] if isinstance(item, dict)}
-        held[key[len("lectures/"):-3]] = series
+        held[key[len("lectures/"):-3]] = series - set(marks)
+    for key in marks:
+        toc = sites / key / "_toc.yml" if sites is not None else None
+        if toc is None or not toc.is_file():
+            continue
+        try:
+            listed, _ = toc_entries(yaml.safe_load(toc.read_text(encoding="utf-8")))
+        except (yaml.YAMLError, UnicodeDecodeError):
+            continue  # the site rules report a toc they cannot read
+        for slug in listed:
+            held.setdefault(slug, set()).add(key)
     return held
 
 
-def check_doc_targets(pool: Path, lectures, site_pages, series_keys, held):
+def check_doc_targets(pool: Path, lectures, site_pages, series_keys, held, marks=()):
     """Every ``{doc}`` link that does not resolve, as ``(tag, message)``."""
     problems = []
     known = set(lectures) | set(site_pages)
@@ -486,9 +502,10 @@ def check_doc_targets(pool: Path, lectures, site_pages, series_keys, held):
                 and name not in site_pages
                 and prefix not in held.get(name, ())
             ):
+                by = f"by its site's sites/{prefix}/_toc.yml, {prefix} publishes" if prefix in marks else f"by the ledger, {prefix} holds"
                 problems.append((
                     "doc-target",
-                    f"{link}: by the ledger, {prefix} holds no lecture named {name} "
+                    f"{link}: {by} no lecture named {name} "
                     f"(held by: {', '.join(sorted(s for s in held.get(name, ()) if s)) or 'no series'})",
                 ))
     return problems
@@ -1202,10 +1219,11 @@ def main(argv=None):
         problems += check_references(POOL_DIR, lectures, promote)
         try:
             series_keys, consumers = promote.load_manifest()
+            marks = promote.load_marks()
         except SystemExit as exc:  # promote's loader exits on a manifest it cannot read
             raise PoolCheckError(str(exc).removeprefix("error: "))
-        held = holders_by_lecture(promote.LEDGER_PATH)
-        problems += check_doc_targets(POOL_DIR, lectures, promote.SITE_PAGES, series_keys, held)
+        held = holders_by_lecture(promote.LEDGER_PATH, marks, SITES_DIR)
+        problems += check_doc_targets(POOL_DIR, lectures, promote.SITE_PAGES, series_keys, held, marks)
         sites, site_problems = check_sites(SITES_DIR, POOL_DIR, lectures, series_keys, consumers)
         problems += site_problems
         problems += check_ref_targets(SITES_DIR, POOL_DIR)

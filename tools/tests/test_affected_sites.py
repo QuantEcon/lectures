@@ -156,6 +156,36 @@ def test_a_pin_refresh_still_builds_a_site_the_change_moves_out_of_the_series_en
     assert sites(repo, "sync/state.yml", base=base) == ["dp"]
 
 
+def test_cutover_only_manifest_change(history):
+    # A cutover pull request adds one `cutover:` line to sync/manifest.yml.
+    # The build reads the manifest only for series keys and classes, so the
+    # change reaches the cut-over series' own site, not every site.
+    repo, base = history
+    manifest = repo.root / "sync/manifest.yml"
+    plain = manifest.read_text(encoding="utf-8")
+    mark = "    cutover: {date: '2026-12-10', pin: " + "a" * 40 + "}\n"
+    marked = plain.replace("    repo: test/dp\n", "    repo: test/dp\n" + mark)
+    manifest.write_text(marked, encoding="utf-8")
+
+    assert sites(repo, "sync/manifest.yml", base=base) == ["dp"]
+    assert sites(repo, "sync/manifest.yml") == KEYS  # without --base, every site
+    assert changed_sites(repo, base) == ["dp"]  # the workflow's own command
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # A pin accepted later changes the mark alone too.
+    manifest.write_text(marked.replace("}\n", ", accepted: {pin: " + "b" * 40 + ", date: '2026-12-11'}}\n"), encoding="utf-8")
+    assert sites(repo, "sync/manifest.yml", base=head) == ["dp"]
+    # Anything beside the mark is a build input, as it always was: every
+    # site, for a change that touches no mark (a comment) too.
+    manifest.write_text("# a comment\n" + marked, encoding="utf-8")
+    assert sites(repo, "sync/manifest.yml", base=head) == KEYS
+    manifest.write_text(marked.replace("    repo: test/intro\n", "    repo: test/intro\n    class: consumer\n"), encoding="utf-8")
+    assert sites(repo, "sync/manifest.yml", base=head) == KEYS
+    assert sites(repo, "sync/manifest.yml", base=base) == KEYS  # a mark and another change
+    manifest.write_text("series: [unparseable\n", encoding="utf-8")
+    assert sites(repo, "sync/manifest.yml", base=head) == KEYS
+
+
 def test_a_site_with_no_site_yml_counts_as_series(repo):
     (repo.root / "sites/intro/site.yml").unlink()
 

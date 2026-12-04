@@ -9,6 +9,7 @@ pins and toc watch, and changes no lecture."""
 
 import importlib.machinery
 import importlib.util
+import json
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -400,3 +401,195 @@ def test_refresh_after_the_switch_records_no_dp_copy(make_repo):
 
     assert res.returncode == 0, res.stdout + res.stderr
     assert "lake" in res.stdout and names_dp(repo) == []
+
+
+# --------------------------------------------------------------------------- #
+# Every loader, and tools/drift-check                                         #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("mark, why", [
+    ("yes", "expected a mapping"),
+    ("{date: '2026-12-10'}", "`pin` must be a full commit SHA"),
+    ("{date: '2026-12-10', pin: abc123}", "`pin` must be a full commit SHA"),
+    (f"{{date: '10 Dec 2026', pin: {fake_sha('dp')}}}", "`date` must be a date, YYYY-MM-DD"),
+    (f"{{date: '2026-12-10', pin: {fake_sha('dp')}, by: me}}", "unknown field(s): by"),
+    (f"{{date: '2026-12-10', pin: {fake_sha('dp')}, accepted: {{pin: {fake_sha('dp', 2)}}}}}", "`accepted` must be {pin, date}"),
+])
+def test_mark_is_read_and_pool_is_reserved(make_repo, mark, why):
+    repo = make_repo(["intermediate", "dp"], consumers=("dp",))
+    repo.lecture("intermediate", "mccall", lecture_text("McCall"))
+    assert repo.promote("mccall").returncode == 0
+    good = (repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8")
+    # A mark written by hand with an unquoted date is read as the same date.
+    (repo.root / "sync" / "manifest.yml").write_text(
+        good + f"    cutover: {{date: 2026-12-10, pin: {fake_sha('dp')}, accepted: {{pin: {fake_sha('dp', 2)}, date: 2026-12-11}}}}\n",
+        encoding="utf-8",
+    )
+    assert load_tool(repo, "promote").load_marks()["dp"] == {
+        "date": "2026-12-10", "pin": fake_sha("dp"), "accepted": {"pin": fake_sha("dp", 2), "date": "2026-12-11"},
+    }
+
+    # Every loader refuses a malformed mark, naming what is wrong.
+    (repo.root / "sync" / "manifest.yml").write_text(good + f"    cutover: {mark}\n", encoding="utf-8")
+    for tool, args, status in (
+        ("promote", ["--refresh"], 1),
+        ("sync", ["--update", "--pin-only"], 1),
+        ("drift-check", [], 2),
+        ("pool-check", [], 2),
+        ("assets-report", ["--check-index"], 2),
+    ):
+        res = repo.run(tool, *args)
+        assert res.returncode == status, (tool, res.stdout, res.stderr)
+        assert "series 'dp'" in res.stderr and "malformed `cutover:` mark" in res.stderr and why in res.stderr, tool
+        assert "Traceback" not in res.stderr, tool
+
+    # `pool` is the canonical value of a lecture the pool owns: no series' key.
+    (repo.root / "sync" / "manifest.yml").write_text(good + "  pool:\n    repo: test/pool\n", encoding="utf-8")
+    for tool, args, status in (("promote", ["--refresh"], 1), ("sync", ["--update", "--pin-only"], 1),
+                               ("drift-check", [], 2), ("pool-check", [], 2), ("assets-report", ["--check-index"], 2)):
+        res = repo.run(tool, *args)
+        assert res.returncode == status, (tool, res.stdout, res.stderr)
+        assert "a series named 'pool', a reserved name" in res.stderr, tool
+
+
+def test_the_switch_keeps_the_toc_files_header():
+    # The switch rewrites sync/toc.yml as --accept-toc writes it.
+    root = Path(__file__).resolve().parent.parent
+    headers = []
+    for name in ("promote", "drift-check"):
+        loader = importlib.machinery.SourceFileLoader(f"header_{name.replace('-', '_')}", str(root / name))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        headers.append(module.TOC_HEADER)
+    assert headers[0] == headers[1]
+    committed = (root.parent / "sync" / "toc.yml").read_text(encoding="utf-8")
+    assert committed.startswith(headers[0])
+
+
+def test_drift_check_needs_no_mirror_of_a_marked_series(make_repo, upstreams, fake_uv):
+    # After dp's switch the check job never rebuilds dp's mirror: with and
+    # without --reconstruct, the check reads none of it.
+    repo = make_repo(["intermediate", "dp"], consumers=("dp",))
+    pins = {}
+    for series in ("intermediate", "dp"):
+        pins[series] = upstreams.commit(series, {
+            "lectures/mccall.md": lecture_text("McCall"),
+            "lectures/_toc.yml": "format: jb-book\nroot: intro\nchapters:\n- file: mccall\n",
+        })
+    repo.write_state(pins)
+    env = {**upstreams.env, **fake_uv[0]}
+    res = repo.sync(env=env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert repo.promote("--toc", "intermediate").returncode == 0
+    assert repo.promote("--toc", "dp").returncode == 0
+    assert repo.drift_check("--accept-toc", "intermediate", "dp").returncode == 0
+    assert repo.promote("--switch", "dp").returncode == 0
+    shutil.rmtree(repo.root / "mirror" / "dp")
+
+    res = repo.drift_check()
+    assert res.returncode == 0, res.stdout + res.stderr
+
+    res = repo.run("drift-check", "--reconstruct", env=env)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "reconstructing mirror/ for: intermediate\n" in res.stdout
+    assert not (repo.root / "mirror" / "dp").exists()
+    assert fake_uv[1].read_text().splitlines() == [f"run --quiet --script {(repo.root / 'tools' / 'sync').resolve()} intermediate"]
+
+
+def test_drift_check_reports_mark_and_ledger_disagreement(make_repo):
+    repo = consumer_repo(make_repo)
+    repo.order.append("extra")
+    (repo.root / "mirror" / "extra" / "lectures").mkdir(parents=True)
+    repo.write_state({**{k: repo.pin(k) for k in repo.order if k != "extra"}, "extra": fake_sha("extra")})
+    marks = {"dp": {"date": "2026-12-10", "pin": repo.pin("dp")}, "extra": {"date": "2026-12-10", "pin": fake_sha("extra")}}
+    repo.write_manifest(consumers=("dp",), marks=marks)  # a row, a toc watch: dp's switch has not run
+    repo.write_canonical_map({"jax_intro": "extra"})  # a canonical.yml line naming a cut-over series
+    # Even while the records disagree, no mirror of a cut-over series is read.
+    shutil.rmtree(repo.root / "mirror" / "dp")
+    shutil.rmtree(repo.root / "mirror" / "extra")
+
+    res = repo.drift_check("--json", "report.json")
+
+    assert res.returncode == 2
+    found = [f for f in json.loads((repo.root / "report.json").read_text())["findings"] if f["kind"] == "cutover-record"]
+    assert {f["severity"] for f in found} == {"violation"}
+    summaries = [f["summary"] for f in found]
+    assert ("lectures/mccall.md records dp's copy under `superseded`, and dp is cut over: "
+            "run `tools/promote --switch dp`") in summaries
+    assert "sync/toc.yml watches dp's toc, and dp is cut over: run `tools/promote --switch dp`" in summaries
+    assert "sync/canonical.yml names extra for jax_intro, and extra is cut over: run `tools/promote --switch extra`" in summaries
+    # Nothing of a cut-over series is read: no dp toc finding, no dp copy.
+    assert not [f for f in json.loads((repo.root / "report.json").read_text())["findings"] if f["kind"] != "cutover-record"]
+
+
+def test_cutover_pin_finding(make_repo):
+    repo = consumer_repo(make_repo)
+    assert repo.promote("--switch", "dp").returncode == 0
+    pin = repo.pin("dp")
+    repo.move_pin("dp", mirror=False)
+    shutil.rmtree(repo.root / "mirror" / "dp")  # the finding reads no mirror
+
+    res = repo.drift_check("--print-issues", "--json", "report.json")
+
+    assert res.returncode == 1
+    (found,) = json.loads((repo.root / "report.json").read_text())["findings"]
+    assert (found["severity"], found["kind"], found["series"]) == ("drift", "cutover-pin", "dp")
+    assert found["issue_title"] == "drift(dp): pin moved after its cutover"
+    assert f"dp's pin in sync/state.yml is {repo.pin('dp')[:12]}, and its cutover mark's is {pin[:12]}" in found["summary"]
+    assert ("Run `tools/sync dp` and `tools/promote --switch dp`, which accepts the pin if no switched lecture "
+            "changed and lists the ones that did, for a port by hand.") in res.stdout
+    assert "### drift(dp): pin moved after its cutover" in res.stdout
+
+    # `tools/sync dp`, then the switch's re-run accepts the pin: the finding clears.
+    (repo.root / "mirror" / "dp" / "lectures").mkdir(parents=True)
+    repo.write_mirror_pin("dp", repo.pin("dp"))
+    assert repo.promote("--switch", "dp").returncode == 0
+    res = repo.drift_check()
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_accept_toc_refuses_a_marked_series(make_repo):
+    repo = consumer_repo(make_repo)
+    assert repo.promote("--switch", "dp").returncode == 0
+    before = files(repo)
+
+    res = repo.drift_check("--accept-toc", "dp")
+
+    assert res.returncode == 2
+    assert ("cannot accept dp: cut over (`cutover:` in sync/manifest.yml), so its toc is no longer watched; "
+            "the pool is the source of truth") in res.stderr
+    assert files(repo) == before
+    # The watch on a series that is not cut over is still accepted, at its pin.
+    repo.move_pin("intermediate", mirror=False)
+    res = repo.drift_check("--accept-toc", "intermediate")
+    assert res.returncode == 2
+    assert "run `tools/sync intermediate` first, or pass --reconstruct" in res.stderr
+    repo.write_mirror_pin("intermediate", repo.pin("intermediate"))
+    assert repo.drift_check("--accept-toc", "intermediate").returncode == 0
+
+
+def test_sites_names_and_toc_checks_skip_a_marked_series(make_repo):
+    # After its cutover a series' site folder is its own, and its toc and
+    # names are the pool's business: nothing compares them with its frozen
+    # mirror. (extra is a cut-over source series holding no row.)
+    repo = consumer_repo(make_repo)
+    repo.order.append("extra")
+    repo.mirror_file("extra", "jax_intro.md", lecture_text("A different lecture under jax's name"))
+    repo.toc("extra", ["jax_intro"])
+    repo.write_state({**{k: repo.pin(k) for k in repo.order if k != "extra"}, "extra": fake_sha("extra")})
+    site = repo.root / "sites" / "dp"
+    site.mkdir(parents=True)
+    (site / "_toc.yml").write_text("format: jb-book\nroot: intro\nchapters:\n- file: mccall\n", encoding="utf-8")
+    (site / "intro.md").write_text("# dp's own page, edited after its cutover\n", encoding="utf-8")
+    repo.write_manifest(consumers=("dp",))
+    res = repo.drift_check()
+    kinds = {line.split("]")[0].strip(" [") for line in res.stdout.splitlines() if line.startswith("  [")}
+    assert res.returncode == 1 and {"site-stale", "name-shared"} <= kinds
+
+    assert repo.promote("--switch", "dp").returncode == 0
+    marks = {"dp": load_tool(repo, "promote").load_marks()["dp"], "extra": {"date": "2026-12-10", "pin": fake_sha("extra")}}
+    repo.write_manifest(consumers=("dp",), marks=marks)
+    shutil.rmtree(repo.root / "mirror" / "extra")  # a cut-over source series' mirror is not needed either
+
+    res = repo.drift_check()
+    assert res.returncode == 0, res.stdout + res.stderr

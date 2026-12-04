@@ -37,8 +37,10 @@ Markdown report (and, with ``--json``, the same as data):
   on a file the series' cutover may move.
 
 **The index**, ``lectures/_static/_shared/README.md``: for each file in
-``_shared/``, the pool lectures that use it and the series that publish them
-(the ledger's record of each lecture's copies). It is generated, never edited
+``_shared/``, the pool lectures that use it and the sites that publish them
+(each ``sites/<key>/_toc.yml`` that lists the lecture: what is published, so
+a series' cutover, which drops its copies from the ledger, changes nothing
+here). It is generated, never edited
 by hand, and GitHub shows it in the folder's view, so an author changing a
 shared file sees which lectures and series it reaches. ``--write-index``
 writes it; ``--check-index`` regenerates it in memory and fails if the file
@@ -48,8 +50,11 @@ merged bibliography aside). A ``_shared/`` file one lecture alone uses is
 listed, not failed: ``tools/promote`` places a family folder's files and the
 ``_admonition/`` includes in ``_shared/`` whatever their count.
 
-The index and its check need only the pool and ``sync/ledger.yml``; the report
-needs the mirror (``tools/sync`` first, or ``--reconstruct``).
+The index and its check need only the pool, ``sync/ledger.yml`` and the sites'
+tocs; the report needs the mirror (``tools/sync`` first, or ``--reconstruct``),
+of every series but a cut-over one (marked ``cutover:`` in
+``sync/manifest.yml``), whose mirror is no longer rebuilt and which the report
+leaves out.
 
 Usage
 -----
@@ -79,6 +84,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 POOL_DIR = ROOT / "lectures"
 MIRROR_DIR = ROOT / "mirror"
+SITES_DIR = ROOT / "sites"
 PROMOTE_PATH = Path(__file__).resolve().parent / "promote"
 SYNC_PATH = Path(__file__).resolve().parent / "sync"
 
@@ -367,22 +373,51 @@ def load_ledger(promote):
     return ledger
 
 
-def publishers(promote, ledger):
-    """``{slug: [series that publish it]}`` from the ledger: the canonical
-    series and every series whose copy it records (sources, divergent and
-    superseded copies alike: each is a series site that publishes the
-    lecture today)."""
+def toc_pages(toc):
+    """Every page a Jupyter Book ``_toc.yml`` lists: its root and each ``file:``."""
+    files = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            if isinstance(node.get("file"), str):
+                files.add(node["file"])
+            for key in ("parts", "chapters", "sections"):
+                walk(node.get(key))
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    if isinstance(toc, dict) and isinstance(toc.get("root"), str):
+        files.add(toc["root"])
+    walk(toc)
+    return {f[:-3] if f.endswith(".md") else f for f in files}
+
+
+def publishers(promote):
+    """``{slug: [sites that publish it]}``: every ``sites/<key>/`` whose
+    ``_toc.yml`` lists the lecture, in manifest order. The sites' tocs are
+    what is published; the ledger's record of the series' copies is not
+    (a cut-over series has none, and still publishes its site)."""
+    import yaml
+
     order = list(promote.load_manifest()[0])
     out = {}
-    for key, entry in ledger.items():
-        if not (isinstance(entry, dict) and key.startswith("lectures/") and key.endswith(".md")):
+    if not SITES_DIR.is_dir():
+        return out
+    for site in sorted(SITES_DIR.iterdir()):
+        toc = site / "_toc.yml"
+        if not (site.is_dir() and toc.is_file()):
             continue
-        series = {entry.get("canonical")}
-        for field in ("sources", "divergent", "superseded"):
-            series |= {item.get("series") for item in entry.get(field) or [] if isinstance(item, dict)}
-        series.discard(None)
-        out[key[len("lectures/"):-3]] = sorted(series, key=lambda s: (order.index(s) if s in order else len(order), s))
-    return out
+        try:
+            pages = toc_pages(yaml.safe_load(toc.read_text(encoding="utf-8")))
+        except (yaml.YAMLError, UnicodeDecodeError) as exc:
+            raise ReportError(f"sites/{site.name}/_toc.yml could not be read: {exc}")
+        for slug in pages:
+            out.setdefault(slug, set()).add(site.name)
+    return {
+        slug: sorted(keys, key=lambda s: (order.index(s) if s in order else len(order), s))
+        for slug, keys in out.items()
+    }
 
 
 def render_index(by_file, published):
@@ -406,7 +441,7 @@ def render_index(by_file, published):
     ]
     for rel in shared:
         users = by_file[rel]
-        series = sorted({s for slug in users for s in published.get(slug, ())}, key=lambda s: SERIES_ORDER.get(s, 99))
+        series = sorted({s for slug in users for s in published.get(slug, ())}, key=lambda s: (SERIES_ORDER.get(s, 99), s))
         shown = rel[len(f"_static/{SHARED_DIR}/"):]
         lines.append(
             f"| `{shown}` | {', '.join(f'`{u}`' for u in users) or '**none**'} | {', '.join(series) or '—'} |"
@@ -580,12 +615,13 @@ def main(argv=None):
         promote = promote_module()
         try:
             order, consumers = promote.load_manifest()
+            marks = promote.load_marks()
         except SystemExit as exc:  # promote's loader exits on a manifest it cannot read
             raise ReportError(str(exc).removeprefix("error: "))
         SERIES_ORDER.update({s: i for i, s in enumerate(order)})
         ledger = load_ledger(promote)
         pool_part = pool_uses(promote, POOL_DIR, ledger)
-        published = publishers(promote, ledger)
+        published = publishers(promote)
         if args.write_index or args.check_index:
             text = render_index(pool_part[2], published)
             index = POOL_DIR / INDEX_REL
@@ -616,7 +652,8 @@ def main(argv=None):
             if done.returncode:
                 raise ReportError(f"tools/sync failed with status {done.returncode}")
         repos = series_repos(promote)
-        reports = [series_report(promote, s, repos[s]) for s in order]
+        # A cut-over series' mirror is no longer rebuilt: it is left out.
+        reports = [series_report(promote, s, repos[s]) for s in order if s not in marks]
         colls = collisions(reports)
         links = github_files(POOL_DIR, pool_part[0])
         text = render_report(reports, colls, pool_part, links)

@@ -12,7 +12,10 @@ edited by hand. It is regenerated after every sync, as the pool lectures are
 refreshed, so a key a series adds reaches the pool the next morning. A
 consumer series (``class: consumer`` in ``sync/manifest.yml``) is never a
 source: its lectures are copies of other series' lectures, and its
-bibliography is a copy too, so ``sync/bib.yml`` may not list it.
+bibliography is a copy too, so ``sync/bib.yml`` may not list it. A series
+that has cut over (marked ``cutover:`` in ``sync/manifest.yml``) is no longer
+synced: ``--reconstruct`` does not rebuild its mirror, and the scan for keys
+no lecture cites does not read it.
 
 How a key is merged
 -------------------
@@ -151,6 +154,8 @@ POOL_BIB = POOL_DIR / "_static" / BIB_BASENAME
 # A manifest series of this class republishes other series' lectures (as in
 # tools/promote and tools/drift-check), so it is never a bibliography source.
 CONSUMER_CLASS = "consumer"
+# A series whose stanza holds this field has cut over (tools/promote --switch).
+CUTOVER_FIELD = "cutover"
 
 # Fields the house style drops (rules 8 and 10).
 DROP_FIELDS = {"month", "abstract", "keywords", "file", "date-added", "date-modified", "issn"}
@@ -447,6 +452,19 @@ def manifest_consumers():
     lectures, so their bibliographies are copies too, never a source."""
     data = yaml.safe_load(MANIFEST_PATH.read_text(encoding="utf-8")) or {}
     return {k for k, v in (data.get("series") or {}).items() if (v or {}).get("class") == CONSUMER_CLASS}
+
+
+def manifest_marked():
+    """Series marked ``cutover:``: no longer synced, so their mirrors are not
+    rebuilt or read here (tools/promote checks the marks themselves)."""
+    data = yaml.safe_load(MANIFEST_PATH.read_text(encoding="utf-8")) or {}
+    return {k for k, v in (data.get("series") or {}).items() if isinstance(v, dict) and CUTOVER_FIELD in v}
+
+
+def synced_series():
+    """The manifest's series, less the cut-over ones."""
+    marked = manifest_marked()
+    return [s for s in manifest_series() if s not in marked]
 
 
 def series_bib(series: str) -> Path:
@@ -827,7 +845,7 @@ def closure_findings(entries, pending_ok=False):
         hint = f" (the file has `{lower[key.lower()]}`)" if key.lower() in lower else ""
         errors.append(f"{key}: cited by {', '.join(sorted(files))} but not in the merged file{hint}")
     cited = set()
-    for s in manifest_series():
+    for s in synced_series():
         d = MIRROR_DIR / s / "lectures"
         if d.is_dir():
             cited |= set(cited_keys(d))
@@ -968,7 +986,7 @@ def run(args):
     try:
         series, rulings, rulings_digest = load_rulings()
         if args.reconstruct:
-            reconstruct(manifest_series())
+            reconstruct(synced_series())
         missing = [s for s in series if s not in manifest_series()]
         if missing:
             raise ConfigError(f"sync/bib.yml: `series` lists series not in sync/manifest.yml: {', '.join(missing)}")
@@ -1001,7 +1019,7 @@ def run(args):
         text = render(merge.entries, inputs, rulings_digest)
         write_problem = render_problem(text, merge.entries)
 
-    for s in manifest_series():
+    for s in synced_series():
         if s not in series and s not in consumers and series_bib(s).exists():
             merge.info.append(("series-unlisted", f"{s} has a {BIB_BASENAME} but is not in sync/bib.yml's `series`"))
     merge.info += [("pybtex", w) for w in pybtex_warnings]
@@ -1086,7 +1104,7 @@ def main(argv=None):
     p.add_argument("--write", action="store_true", help="write lectures/_static/quant-econ.bib")
     p.add_argument("--report", nargs="?", const="-", metavar="PATH", help="write the conflict report (markdown) to PATH, or stdout")
     p.add_argument("--propose", action="store_true", help="print sync/bib.yml stubs for every refused key")
-    p.add_argument("--reconstruct", action="store_true", help="rebuild mirror/ for every manifest series first")
+    p.add_argument("--reconstruct", action="store_true", help="rebuild mirror/ for every manifest series but a cut-over one first")
     p.add_argument("--refresh-follows", action="store_true",
                    help="a `tools/promote --refresh` and a `--write` follow this check (CI's nightly check job): "
                         "a citation that refresh removes is information, not a failure. Ignored with --write.")
