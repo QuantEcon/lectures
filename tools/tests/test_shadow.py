@@ -1123,3 +1123,57 @@ def test_a_record_not_of_the_form_expected_is_an_error_not_a_refusal(tool, tmp_p
     (tmp_path / "meta.json").write_text(json.dumps({"format": 1, "site": "programming"}))
     assert tool.main(["lag", "--meta", str(tmp_path / "meta.json")]) == 2
     assert tool.main(["summary", "--meta", str(tmp_path / "meta.json")]) == 2
+
+
+# --------------------------------------------------------------------------- #
+# What a series controls never becomes a workflow command (review, #149)      #
+# --------------------------------------------------------------------------- #
+def no_command_lines(text):
+    """The lines the runner would read as workflow commands."""
+    return [line for line in text.splitlines() if line.startswith("::")]
+
+
+def test_a_series_path_with_a_line_break_prints_as_one_escaped_line(tool, scratch, upstreams, tmp_path, capsys,
+                                                                     monkeypatch):
+    for key, value in upstreams.env.items():
+        monkeypatch.setenv(key, value)
+    forged = "lectures/x\n::error::forged%0A\r::add-mask::y.md"
+    c1 = upstreams.commit("programming", {"lectures/numpy.md": "a"})
+    c2 = upstreams.commit("programming", {"lectures/numpy.md": "b", forged: "x"})
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"format": 1, "site": "programming", "repository": "test/programming",
+                                "release": {"commit": c1}, "pin": c2}))
+
+    assert tool.main(["lag", "--meta", str(meta)]) == 0
+    out = capsys.readouterr().out
+    assert no_command_lines(out) == []
+    assert "lectures/x%0A::error::forged%250A%0D::add-mask::y.md" in out
+    record = json.loads(meta.read_text())
+    assert record["lag"] == ["numpy"] and record["other_changes"] == [forged]
+    assert outputs(scratch[1])["lag"] == "numpy"
+
+
+def test_a_refusal_naming_what_a_series_wrote_is_one_error_line(tool, scratch, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(tool, "gh_api", a_release(tool, manifest_repo="test/x\n::add-mask::secret\n::stop-commands::t"))
+    rc, meta = run_release(tool, tmp_path, "--site", "programming", "--tag", "publish-2026oct12")
+    out = capsys.readouterr().out
+
+    assert rc == 1
+    assert no_command_lines(out) == [line for line in out.splitlines() if line.startswith("::error::")]
+    assert len(no_command_lines(out)) == 1 and "%0A::add-mask::secret%0A::stop-commands::t" in out
+
+
+def test_a_path_with_a_line_break_stays_on_its_markdown_line(tool):
+    meta = a_meta(lag=[], other_changes=["lectures/_config.yml", ".github/workflows/a\n## forged heading.yml"],
+                  pool_behind=[])
+    report = a_report([("b\n- forged item", "inventory")])
+    md = tool.summary_markdown(meta, report, None, {})
+    assert "## forged heading.yml`" not in md.splitlines() and "- forged item" not in md.splitlines()
+    assert "`.github/workflows/a\\x0a## forged heading.yml`" in md and "`b\\x0a- forged item`" in md
+    assert "| x\\x0ay |" in "| " + tool.cell("x\ny") + " |"
+
+
+def test_the_record_s_addresses_are_built_from_checked_parts(tool):
+    build = tool.check_build_run(a_run(html_url="https://github.com/test/programming/actions/runs/1\n::x"),
+                                 "test/programming", "main", wanted="46345650663")
+    assert build["url"] == "https://github.com/test/programming/actions/runs/46345650663"
