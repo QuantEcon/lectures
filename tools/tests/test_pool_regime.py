@@ -153,7 +153,9 @@ def test_toc_meets_a_switched_name(make_repo):
     assert "[mccall] SKIP: canonical in the pool (switched from intermediate on 2026-12-10); jax's copy is recorded as a watched copy" in res.stdout
 
     # A copy no record names that is the same lecture (the text the pool
-    # was made from) is skipped; the pool is never overwritten.
+    # was made from, though the pool has moved on) is skipped; the pool is
+    # never overwritten.
+    append(repo, "lake", "A fix made in the pool.")
     repo.lecture("jax", "lake", lecture_text("Lake"))
     repo.toc("jax", ["mccall", "lake", "kesten"])
     res = repo.promote("--toc", "jax")
