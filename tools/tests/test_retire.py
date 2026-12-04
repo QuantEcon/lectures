@@ -4,7 +4,9 @@
 its toc, whose canonical copy is gone and whose name no series holds;
 ``--retire SLUG`` retires by name; ``--refresh`` never retires."""
 
-import yaml
+import importlib.machinery
+import importlib.util
+from pathlib import Path
 
 from conftest import lecture_text
 
@@ -180,33 +182,38 @@ def test_retire_refuses_a_lecture_still_in_its_toc_and_retires_none(make_repo):
     assert "lectures/nosuch.md is not in the ledger" in res.stderr
 
 
-def test_retirement_never_acts_on_a_lecture_the_pool_owns(make_repo):
+def test_a_lecture_the_pool_owns_is_retired_only_by_name_once_no_site_lists_it(make_repo):
     # A series that cuts over keeps its stanza, marked `cutover:`, and its
     # lectures become the pool's (`canonical: pool`, its rows and pins gone,
-    # as the switch for a series that owns lectures writes them): nothing
-    # retires them, and its toc is never read again.
+    # as the switch for a series that owns lectures writes them). Its toc is
+    # never read again, so no --toc run retires them; what publishes them is
+    # a site's toc, so --retire takes one once no site lists it.
     repo = make_repo(["intro", "extra"])
     repo.lecture("extra", "only_extra", lecture_text("Only in extra"))
     repo.lecture("intro", "kept", lecture_text("Kept"))
     repo.toc("intro", ["kept"])
     assert repo.promote("only_extra", "kept").returncode == 0
-    ledger = repo.ledger()
-    entry = ledger["lectures/only_extra.md"]
-    entry.update(canonical="pool", sources=[], promoted_at={},
-                 switched_at={"series": "extra", "pin": repo.pin("extra"), "date": "2026-12-10"})
-    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
-    repo.write_manifest(marks={"extra": {"date": "2026-12-10", "pin": repo.pin("extra")}})
-
-    res = repo.promote("--retire", "only_extra")
-    assert res.returncode == 1
-    assert ("[only_extra] FAILED: not retired: it is canonical in the pool (switched from extra on 2026-12-10): "
-            "its series cut over, and retirement never acts on a lecture the pool owns") in res.stderr
+    repo.hand_switch("extra")
+    site = repo.root / "sites" / "extra" / "_toc.yml"
+    site.parent.mkdir(parents=True)
+    site.write_text("format: jb-book\nroot: intro\nchapters:\n- file: only_extra\n", encoding="utf-8")
 
     res = repo.promote("--toc", "intro")
     assert res.returncode == 0, res.stderr
     assert "lectures/only_extra.md" in repo.ledger()
     assert repo.pool("only_extra.md").is_file()
     assert repo.promote("--toc", "extra").returncode == 2
+
+    res = repo.promote("--retire", "only_extra")
+    assert res.returncode == 1
+    assert ("[only_extra] FAILED: not retired: it is canonical in the pool (switched from extra on 2026-12-10), and "
+            "sites/extra/_toc.yml still lists it") in res.stderr
+
+    site.write_text("format: jb-book\nroot: intro\n", encoding="utf-8")
+    res = repo.promote("--retire", "only_extra")
+    assert res.returncode == 0, res.stderr
+    assert "lectures/only_extra.md" not in repo.ledger()
+    assert not repo.pool("only_extra.md").exists()
 
 
 def test_a_dry_run_retires_nothing(make_repo):
@@ -311,3 +318,26 @@ def test_retire_refuses_a_lecture_another_source_series_still_publishes(make_rep
 
     assert repo.promote("lqcontrol").returncode == 0
     assert repo.entry("lqcontrol")["canonical"] == "advanced"
+
+
+def test_a_pool_lecture_is_never_retired_on_listings_nobody_read():
+    # retire_refusal fails closed: a pool lecture is retired once no site's
+    # toc lists it, which only the listings it is given can show.
+    loader = importlib.machinery.SourceFileLoader(
+        "promote_retire", str(Path(__file__).resolve().parent.parent / "promote")
+    )
+    spec = importlib.util.spec_from_loader("promote_retire", loader)
+    promote = importlib.util.module_from_spec(spec)
+    loader.exec_module(promote)
+    ledger = {"lectures/mccall.md": {"canonical": "pool", "switched_at": {"series": "intermediate", "date": "2026-12-10"}}}
+    args = ("mccall", ledger, ["intro"], ["intro"], set())
+
+    assert promote.retire_refusal(*args) == (
+        "it is canonical in the pool (switched from intermediate on 2026-12-10), and the sites' tocs that may still "
+        "list it were not read"
+    )
+    assert promote.retire_refusal(*args, sites={}) is None
+    assert promote.retire_refusal(*args, sites={"intro": {"lake"}}) is None
+    assert "sites/intermediate/_toc.yml still lists it" in promote.retire_refusal(
+        *args, sites={"intermediate": {"mccall"}}
+    )

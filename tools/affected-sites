@@ -18,8 +18,11 @@ order given, or an empty line when none is. Each path is placed by the first rul
   lecture's folder (no ``lectures/<dir>.md``, here or at the base) reaches
   every site;
 * ``lectures/_static/_shared/...``: every site that lists a lecture the
-  ledger (``sync/ledger.yml``) records as using the asset, or every site
-  when the ledger records no lecture for it;
+  ledger (``sync/ledger.yml``) records as using the asset, or whose text
+  names it (its pool path, ``_static/_shared/...``, anywhere in
+  ``lectures/<slug>.md``), or every site when neither finds a lecture for
+  it. A lecture the pool owns is edited by hand, so its record can lag its
+  text; reading the text too means a stale record never builds less;
 * ``sites/<key>/...``: site ``<key>``, except its ``compare-expected.yml``,
   which tools/site-compare reads after a build and no build reads; another
   file under ``sites/`` (``sites/README.md``, the shared
@@ -49,8 +52,8 @@ published inventory, not against this build. The workflow does not ask
 this tool about a change to the tool itself or to the workflow: it builds
 every site, so a broken rule cannot skip its own build.
 
-With ``--base <commit>``, the contents lists and the ledger are read at
-that commit too, and a site is reached if either reading reaches it: a
+With ``--base <commit>``, the contents lists, the ledger and the lectures'
+text are read at that commit too, and a site is reached if either reading reaches it: a
 lecture a change deletes, or drops from a contents list, still builds
 the sites that listed it, so their strict builds catch a link left to it.
 The manifest is read at both too, for the cutover rule; without
@@ -132,11 +135,41 @@ def is_lecture(slug: str, base: str | None) -> bool:
     return (ROOT / "lectures" / f"{slug}.md").is_file() or (base is not None and read(f"lectures/{slug}.md", base) is not None)
 
 
-def readings(keys, base):
+def lecture_texts(base: str | None):
+    """``{slug: text}`` for every ``lectures/<slug>.md``, in the working tree
+    or at commit ``base`` (read in one ``git cat-file --batch``)."""
+    if base is None:
+        return {p.stem: p.read_text(encoding="utf-8", errors="replace") for p in sorted((ROOT / "lectures").glob("*.md"))}
+    listed = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-tree", "-z", "--name-only", base, "lectures/"], capture_output=True
+    )
+    names = [n for n in listed.stdout.decode("utf-8").split("\0") if n.endswith(".md") and n.count("/") == 1]
+    if listed.returncode or not names:
+        return {}
+    batch = subprocess.run(
+        ["git", "-C", str(ROOT), "cat-file", "--batch"],
+        input="".join(f"{base}:{n}\n" for n in names).encode("utf-8"), capture_output=True,
+    )
+    out, data, at = {}, batch.stdout, 0
+    for name in names:
+        header_end = data.index(b"\n", at)
+        header = data[at:header_end].split()
+        at = header_end + 1
+        if len(header) < 3 or header[1] != b"blob":
+            continue
+        size = int(header[2])
+        out[name[len("lectures/"):-3]] = data[at:at + size].decode("utf-8", errors="replace")
+        at += size + 1
+    return out
+
+
+def readings(keys, base, shared=()):
     """``(lists, users, series)``: each site's listed pages, each shared
     asset's lectures, and the sites in the series environment, from the
     working tree and, with ``base``, that commit too. A site with no
-    ``site.yml`` in either counts as series, the default."""
+    ``site.yml`` in either counts as series, the default. ``shared``: the
+    ``_static/_shared/...`` paths (relative to ``lectures/``) whose users
+    are also read from the lectures' text."""
     import yaml
 
     lists = {key: set() for key in keys}
@@ -158,6 +191,11 @@ def readings(keys, base):
             slug = name.removeprefix("lectures/").removesuffix(".md")
             for asset in entry.get("assets") or []:
                 users.setdefault(asset, set()).add(slug)
+        if shared:
+            for slug, text in lecture_texts(at).items():
+                for rel in shared:
+                    if rel in text:
+                        users.setdefault(rel, set()).add(slug)
     series = {key for key, found in environments.items() if not found or "series" in found}
     return lists, users, series
 
@@ -245,8 +283,9 @@ def main(argv=None):
     paths = [p for p in (text.split("\0") if args.z else text.splitlines()) if p.strip()]
     import yaml
 
+    shared = sorted({p[len("lectures/"):] for p in paths if p.startswith("lectures/_static/_shared/")})
     try:
-        lists, users, series = readings(args.keys, args.base)
+        lists, users, series = readings(args.keys, args.base, shared)
     except yaml.YAMLError as exc:
         sys.stderr.write(f"error: a contents list, a site.yml or the ledger cannot be parsed: {exc}\n")
         return 2

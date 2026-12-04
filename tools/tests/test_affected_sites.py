@@ -148,6 +148,26 @@ def test_a_shared_asset_dropped_from_the_ledger_still_builds_the_sites_of_its_ol
     assert sites(repo, "lectures/_static/_shared/two/fig.png", base=base) == ["dp", "intermediate"]
 
 
+def test_a_shared_asset_reaches_the_sites_of_the_lectures_whose_text_uses_it(history):
+    # A lecture the pool owns is edited by hand, and the nightly refresh
+    # records what its text uses, so its record can lag its text for a day:
+    # the text is read too, here and at the base, so a lagging record never
+    # builds fewer sites.
+    repo, _ = history
+    write(repo.root / "lectures/intro_only.md", "# intro_only\n\n![the figure](_static/_shared/two/fig.png)\n")
+    assert sites(repo, "lectures/_static/_shared/two/fig.png") == KEYS
+    # A file the ledger records for no lecture reaches the sites of the
+    # lectures whose text uses it; one no lecture uses still reaches every site.
+    write(repo.root / "lectures/shared.md", "# shared\n\n```{include} _static/_shared/three/note.md\n```\n")
+    assert sites(repo, "lectures/_static/_shared/three/note.md") == ["dp", "intro"]
+    assert sites(repo, "lectures/_static/_shared/unused.png") == KEYS
+    # A change that drops the reference still builds the site that used it.
+    base = commit(repo, "intro_only uses two/fig.png")
+    write(repo.root / "lectures/intro_only.md", "# intro_only\n")
+    assert sites(repo, "lectures/_static/_shared/two/fig.png") == ["dp", "intermediate"]
+    assert sites(repo, "lectures/_static/_shared/two/fig.png", base=base) == KEYS
+
+
 def test_a_pin_refresh_still_builds_a_site_the_change_moves_out_of_the_series_environment(history):
     repo, base = history
     write(repo.root / "sites/dp/site.yml", "runner: ubuntu-latest\nenvironment: base\n")
