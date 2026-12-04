@@ -534,6 +534,8 @@ def test_rename_a_pool_figure(make_repo):
     assert "VIOLATIONS" not in dc.stdout
     assert "[pool-record] lectures/mccall.md: its text uses _static/mccall/fig2.png" in dc.stdout
     assert "[pool-record] lectures/_static/mccall/fig.png: the pool's file is gone and no lecture uses it" in dc.stdout
+    assert "REFRESH (RECORDS) — the ledger lags the pool" in dc.stdout
+    assert "the canonical copy moved" not in dc.stdout  # no series moved
 
     before = repo.ledger_path.read_bytes()
     dry = repo.promote("--refresh", "--dry-run")
@@ -588,6 +590,7 @@ def test_add_a_pool_lecture(make_repo):
     dc = repo.drift_check()
     assert dc.returncode == 1, dc.stdout
     assert "[pool-unrecorded] lectures/search.md has no ledger entry, and sites/intermediate/_toc.yml lists it" in dc.stdout
+    assert "REFRESH (RECORDS) — the ledger lags the pool" in dc.stdout and "the canonical copy moved" not in dc.stdout
     res = repo.promote("--refresh")
     assert res.returncode == 0, res.stderr
     entry = repo.entry("search")
@@ -633,6 +636,26 @@ def test_the_bibliography_and_the_shared_index_are_no_pool_lectures_assets(make_
     assert "nothing to refresh" in res.stdout
     assert repo.ledger_path.read_bytes() == before
     assert repo.entry("mccall")["assets"] == ["_static/mccall/fig.png"]
+
+
+def test_a_site_page_in_the_pool_is_never_recorded(make_repo):
+    # A site's toc lists its own pages (its root, `intro`, among them), which
+    # are never pool content: one in lectures/ is a violation, which the
+    # refresh never clears, not a record for it to write.
+    repo = two_series(make_repo)
+    repo.hand_switch("intermediate")
+    site_toc(repo, "intermediate", ["mccall"])
+    repo.pool("intro.md").write_text(lecture_text("Intermediate"), encoding="utf-8")
+
+    dc = repo.drift_check()
+
+    assert dc.returncode == 2
+    assert ("[pool-unrecorded] lectures/intro.md is a site page (per-series boilerplate): a sites/<key>/ page, never "
+            "pool content") in dc.stdout
+    assert "the refresh records it" not in dc.stdout
+    res = repo.promote("--refresh")
+    assert res.returncode == 0 and "nothing to refresh" in res.stdout
+    assert "lectures/intro.md" not in repo.ledger()
 
 def test_a_site_toc_is_read_only_when_a_pool_lecture_needs_it(make_repo):
     # Promote reads a site's toc to record or retire a pool lecture, and for
@@ -740,11 +763,18 @@ def test_drift_check_on_pool_entries_and_assets(make_repo):
     repo.pool("_static/mccall/own.png").unlink()
     dc = repo.drift_check()
     assert dc.returncode == 2 and "[asset-missing] lectures/_static/mccall/own.png is in the ledger but not in the pool" in dc.stdout
+    report = repo.root / "report.json"
+    repo.drift_check("--json", str(report))
+    missing = [f for f in __import__("json").loads(report.read_text())["findings"] if f["kind"] == "asset-missing"]
+    assert missing[0]["detail"] == (
+        "lectures/_static/mccall/own.png is the pool's: no series holds it for the refresh to restore. Restore it "
+        "from git, or, by pull request, take its reference out of lectures/mccall.md; the refresh then drops its "
+        "record."
+    )
     repo.pool("mccall.md").unlink()
     dc = repo.drift_check()
     assert dc.returncode == 2
     assert "[pool-missing] lectures/mccall.md is in the ledger but not in the pool" in dc.stdout
-    report = repo.root / "report.json"
     repo.drift_check("--json", str(report))
     missing = [f for f in __import__("json").loads(report.read_text())["findings"] if f["kind"] == "pool-missing"]
     assert "`tools/promote --retire mccall`" in missing[0]["detail"]

@@ -110,13 +110,18 @@ what its text uses (by promote's ``pool_text_assets``), each file recorded;
 a file only pool lectures use is recorded as the pool's; and a file the
 pool owns that is gone and that no lecture uses has no record: each one
 that is not is ``pool-record``, a refresh finding the nightly refresh
-clears (records follow the pool). A lecture from a series whose record
-lists a file the pool owns is a violation, ``regime``: promote never
-writes that. A ``lectures/<slug>.md`` with no ledger entry is
-``pool-unrecorded``: a refresh finding when a cut-over series'
-``sites/<key>/_toc.yml`` lists it (the refresh records it), otherwise a
-violation. Other series' copies of a pool lecture are not compared yet
-(QuantEcon/project-monorepo#104's fourth pull request).
+clears (records follow the pool). A file the pool owns that is gone while
+a lecture uses it is ``asset-missing``, a violation. A lecture from a
+series whose record lists a file the pool owns is a violation,
+``regime``: promote never writes that. A ``lectures/<slug>.md`` with no
+ledger entry is ``pool-unrecorded``: a refresh finding when a cut-over
+series' ``sites/<key>/_toc.yml`` lists it (the refresh records it),
+otherwise a violation, and always one for a site page (promote's
+``SITE_PAGES``), which is never pool content. ``pool-record`` and
+``pool-unrecorded`` refresh findings are printed under a heading of their
+own, ``REFRESH (RECORDS)``: no series moved. Other series' copies of a
+pool lecture are not compared yet (QuantEcon/project-monorepo#104's
+fourth pull request).
 
 Every mirror the check reads must be at its pin: ``mirror/<key>/.pin``,
 written by ``tools/sync``, equals the pin in ``sync/state.yml``, or the run
@@ -943,7 +948,14 @@ def check_pool_asset(pool_rel: str, meta: dict, users, guarded, findings: list):
     if read_bytes(ROOT / "lectures" / pool_rel) is not None:
         return
     if users:
-        findings.append(Finding("violation", "asset-missing", pool_rel, f"lectures/{pool_rel} is in the ledger but not in the pool"))
+        findings.append(Finding(
+            "violation", "asset-missing", pool_rel, f"lectures/{pool_rel} is in the ledger but not in the pool",
+            detail=(
+                f"lectures/{pool_rel} is the pool's: no series holds it for the refresh to restore. Restore it from "
+                f"git, or, by pull request, take its reference out of {', '.join(users)}; the refresh then drops "
+                "its record."
+            ),
+        ))
         return
     findings.append(Finding(
         "refresh", "pool-record", pool_rel,
@@ -956,10 +968,13 @@ def check_unrecorded(ledger_lectures: dict, marks, findings: list):
     other check (``pool-unrecorded``). A lecture a cut-over series' site
     lists (``sites/<key>/_toc.yml``) was written in the pool after that
     series' cutover: a refresh finding, which the refresh clears by
-    recording it. Any other is a violation. Run on a tree with no site
+    recording it. Any other is a violation, and so is a site page (promote's
+    ``SITE_PAGES``: a ``sites/<key>/`` page, never pool content, which the
+    refresh never records) whatever lists it. Run on a tree with no site
     staged (``tools/stage-site --clean``): a staged site's pages are not the
     pool's."""
     unrecorded = [p for p in sorted((ROOT / "lectures").glob("*.md")) if f"lectures/{p.name}" not in ledger_lectures]
+    site_pages = set(promote_module().SITE_PAGES) if unrecorded else set()
     listed = {}
     if unrecorded and marks:
         try:
@@ -971,6 +986,18 @@ def check_unrecorded(ledger_lectures: dict, marks, findings: list):
                 listed.setdefault(slug, key)
     for path in unrecorded:
         key = f"lectures/{path.name}"
+        if path.stem in site_pages:
+            findings.append(Finding(
+                "violation", "pool-unrecorded", key,
+                f"{key} is a site page (per-series boilerplate): a sites/<key>/ page, never pool content",
+                detail=(
+                    "A site keeps its own pages in `sites/<key>/`, and `tools/stage-site` copies them into "
+                    "`lectures/` only for a build, recording what it copied. Move it to the `sites/<key>/` folder of "
+                    "the site that publishes it, or remove it; `tools/stage-site --clean` removes a staged site's "
+                    "pages."
+                ),
+            ))
+            continue
         site = listed.get(path.stem)
         if site:
             findings.append(Finding(
@@ -1267,8 +1294,23 @@ HEADINGS = {
     "violation": "VIOLATIONS — the pool no longer equals rewrites(canonical); fix before anything else",
     "drift": "DRIFT — a copy diverged from its canonical home (each becomes an issue under --issues)",
     "refresh": "REFRESH — the canonical copy moved; `tools/promote --refresh` (CI adds --exclude $PROMOTE_EXCLUDE) brings the pool up to date",
+    "records": "REFRESH (RECORDS) — the ledger lags the pool; `tools/promote --refresh` brings the records into step, even with no pin moved",
     "info": "INFO — nothing to act on now",
 }
+
+# Refresh findings that are about the ledger, not a series: the records of
+# what the pool owns, which follow the pool. Printed under their own heading;
+# their severity (and so the exit code and `refresh_needed`) is `refresh`.
+RECORD_KINDS = ("pool-record", "pool-unrecorded")
+
+
+def report_group(findings, heading):
+    """The findings printed under ``heading`` (a key of ``HEADINGS``)."""
+    if heading == "records":
+        return [f for f in findings if f.severity == "refresh" and f.kind in RECORD_KINDS]
+    if heading == "refresh":
+        return [f for f in findings if f.severity == "refresh" and f.kind not in RECORD_KINDS]
+    return [f for f in findings if f.severity == heading]
 
 
 def print_report(findings, pins, n_lectures, n_assets):
@@ -1277,8 +1319,8 @@ def print_report(findings, pins, n_lectures, n_assets):
     if not findings:
         print("clean: every pool file equals rewrites(canonical) and every recorded copy is where it was.")
         return
-    for sev in ("violation", "drift", "refresh", "info"):
-        group = [f for f in findings if f.severity == sev]
+    for sev in ("violation", "drift", "refresh", "records", "info"):
+        group = report_group(findings, sev)
         if not group:
             continue
         print()
