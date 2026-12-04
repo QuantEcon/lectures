@@ -70,6 +70,29 @@ series side (``tools/sync --boundary``). Dates are UTC. The switch for a
 series that owns lectures (a source series) is refused until a later
 release of this tool.
 
+Lectures and files the pool owns. A lecture whose entry says ``canonical:
+pool`` (its series cut over, recorded with ``switched_at``; or written in
+the pool since, with ``added_at``) is the pool's own: people edit it by pull
+request, and promote never writes its text. ``--refresh`` never refreshes
+it, pulls it into a batch or counts it; promoting it by name is refused;
+``--toc`` of a consumer skips it, and ``--toc`` of a source series skips a
+copy that is the same lecture (``same_as_pool``) and refuses a different
+one as a same-name collision. Wherever promote counts a file's users, a pool
+lecture's are read from its text (``pool_text_assets``), never from its
+record: it counts towards whether a file is shared, it sees a shared file's
+new version, and a file it uses never moves (a run that would move one is
+refused, naming it) and is never pruned. A file is the pool's too once only
+pool lectures use it, and a lecture from a series never joins one (it gets
+its own copy) or takes its path (refused: rename it upstream). Records
+follow the pool: whenever promote writes the ledger, a pool lecture's
+``assets`` are what its text uses, each file's regime follows its users,
+a file the pool owns that no lecture uses and whose file is gone loses its
+record, and a lecture a cut-over series' site lists (``sites/<key>/
+_toc.yml``) that has no entry is recorded with ``added_at``; ``--refresh``
+writes these even when no pin moved. Promote never writes the bytes of a
+file the pool owns, and removes one only with a pool lecture ``--retire``
+takes.
+
 Asset references are normalised into the pool ``_static`` conventions
 (``_static/<slug>/`` for per-lecture assets, ``_static/_shared/`` for assets
 used by two or more lectures) via an ORDERED LIST OF LITERAL STRING
@@ -102,9 +125,9 @@ in one run: more than that retires none and fails, since a toc emptied by
 mistake must not empty the pool). Anything else is retired by name with
 ``--retire``. ``--refresh`` never retires: it skips an entry whose canonical
 copy is gone, so the rest still refresh. Retirement only ever acts on an
-entry canonical in a series this run considers. A series that has cut over
-keeps its stanza, marked ``cutover:``, and holds no ledger row; a lecture
-the pool owns (``canonical: pool``) is not retired by these tools. Git
+entry canonical in a series this run considers, or on a lecture the pool
+owns (``canonical: pool``), which ``--retire`` takes by name once no
+``sites/<key>/_toc.yml`` lists it; ``--toc`` never retires one. Git
 history and the run's summary are the record of a retirement; the ledger
 keeps none.
 
@@ -149,15 +172,19 @@ Flags
                        cannot use (excluded, or a consumer) is skipped while
                        its pin is unchanged and FAILS once the pin has moved.
                        An entry whose canonical copy is gone is skipped, never
-                       retired.
+                       retired. An entry the pool owns is never refreshed;
+                       with no pin moved, the run still writes the records
+                       that follow the pool.
                        CI runs it with --exclude $PROMOTE_EXCLUDE (see
                        .github/workflows/drift-check.yml).
     --retire           with SLUG...: retire the named pool lectures. Refused
                        for a lecture its canonical series' toc still lists
                        (or, with no toc in the mirror, whose canonical copy
                        still exists), for a lecture another canonical-eligible
-                       series still holds and lists, and for an entry whose canonical series
-                       is not in the manifest or is excluded from the run.
+                       series still holds and lists, for an entry whose canonical series
+                       is not in the manifest or is excluded from the run,
+                       and for a lecture the pool owns while a
+                       sites/<key>/_toc.yml lists it.
                        All or nothing: one refusal retires none.
     --switch SERIES    mark a consumer series cut over: write its
                        ``cutover:`` mark, and remove its superseded rows,
@@ -216,6 +243,9 @@ CANONICAL_MAP_PATH = SYNC_DIR / "canonical.yml"
 TOC_STATE_PATH = SYNC_DIR / "toc.yml"
 MIRROR_DIR = REPO_ROOT / "mirror"
 POOL_DIR = REPO_ROOT / "lectures"
+SITES_DIR = REPO_ROOT / "sites"
+# The _shared index tools/assets-report generates: no lecture's asset.
+SHARED_INDEX = "_static/_shared/README.md"
 
 # Series classes (``class:`` on a manifest stanza). The default is canonical-
 # eligible; a consumer republishes other series' lectures, so it is never
@@ -1394,30 +1424,7 @@ def toc_slugs(series: str):
         raise SystemExit(
             f"error: {path} not found — run `tools/sync {series}` first."
         )
-    data = load_yaml(path) or {}
-    slugs = []
-
-    def walk(node):
-        if isinstance(node, dict):
-            f = node.get("file")
-            if isinstance(f, str):
-                slugs.append(slug_of(f))
-            for key in ("parts", "chapters", "sections"):
-                walk(node.get(key))
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    root = data.get("root")
-    if isinstance(root, str):
-        slugs.append(slug_of(root))
-    walk(data)
-    ordered, seen = [], set()
-    for s in slugs:
-        if s not in seen:
-            seen.add(s)
-            ordered.append(s)
-    return ordered
+    return toc_file_slugs(load_yaml(path) or {})
 
 
 def asset_users(pool_path: str, ledger_lectures):
@@ -1493,28 +1500,35 @@ def inbound_links(slug: str, ledger_lectures):
     return found
 
 
-def retire_refusal(slug, ledger_lectures, order, considered, consumers, marks=()):
+def retire_refusal(slug, ledger_lectures, order, considered, consumers, marks=(), sites=None):
     """Why ``--retire`` will not retire ``slug``, or None when it may.
 
-    Retirement is for a lecture its home series no longer publishes, so it
-    acts only on an entry canonical in a series this run considers. A series
-    that cuts over keeps its stanza in ``sync/manifest.yml``, marked
-    ``cutover:``, and its lectures become the pool's (``canonical: pool``):
-    nothing the pool owns is removed by this tool, and an entry whose
-    canonical series is not in the manifest at all names a series no longer
-    synced.
+    Retirement is for a lecture that is no longer published. For an entry
+    canonical in a series, that is its home series' toc, so it acts only on
+    one canonical in a series this run considers; an entry whose canonical
+    series is not in the manifest at all names a series no longer synced. A
+    lecture the pool owns (``canonical: pool``, its series cut over, or
+    written in the pool since) is published by the sites whose toc lists it
+    (``sites``: ``{key: {slugs}}``), so it is retired once none does; without
+    ``sites`` it is refused, since no listing was read to show that none does.
     """
     entry = ledger_lectures.get(f"lectures/{slug}.md")
     if entry is None:
         return f"lectures/{slug}.md is not in the ledger"
     canonical = entry.get("canonical")
     if canonical == POOL:
-        switched = entry.get("switched_at") or {}
-        return (
-            "it is canonical in the pool"
-            + (f" (switched from {switched.get('series')} on {switched.get('date')})" if switched.get("series") else "")
-            + ": its series cut over, and retirement never acts on a lecture the pool owns"
-        )
+        if sites is None:
+            return f"it is {in_the_pool(entry)}, and the sites' tocs that may still list it were not read"
+        listing = [f"sites/{key}/_toc.yml" for key, slugs in sorted(sites.items()) if slug in slugs]
+        if listing:
+            return (
+                f"it is {in_the_pool(entry)}, and {', '.join(listing)} still "
+                + ("lists" if len(listing) == 1 else "list")
+                + " it — it is still published; take it out of "
+                + ("that toc" if len(listing) == 1 else "those tocs")
+                + " first"
+            )
+        return None
     if canonical in marks:
         return f"its canonical series '{canonical}' is cut over (`cutover:` in sync/manifest.yml)"
     if canonical not in order:
@@ -1570,13 +1584,17 @@ def refresh_targets(ledger_lectures, state, considered, consumers, order=None):
     pin has not moved, and REFUSED once it has: a silent skip would leave the
     pool copy behind upstream with a clean exit and a green run. An entry
     whose canonical copy is gone upstream is skipped whatever its pin: the
-    refresh never retires, and the rest must still refresh.
+    refresh never retires, and the rest must still refresh. An entry the
+    pool owns (``canonical: pool``) is none of these: it is never refreshed,
+    and not counted.
     """
     targets, skipped, refused = [], [], []
     for key in sorted(ledger_lectures):
         entry = ledger_lectures[key]
         slug = slug_of(posixpath.basename(key))
         canonical = entry.get("canonical")
+        if canonical == POOL:
+            continue  # the pool's own: never refreshed, and not a skip either
         pinned = (entry.get("promoted_at") or {}).get(canonical)
         current = (state.get(canonical) or {}).get("sha") or ""
         if order is not None and canonical not in order:
@@ -1635,8 +1653,11 @@ def mark_problems(marks, ledger_lectures, ledger_assets, toc_state, canonical_ma
     entry's ``canonical``, ``sources``, ``divergent``, ``superseded`` or
     ``promoted_at``, an asset's ``canonical`` or ``sources``), is no
     ``sync/toc.yml`` key and is named by no ``sync/canonical.yml`` line; and
-    the series every ``switched_at`` names is marked. The drift-check reports
-    each as a violation, with this text."""
+    the series a switched lecture's ``switched_at`` names is marked. An
+    asset's ``switched_at`` names the series whose version the pool kept,
+    which need not be cut over: an asset also becomes the pool's when its
+    last guarded lecture stops using it (``apply_asset_regime``). The
+    drift-check reports each as a violation, with this text."""
     found = []
     for key in sorted(ledger_lectures):
         entry = ledger_lectures[key]
@@ -1660,7 +1681,8 @@ def mark_problems(marks, ledger_lectures, ledger_assets, toc_state, canonical_ma
         for item in meta.get("sources") or []:
             if isinstance(item, dict) and item.get("series") in marks:
                 found.append((item["series"], f"lectures/{rel}", f"records {item['series']}'s copy under `sources`, and {item['series']} is cut over"))
-    for key, meta in [(k, ledger_lectures[k]) for k in sorted(ledger_lectures)] + [(f"lectures/{k}", ledger_assets[k]) for k in sorted(ledger_assets)]:
+    for key in sorted(ledger_lectures):
+        meta = ledger_lectures[key]
         switched = (meta.get("switched_at") or {}) if isinstance(meta, dict) else {}
         series = switched.get("series") if isinstance(switched, dict) else None
         if series is not None and series not in marks:
@@ -1992,6 +2014,235 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
 
 
 # --------------------------------------------------------------------------- #
+# The pool regime: lectures and files the pool owns (``canonical: pool``)      #
+# --------------------------------------------------------------------------- #
+def is_pool(record) -> bool:
+    """Whether a ledger record (a lecture's or an asset's) is the pool's own,
+    ``canonical: pool``: people edit it by pull request, and promote never
+    writes its text or its bytes."""
+    return isinstance(record, dict) and record.get("canonical") == POOL
+
+
+def pool_since(entry) -> str:
+    """How a record came to be the pool's, for messages: ``switched from
+    intermediate on 2026-12-10``, ``added on 2026-12-11``, or empty."""
+    switched = entry.get("switched_at") if isinstance(entry.get("switched_at"), dict) else {}
+    added = entry.get("added_at") if isinstance(entry.get("added_at"), dict) else {}
+    if switched.get("series"):
+        return f"switched from {switched['series']} on {switched.get('date')}"
+    if added.get("date"):
+        return f"added on {added['date']}"
+    return ""
+
+
+def in_the_pool(entry) -> str:
+    """``canonical in the pool (switched from … on …)``."""
+    since = pool_since(entry)
+    return "canonical in the pool" + (f" ({since})" if since else "")
+
+
+def pool_text_assets(slug: str, recorded=()):
+    """The pool files the text of ``lectures/<slug>.md`` refers to, sorted:
+    a pool lecture's assets, read from its text, never from its record,
+    since people edit it. A reference counts when it names a file under
+    ``_static/`` that is in the pool, or that the ledger records
+    (``recorded``) even if its file is gone (so the record is never dropped
+    while a lecture uses it). The merged bibliography and the ``_shared``
+    index are not assets. None when the lecture's file cannot be read."""
+    try:
+        text = read_text_exact(POOL_DIR / f"{slug}.md")
+    except (OSError, UnicodeDecodeError):
+        return None
+    found = set()
+    for kind, written in extract_refs(text):
+        if kind == "url":
+            literal = re.split(r"[?#]", written[written.find("/_static/") + 1 :], maxsplit=1)[0]
+        else:
+            literal = written.split("#", 1)[0]
+            if not literal or SCHEME_RE.match(literal) or (kind == "link" and literal.endswith(".md")):
+                continue
+        try:
+            rel = to_src_rel(literal)
+        except PromoteError:
+            continue
+        if not rel.startswith("_static/") or rel in (f"_static/{BIB_BASENAME}", SHARED_INDEX):
+            continue
+        if (POOL_DIR / rel).is_file() or rel in recorded:
+            found.add(rel)
+    return sorted(found)
+
+
+def toc_file_slugs(data):
+    """Every ``file:`` entry (plus the root) of a parsed ``_toc.yml``, in
+    order, each once."""
+    slugs = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            f = node.get("file")
+            if isinstance(f, str):
+                slugs.append(slug_of(f))
+            for key in ("parts", "chapters", "sections"):
+                walk(node.get(key))
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    root = data.get("root") if isinstance(data, dict) else None
+    if isinstance(root, str):
+        slugs.append(slug_of(root))
+    walk(data)
+    return list(dict.fromkeys(slugs))
+
+
+def site_listings(keys=None):
+    """``{key: {slugs}}``: what each site lists, from its
+    ``sites/<key>/_toc.yml`` (every site's, or those of ``keys``). A site's
+    toc is what it publishes. Read only when a pool lecture needs it, so a
+    site's toc never stops a run that does not."""
+    out = {}
+    if not SITES_DIR.is_dir():
+        return out
+    for site in sorted(SITES_DIR.iterdir()):
+        toc = site / "_toc.yml"
+        if keys is not None and site.name not in keys:
+            continue
+        if site.is_dir() and toc.is_file():
+            out[site.name] = set(toc_file_slugs(load_yaml(toc) or {}))
+    return out
+
+
+def follow_pool_lectures(ledger_lectures, ledger_assets, marks, today):
+    """Bring the pool lectures' records into step with the pool (records
+    follow the pool, QuantEcon/project-monorepo#104), in place, and say
+    what changed. Each pool lecture's ``assets`` are re-derived from its
+    text (a lecture whose file is gone keeps its record: the drift-check's
+    ``pool-missing``). A ``lectures/<slug>.md`` with no ledger entry that a
+    cut-over series' site lists (``sites/<key>/_toc.yml``) is a lecture
+    written in the pool after its series' cutover: it is recorded as
+    ``canonical: pool`` with ``added_at: {date}``. One no such site lists is
+    left alone, and the drift-check reports it (``pool-unrecorded``).
+
+    Run before anything is planned, so every count of an asset's users
+    reads a pool lecture's text."""
+    notes = []
+    for key in sorted(ledger_lectures):
+        entry = ledger_lectures[key]
+        if not is_pool(entry):
+            continue
+        found = pool_text_assets(slug_of(key[len("lectures/"):]), ledger_assets)
+        if found is not None and found != list(entry.get("assets") or []):
+            entry["assets"] = found
+            notes.append(f"{key}: its `assets` follow its text ({len(found)} file{'' if len(found) == 1 else 's'})")
+    unrecorded = [
+        f for f in sorted(POOL_DIR.glob("*.md"))
+        if f"lectures/{f.name}" not in ledger_lectures and f.stem not in SITE_PAGES
+    ]
+    listed = {}
+    if unrecorded and marks:
+        sites = site_listings(set(marks))
+        for key in marks:
+            for slug in sorted(sites.get(key, ())):
+                listed.setdefault(slug, key)
+    for f in unrecorded:
+        key = f"lectures/{f.name}"
+        if f.stem not in listed:
+            continue
+        ledger_lectures[key] = {
+            "canonical": POOL,
+            "added_at": {"date": today},
+            "sources": [],
+            "promoted_at": {},
+            "assets": pool_text_assets(f.stem, ledger_assets) or [],
+            "rewrites": [],
+        }
+        notes.append(f"{key}: recorded as a pool lecture (`added_at`): sites/{listed[f.stem]}/_toc.yml lists it")
+    return notes
+
+
+def apply_asset_regime(lectures, assets, state, today):
+    """An asset's regime follows its users (QuantEcon/project-monorepo#104),
+    re-applied whenever the ledger is written, in place; returns what
+    changed. A file is guarded (its record names a series) while any guarded
+    lecture uses it. Once only pool lectures do, it is the pool's: recorded
+    ``canonical: pool`` with ``switched_at`` naming its last canonical
+    series (its pin then, and the date), its ``digest`` the pool's version,
+    and only the copies of series that hold a watched copy of one of its
+    lectures kept. A file a pool lecture uses that has no record is recorded
+    as the pool's with ``added_at: {date}``. The record of a pool-owned file
+    that no lecture uses and whose file is gone is dropped; one whose file
+    is still there is kept (``tools/assets-report --check-index`` reports
+    the orphan). Never a file's bytes: the pool's are people's to change."""
+    users = {}
+    for key, entry in lectures.items():
+        for dest in entry.get("assets") or []:
+            users.setdefault(dest, set()).add(key)
+    notes = []
+    for dest in sorted(assets):
+        meta = assets[dest]
+        who = users.get(dest, set())
+        if is_pool(meta):
+            if not who and not (POOL_DIR / dest).is_file():
+                del assets[dest]
+                notes.append(f"{dest}: its record is dropped: the pool owns it, no lecture uses it, and its file is gone")
+            continue
+        if not who or not all(is_pool(lectures[k]) for k in who):
+            continue
+        last = meta.get("canonical")
+        watched = {
+            i.get("series") for k in who for i in lectures[k].get("sources") or [] if isinstance(i, dict)
+        }
+        assets[dest] = {
+            "canonical": POOL,
+            "switched_at": {"series": last, "pin": ((state.get(last) or {}).get("sha") or ""), "date": today},
+            "digest": ledger_asset_digest(dest, meta),
+            "sources": [i for i in meta.get("sources") or [] if isinstance(i, dict) and i.get("series") in watched],
+        }
+        notes.append(
+            f"{dest}: now the pool's (`canonical: pool`, switched from {last}): only pool lectures use it "
+            f"({', '.join(sorted(slug_of(k[len('lectures/'):]) for k in who))})"
+        )
+    for key in sorted(lectures):
+        if not is_pool(lectures[key]):
+            continue
+        for dest in lectures[key].get("assets") or []:
+            if dest not in assets and (POOL_DIR / dest).is_file():
+                assets[dest] = {
+                    "canonical": POOL,
+                    "added_at": {"date": today},
+                    "digest": sha256_file(POOL_DIR / dest),
+                    "sources": [],
+                }
+                notes.append(f"{dest}: recorded as the pool's (`added_at`): {key} uses it")
+    return notes
+
+
+def same_as_pool(series: str, slug: str, entry) -> bool:
+    """Whether ``series``' copy of a pool lecture is the same lecture as the
+    pool's: the text the pool was made from (``switched_at.digest``), or,
+    with the entry's rewrites applied, the pool file as it is or as it was
+    at the switch (``switched_at.pool``), or the pool file once the copy's
+    asset references are normalised to pool paths (``normalised_text``)."""
+    switched = entry.get("switched_at") if isinstance(entry.get("switched_at"), dict) else {}
+    data = (mirror_lectures(series) / f"{slug}.md").read_bytes()
+    if switched.get("digest") and hashlib.sha256(data).hexdigest() == switched["digest"]:
+        return True
+    try:
+        text = data.decode("utf-8")
+        pool = read_text_exact(POOL_DIR / f"{slug}.md")
+    except (OSError, UnicodeDecodeError):
+        return False
+    for r in entry.get("rewrites") or []:
+        if isinstance(r, dict) and isinstance(r.get("from"), str) and isinstance(r.get("to"), str):
+            text = text.replace(r["from"], r["to"])
+    if text == pool:
+        return True
+    if switched.get("pool") and hashlib.sha256(text.encode("utf-8")).hexdigest() == switched["pool"]:
+        return True
+    return normalised_text(series, slug) == pool
+
+
+# --------------------------------------------------------------------------- #
 # CLI                                                                          #
 # --------------------------------------------------------------------------- #
 def build_parser():
@@ -2203,6 +2454,12 @@ def main(argv=None):
     if args.switch:
         return switch(args.switch, marks, state, ledger_lectures, ledger_assets, toc_state, args.dry_run)
 
+    # Records follow the pool: a pool lecture's assets are what its text
+    # uses, read now, so every count of an asset's users below reads the
+    # text; and a lecture a cut-over series' site lists is recorded.
+    today = utc_today()
+    follow_notes = follow_pool_lectures(ledger_lectures, ledger_assets, marks, today)
+
     # ------------------------------------------------------------------ #
     # Target selection                                                    #
     # ------------------------------------------------------------------ #
@@ -2211,8 +2468,10 @@ def main(argv=None):
     retire_notes = []  # lines printed with the plan
     if args.retire:
         slugs, refusals = [], []
+        # A pool lecture is published by the sites whose toc lists it.
+        sites = site_listings() if any(is_pool(ledger_lectures.get(f"lectures/{slug_of(s)}.md")) for s in args.slugs) else {}
         for slug in dict.fromkeys(slug_of(s) for s in args.slugs):
-            why = retire_refusal(slug, ledger_lectures, order, considered, consumers, marks)
+            why = retire_refusal(slug, ledger_lectures, order, considered, consumers, marks, sites)
             if why:
                 refusals.append((slug, why))
                 continue
@@ -2250,6 +2509,8 @@ def main(argv=None):
         barred = {slug for slug, _ in refresh_skips} | {slug for slug, _, _ in refresh_refused}
         for dest in sorted(ledger_assets):
             record = ledger_assets[dest]
+            if is_pool(record):
+                continue  # the pool's file: no series' copy is followed
             users = asset_users(dest, ledger_lectures)
             series_of_users = users_series(users.values())
             copies = record_copies(record, series_of_users, considered, consumers, order)
@@ -2280,12 +2541,18 @@ def main(argv=None):
             if not rewrite:
                 continue
             for slug in sorted(users):
-                if slug not in chosen | barred:
+                # A pool lecture is never pulled in: it sees the file's new
+                # version, and its text is the pool's.
+                if slug not in chosen | barred and not is_pool(users[slug]):
                     chosen.add(slug)
                     targets.append((slug, users[slug].get("canonical")))
         if not targets and not refresh_skips and not refresh_refused:
-            print("nothing to refresh — every canonical pin matches its ledger entry.")
-            return 0
+            # Records follow the pool even when no pin moved: a pool
+            # lecture's assets, and the regime of the files it uses.
+            regime = apply_asset_regime(ledger_lectures, copy.deepcopy(ledger_assets), state, today)
+            if not follow_notes and not regime:
+                print("nothing to refresh — every canonical pin matches its ledger entry.")
+                return 0
     elif args.toc:
         # A consumer's toc names lectures it republishes: each comes from its
         # canonical home, resolved by priority, never from the consumer.
@@ -2347,7 +2614,11 @@ def main(argv=None):
     else:
         targets = [(slug_of(s), None) for s in args.slugs]
 
+    # The files a retired pool lecture used: the pool's own among them go
+    # with it, once no other lecture uses them.
+    retired_uses = set()
     for slug in retired:
+        retired_uses.update(ledger_lectures[f"lectures/{slug}.md"].get("assets") or [])
         del ledger_lectures[f"lectures/{slug}.md"]
     for slug in retired:
         linking = inbound_links(slug, ledger_lectures)
@@ -2377,6 +2648,39 @@ def main(argv=None):
                 plan = Plan(slug, requested)
                 plan.error = f"refusing to promote a {reason}"
                 plans.append(plan)
+            continue
+        entry = ledger_lectures.get(f"lectures/{slug}.md")
+        if is_pool(entry):
+            # The pool is this lecture's source of truth: nothing a series
+            # holds is promoted over it. A consumer's toc republishes it; a
+            # source series' copy under its name must be the same lecture,
+            # or it is the same-name collision a rename upstream settles.
+            plan = Plan(slug, requested)
+            if not args.toc:
+                plan.error = f"lectures/{slug}.md is {in_the_pool(entry)}: promotion would overwrite it (edit it in the pool, by pull request)"
+            elif args.toc in consumers:
+                skips.append((slug, f"{in_the_pool(entry)}: {args.toc} republishes the pool's lecture"))
+                continue
+            elif not (POOL_DIR / f"{slug}.md").is_file():
+                plan.error = (
+                    f"lectures/{slug}.md is {in_the_pool(entry)}, but its file is missing: restore it from git, "
+                    f"or retire it (`tools/promote --retire {slug}`)"
+                )
+            elif not holds(args.toc, slug):
+                plan.error = f"{slug}.md not found in mirror/{args.toc}/lectures/"
+            elif args.toc in {i.get("series") for i in entry.get("sources") or [] if isinstance(i, dict)}:
+                skips.append((slug, f"{in_the_pool(entry)}; {args.toc}'s copy is recorded as a watched copy"))
+                continue
+            elif same_as_pool(args.toc, slug, entry):
+                skips.append((slug, f"{in_the_pool(entry)}, and {args.toc}'s copy is the same lecture"))
+                continue
+            else:
+                plan.error = (
+                    f"lectures/{slug}.md is {in_the_pool(entry)}, and {args.toc}'s copy of {slug}.md is a "
+                    "different lecture under the same name — a same-named file must be one lecture: rename "
+                    f"{args.toc}'s copy upstream (with a redirect), or bring it into step with the pool's"
+                )
+            plans.append(plan)
             continue
         plans.append(Plan(slug, requested))
     if args.refresh:
@@ -2431,11 +2735,26 @@ def main(argv=None):
     # path would conflate them into phantom shared consumers and unresolvable
     # collisions. A RECORDED asset is found by the copy the ledger records
     # for the lecture's own series, whatever its bytes are now: the pool
-    # keeps one version of it (``asset_version``).
+    # keeps one version of it (``asset_version``). A file the pool owns
+    # (``canonical: pool``) is invisible here: a lecture from a series that
+    # brings the same bytes gets its own copy, at its own pool path, and
+    # never joins the pool's file (QuantEcon/lectures#16). A file a pull
+    # request added to the pool, that only pool lectures use, is the pool's
+    # before any record says so: its record (``added_at``) is written only
+    # with the ledger, at the end of the run, and the pool lectures' own
+    # ``assets`` already list it (``follow_pool_lectures``).
     src_to_pool = {}  # (src_rel, digest) -> pool path already in the ledger
     recorded_at = {}  # (series, src_rel) -> pool path already in the ledger
     by_bytes = {}  # digest -> pool paths recorded with those bytes
+    pool_owned = {pool_path for pool_path, meta in ledger_assets.items() if is_pool(meta)}
+    guarded_uses = {d for e in ledger_lectures.values() if not is_pool(e) for d in e.get("assets") or []}
+    pool_owned |= {
+        d for e in ledger_lectures.values() if is_pool(e)
+        for d in e.get("assets") or [] if d not in ledger_assets and d not in guarded_uses
+    }
     for pool_path, meta in ledger_assets.items():
+        if pool_path in pool_owned:
+            continue
         digest = ledger_asset_digest(pool_path, meta)
         by_bytes.setdefault(digest, []).append(pool_path)
         for src in meta.get("sources") or []:
@@ -2466,7 +2785,7 @@ def main(argv=None):
                         found = pool_path
         if found is None and src_rel.startswith(ADMONITION_SRC):
             dest = ADMONITION_DEST + src_rel[len(ADMONITION_SRC):]
-            found = dest if dest in ledger_assets else None
+            found = dest if dest in ledger_assets and dest not in pool_owned else None
         return found
 
     pulled = {}  # slug -> the slug whose asset move pulled it into the batch
@@ -2497,7 +2816,7 @@ def main(argv=None):
                 pool_path = recorded_asset(plan, src_rel, digest)
                 if pool_path is None and src_rel.startswith(ADMONITION_SRC):
                     pool_path = ADMONITION_DEST + src_rel[len(ADMONITION_SRC):]  # rule 4, unrecorded
-                if pool_path is None:
+                if pool_path is None or pool_path in pool_owned:
                     continue
                 entry = touched.setdefault(pool_path, {"plans": [], "extra": {}, "homes": set()})
                 entry["plans"].append(plan)
@@ -2548,7 +2867,7 @@ def main(argv=None):
                     pool_path = recorded_asset(plan, src_rel, digest)
                     if pool_path is None and src_rel.startswith(ADMONITION_SRC):
                         pool_path = ADMONITION_DEST + src_rel[len(ADMONITION_SRC):]
-                    if pool_path is None:
+                    if pool_path is None or pool_path in pool_owned:
                         continue
                     version = versions[pool_path]
                     if kind == "include" and version["series"] != plan.canonical:
@@ -2571,8 +2890,14 @@ def main(argv=None):
         for slug, entry in kept_entries.items():
             # A batch that replaces an entry never counts its OLD closure —
             # a dropped reference would otherwise linger as a phantom
-            # consumer and misplace single-consumer assets.
+            # consumer and misplace single-consumer assets. A pool lecture's
+            # assets are what its text uses (``follow_pool_lectures``): it
+            # counts towards whether a guarded file is shared, which decides
+            # where it goes, but never moves it (below). A file the pool
+            # owns is invisible to a lecture from a series, as above.
             for pool_path in entry.get("assets") or []:
+                if pool_path in pool_owned:
+                    continue
                 kept_consumers.setdefault(pool_path, set()).add(slug)
                 meta = ledger_assets.get(pool_path) or {}
                 # A lecture outside the batch uses the pool's one file, so it
@@ -2607,6 +2932,24 @@ def main(argv=None):
         for (src_rel, digest), cons in consumers.items():
             dest_map[(src_rel, digest)] = plan_destination(one_asset.get((src_rel, digest), src_rel), sorted(cons))
 
+        # A lecture from a series never shares or replaces a file the pool
+        # owns: a destination that is one is refused, naming its users.
+        for plan in ok:
+            for _, _, src_rel, digest in plan.refs:
+                dest = dest_map[(src_rel, digest)]
+                if dest in pool_owned:
+                    owners = sorted(x for x, e in kept_entries.items() if dest in (e.get("assets") or []))
+                    plan.error = (
+                        f"asset {src_rel} maps to {dest}, a file the pool owns"
+                        + (f" (used by {', '.join(owners)})" if owners else "")
+                        + ": a lecture from a series never shares or replaces a file the pool owns — rename "
+                        "it upstream"
+                    )
+                    break
+        if any(p.error is not None for p in ok):
+            ok = [p for p in ok if p.error is None]
+            continue
+
         # A previously promoted asset whose destination decision has now
         # changed (a second consumer arrived, so it belongs in _shared/)
         # moves only with every lecture that references the old location:
@@ -2630,7 +2973,7 @@ def main(argv=None):
             if slug in {x for x, _ in skips}:
                 return "skipped in this run"
             canonical = kept_entries[slug].get("canonical")
-            if canonical not in order:
+            if canonical not in order:  # a pool lecture's too: `pool` is never a series
                 return f"its canonical series '{canonical}' is not in sync/manifest.yml"
             if canonical not in considered:
                 return f"its canonical series '{canonical}' is excluded from this run"
@@ -2659,6 +3002,23 @@ def main(argv=None):
                 movers |= {x for x, via in counted_via.get((src_rel, digest), {}).items() if via != new}
                 if not movers:
                     continue
+                # A pool lecture's text is the pool's to change, so the file
+                # it uses never moves under it (pool-check's asset-owner rule
+                # keeps a pool lecture off another lecture's own folder).
+                in_pool = sorted(x for x in movers if is_pool(kept_entries.get(x)))
+                if in_pool:
+                    via = counted_via.get((src_rel, digest), {})
+                    at = sorted({via[x] if via.get(x, new) != new else old for x in in_pool} - {None})
+                    plan.error = (
+                        f"asset {src_rel} "
+                        + (f"is recorded at {old} but now maps to {new}" if old and old != new else f"now maps to {new}")
+                        + f", and the pool lecture{'' if len(in_pool) == 1 else 's'} {', '.join(in_pool)} "
+                        + ("uses" if len(in_pool) == 1 else "use")
+                        + f" it at {', '.join(at)}: promote never moves a file a pool lecture uses. Give "
+                        + ("it" if len(in_pool) == 1 else "each")
+                        + " a copy of its own, in _static/<slug>/, by pull request, then run this again"
+                    )
+                    break
                 reasons = {x: stuck_reason(x) for x in sorted(movers)}
                 stuck = [x for x in reasons if reasons[x]]
                 if stuck:
@@ -2936,13 +3296,23 @@ def main(argv=None):
             new_assets[dest] = asset_provenance(dest)
 
     # Prune assets no longer referenced by any ledger entry (a re-promotion
-    # may have moved them), so the pool never accretes dead weight.
+    # may have moved them), so the pool never accretes dead weight. A pool
+    # lecture's assets are what its text uses, so a file it uses is never
+    # pruned. A file the pool owns is people's: it goes only with a pool
+    # lecture retired in this run that used it, once no lecture does.
     referenced = set()
     for entry in new_lectures.values():
         referenced.update(entry.get("assets") or [])
-    stale = [k for k in new_assets if k not in referenced]
+    stale = [k for k in new_assets if k not in referenced and (not is_pool(new_assets[k]) or k in retired_uses)]
     for k in stale:
         del new_assets[k]
+
+    # Records follow the pool: each asset's regime follows its users. With
+    # the pool lectures' own records (``follow_notes``), the refresh writes
+    # these even when no pin moved; any other run writes them with the
+    # ledger it writes anyway.
+    record_notes = follow_notes + apply_asset_regime(new_lectures, new_assets, state, today)
+    follow = bool(ok or stale or retired or args.refresh) and bool(record_notes)
 
     # ------------------------------------------------------------------ #
     # Phase 5 — report the plan; write unless --dry-run.                  #
@@ -2996,6 +3366,9 @@ def main(argv=None):
             print(f"[{slug}] would retire: lectures/{slug}.md and its ledger entry")
         for k in stale:
             print(f"[ledger] would prune stale asset: {k}")
+        if follow:
+            for note in record_notes:
+                print(f"[ledger] would follow the pool: {note}")
     else:
         written_assets = set()
         for plan in ok:
@@ -3055,7 +3428,10 @@ def main(argv=None):
                     parent.rmdir()
                     parent = parent.parent
             print(f"[{slug}] retired: lectures/{slug}.md and its ledger entry removed")
-        if ok or stale or retired:
+        if follow:
+            for note in record_notes:
+                print(f"[ledger] follows the pool: {note}")
+        if ok or stale or retired or follow:
             body = dump_ledger(new_lectures, new_assets)
             if not LEDGER_PATH.exists() or LEDGER_PATH.read_bytes() != body.encode("utf-8"):
                 atomic_write(LEDGER_PATH, body.encode("utf-8"))
@@ -3087,6 +3463,7 @@ def main(argv=None):
         f"summary [{mode}]: {len(promoted) - len(unchanged)} promoted, "
         f"{len(unchanged)} unchanged, {len(skips)} skipped, {len(failed)} failed"
         + (f", {len(retired)} retired" if retired else "")
+        + (f", {len(record_notes)} pool record{'' if len(record_notes) == 1 else 's'} followed" if follow else "")
     )
     if promoted:
         print("  PASS: " + ", ".join(promoted))

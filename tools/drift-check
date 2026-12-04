@@ -100,6 +100,29 @@ re-pins a marked series, so a pin that moved (a sync between the cutover
 pull request's last regeneration and its merge) is drift, ``cutover-pin``,
 whose issue asks for ``tools/sync S`` and ``tools/promote --switch S``.
 
+A lecture the pool owns (``canonical: pool``: its series cut over, or it
+was written in the pool since) is edited by people, so no series' copy is
+its reference, and a file the pool owns is not compared with its record.
+What is checked instead reads no mirror. The lecture's file is there
+(``pool-missing``, a violation: no series holds it for a refresh to
+restore; restore it, or ``tools/promote --retire`` it). Its record lists
+what its text uses (by promote's ``pool_text_assets``), each file recorded;
+a file only pool lectures use is recorded as the pool's; and a file the
+pool owns that is gone and that no lecture uses has no record: each one
+that is not is ``pool-record``, a refresh finding the nightly refresh
+clears (records follow the pool). A file the pool owns that is gone while
+a lecture uses it is ``asset-missing``, a violation. A lecture from a
+series whose record lists a file the pool owns is a violation,
+``regime``: promote never writes that. A ``lectures/<slug>.md`` with no
+ledger entry is ``pool-unrecorded``: a refresh finding when a cut-over
+series' ``sites/<key>/_toc.yml`` lists it (the refresh records it),
+otherwise a violation, and always one for a site page (promote's
+``SITE_PAGES``), which is never pool content. ``pool-record`` and
+``pool-unrecorded`` refresh findings are printed under a heading of their
+own, ``REFRESH (RECORDS)``: no series moved. Other series' copies of a
+pool lecture are not compared yet (QuantEcon/project-monorepo#104's
+fourth pull request).
+
 Every mirror the check reads must be at its pin: ``mirror/<key>/.pin``,
 written by ``tools/sync``, equals the pin in ``sync/state.yml``, or the run
 stops with an error (``--reconstruct`` rebuilds them).
@@ -358,8 +381,8 @@ def series_in_ledger(ledger_lectures, ledger_assets, toc_state, consumers, manif
 
 def check_lecture(key: str, entry: dict, manifest: dict, consumers: set, findings: list, marks=()):
     canonical = entry.get("canonical")
-    if canonical in marks:
-        return  # a cutover-record violation: nothing of a cut-over series is read
+    if canonical in marks or canonical == POOL:
+        return  # a cutover-record violation, or the pool's own (check_pool_lecture)
     consumers = set(consumers) | set(marks)  # a cut-over series' rows are never read
     sources = entry.get("sources") or []
     divergent = entry.get("divergent") or []
@@ -535,21 +558,30 @@ def check_lecture(key: str, entry: dict, manifest: dict, consumers: set, finding
             ))
 
 
-def check_asset(pool_rel: str, meta: dict, consumers: set, findings: list, user_series=None, marks=()):
+def check_asset(pool_rel: str, meta: dict, consumers: set, findings: list, user_series=None, marks=(), pool_users=()):
     """``user_series``: the series the asset's user lectures come from (each
     user's canonical series and the series recorded as holding the same
     lecture). A recorded source outside it is a copy no pool lecture is
     built from, left by a ledger written before sources followed the users:
-    it is not watched. None watches every recorded source."""
+    it is not watched. None watches every recorded source. ``pool_users``:
+    the asset's users when every one is a pool lecture, so that it is the
+    pool's now (``pool-record``)."""
     canonical = meta.get("canonical")
-    if canonical in marks:
-        return  # a cutover-record violation: nothing of a cut-over series is read
+    if canonical in marks or canonical == POOL:
+        return  # a cutover-record violation, or the pool's own (check_pool_asset)
     consumers = set(consumers) | set(marks)
     sources = [
         s for s in meta.get("sources") or []
         if user_series is None or s.get("series") == canonical or s.get("series") in user_series
     ]
-    if user_series is not None and canonical not in user_series:
+    if pool_users:
+        findings.append(Finding(
+            "refresh", "pool-record", pool_rel,
+            f"lectures/{pool_rel}: only pool lectures use it now ({', '.join(pool_users)}), so it is the pool's; "
+            "the refresh records it so (`canonical: pool`)",
+            data={"series": canonical},
+        ))
+    elif user_series is not None and canonical not in user_series:
         findings.append(Finding(
             "refresh", "asset-record", pool_rel,
             f"lectures/{pool_rel}: its record names {canonical} as canonical, which none of its lectures come from "
@@ -861,6 +893,130 @@ def check_names(manifest: dict, consumers: set, ledger_lectures: dict, findings:
             ))
 
 
+def check_pool_lecture(key: str, entry: dict, uses, ledger_assets: dict, findings: list):
+    """A lecture the pool owns (``canonical: pool``): people edit it, so no
+    series' copy is its reference. Its file must be there (``pool-missing``,
+    a violation: no series holds it for a refresh to restore), and its
+    record must list what its text uses (``uses``, read by promote's
+    ``pool_text_assets``), each file recorded: otherwise ``pool-record``, a
+    refresh finding the refresh clears (records follow the pool)."""
+    slug = key[len("lectures/"):-3]
+    if read_bytes(ROOT / key) is None:
+        findings.append(Finding(
+            "violation", "pool-missing", key, f"{key} is in the ledger but not in the pool",
+            detail=(
+                f"{key} is canonical in the pool: the pool is its source of truth, and no series holds it for the "
+                f"refresh to restore. Restore it from git, or retire it with `tools/promote --retire {slug}` once no "
+                "site's `_toc.yml` lists it."
+            ),
+        ))
+        return
+    recorded = list(entry.get("assets") or [])
+    added = [a for a in uses if a not in recorded]
+    dropped = [a for a in recorded if a not in uses]
+    unrecorded = [a for a in uses if a not in ledger_assets]
+    if not (added or dropped or unrecorded):
+        return
+    parts = []
+    if added:
+        parts.append("its text uses " + ", ".join(added) + ", which its record does not list")
+    if dropped:
+        parts.append("its record lists " + ", ".join(dropped) + ", which its text does not use")
+    if unrecorded:
+        parts.append(", ".join(unrecorded) + (" has" if len(unrecorded) == 1 else " have") + " no record")
+    findings.append(Finding(
+        "refresh", "pool-record", key,
+        f"{key}: " + "; ".join(parts) + "; the refresh brings the records into step with the pool",
+        data={"added": added, "dropped": dropped, "unrecorded": unrecorded},
+    ))
+
+
+def check_pool_asset(pool_rel: str, meta: dict, users, guarded, findings: list):
+    """A file the pool owns (``canonical: pool``): people edit it, so its
+    bytes are not compared with its record. A lecture from a series may not
+    use it: one whose record lists it is a violation, ``regime`` (promote
+    never writes that). Its file must be there while a lecture uses it
+    (``asset-missing``); a record whose file is gone and that no lecture
+    uses is ``pool-record``, which the refresh clears by dropping it."""
+    if guarded:
+        findings.append(Finding(
+            "violation", "regime", pool_rel,
+            f"lectures/{pool_rel} is the pool's (`canonical: pool`), but the record of "
+            + ", ".join(guarded)
+            + ", a lecture from a series, lists it: promote never writes that. Restore sync/ledger.yml from git",
+        ))
+    if read_bytes(ROOT / "lectures" / pool_rel) is not None:
+        return
+    if users:
+        findings.append(Finding(
+            "violation", "asset-missing", pool_rel, f"lectures/{pool_rel} is in the ledger but not in the pool",
+            detail=(
+                f"lectures/{pool_rel} is the pool's: no series holds it for the refresh to restore. Restore it from "
+                f"git, or, by pull request, take its reference out of {', '.join(users)}; the refresh then drops "
+                "its record."
+            ),
+        ))
+        return
+    findings.append(Finding(
+        "refresh", "pool-record", pool_rel,
+        f"lectures/{pool_rel}: the pool's file is gone and no lecture uses it; the refresh drops its record",
+    ))
+
+
+def check_unrecorded(ledger_lectures: dict, marks, findings: list):
+    """A ``lectures/<slug>.md`` with no ledger entry is in no record and no
+    other check (``pool-unrecorded``). A lecture a cut-over series' site
+    lists (``sites/<key>/_toc.yml``) was written in the pool after that
+    series' cutover: a refresh finding, which the refresh clears by
+    recording it. Any other is a violation, and so is a site page (promote's
+    ``SITE_PAGES``: a ``sites/<key>/`` page, never pool content, which the
+    refresh never records) whatever lists it. Run on a tree with no site
+    staged (``tools/stage-site --clean``): a staged site's pages are not the
+    pool's."""
+    unrecorded = [p for p in sorted((ROOT / "lectures").glob("*.md")) if f"lectures/{p.name}" not in ledger_lectures]
+    site_pages = set(promote_module().SITE_PAGES) if unrecorded else set()
+    listed = {}
+    if unrecorded and marks:
+        try:
+            sites = promote_module().site_listings(set(marks))
+        except SystemExit as exc:  # promote's reader exits on a toc it cannot parse
+            raise DriftError(str(exc).removeprefix("error: "))
+        for key in marks:
+            for slug in sorted(sites.get(key, ())):
+                listed.setdefault(slug, key)
+    for path in unrecorded:
+        key = f"lectures/{path.name}"
+        if path.stem in site_pages:
+            findings.append(Finding(
+                "violation", "pool-unrecorded", key,
+                f"{key} is a site page (per-series boilerplate): a sites/<key>/ page, never pool content",
+                detail=(
+                    "A site keeps its own pages in `sites/<key>/`, and `tools/stage-site` copies them into "
+                    "`lectures/` only for a build, recording what it copied. Move it to the `sites/<key>/` folder of "
+                    "the site that publishes it, or remove it; `tools/stage-site --clean` removes a staged site's "
+                    "pages."
+                ),
+            ))
+            continue
+        site = listed.get(path.stem)
+        if site:
+            findings.append(Finding(
+                "refresh", "pool-unrecorded", key,
+                f"{key} has no ledger entry, and sites/{site}/_toc.yml lists it: a lecture written in the pool after "
+                f"{site}'s cutover; the refresh records it (`canonical: pool`, `added_at`)",
+            ))
+            continue
+        findings.append(Finding(
+            "violation", "pool-unrecorded", key,
+            f"{key} has no ledger entry, and no cut-over series' site lists it: no record or check covers it",
+            detail=(
+                "A lecture enters the pool by `tools/promote` from its series or, once its series has cut over, by a "
+                "pull request that also lists it in that series' `sites/<key>/_toc.yml`. Promote it, list it, or "
+                "remove it."
+            ),
+        ))
+
+
 def strip_site_additions(data: bytes) -> bytes:
     """A site's ``_config.yml`` or ``_toc.yml`` with every line holding the
     ``# site addition`` marker removed: the series' file, if the site only
@@ -1138,8 +1294,23 @@ HEADINGS = {
     "violation": "VIOLATIONS — the pool no longer equals rewrites(canonical); fix before anything else",
     "drift": "DRIFT — a copy diverged from its canonical home (each becomes an issue under --issues)",
     "refresh": "REFRESH — the canonical copy moved; `tools/promote --refresh` (CI adds --exclude $PROMOTE_EXCLUDE) brings the pool up to date",
+    "records": "REFRESH (RECORDS) — the ledger lags the pool; `tools/promote --refresh` brings the records into step, even with no pin moved",
     "info": "INFO — nothing to act on now",
 }
+
+# Refresh findings that are about the ledger, not a series: the records of
+# what the pool owns, which follow the pool. Printed under their own heading;
+# their severity (and so the exit code and `refresh_needed`) is `refresh`.
+RECORD_KINDS = ("pool-record", "pool-unrecorded")
+
+
+def report_group(findings, heading):
+    """The findings printed under ``heading`` (a key of ``HEADINGS``)."""
+    if heading == "records":
+        return [f for f in findings if f.severity == "refresh" and f.kind in RECORD_KINDS]
+    if heading == "refresh":
+        return [f for f in findings if f.severity == "refresh" and f.kind not in RECORD_KINDS]
+    return [f for f in findings if f.severity == heading]
 
 
 def print_report(findings, pins, n_lectures, n_assets):
@@ -1148,8 +1319,8 @@ def print_report(findings, pins, n_lectures, n_assets):
     if not findings:
         print("clean: every pool file equals rewrites(canonical) and every recorded copy is where it was.")
         return
-    for sev in ("violation", "drift", "refresh", "info"):
-        group = [f for f in findings if f.severity == sev]
+    for sev in ("violation", "drift", "refresh", "records", "info"):
+        group = report_group(findings, sev)
         if not group:
             continue
         print()
@@ -1237,20 +1408,42 @@ def run(argv=None):
 
         findings = []
         check_marks(marks, state, ledger_lectures, ledger_assets, toc_state, findings)
+        # What each lecture uses: a pool lecture's assets are what its text
+        # uses (promote's ``pool_text_assets``), since people edit it; any
+        # other's are its record's. A pool lecture whose file is gone keeps
+        # its record's.
+        uses, owned = {}, set()
+        for key, entry in ledger_lectures.items():
+            found = None
+            if entry.get("canonical") == POOL:
+                owned.add(key)
+                found = promote_module().pool_text_assets(key[len("lectures/"):-3], ledger_assets)
+            uses[key] = found if found is not None else list(entry.get("assets") or [])
         for key in sorted(ledger_lectures):
-            check_lecture(key, ledger_lectures[key], manifest, consumers, findings, marks)
+            if key in owned:
+                check_pool_lecture(key, ledger_lectures[key], uses[key], ledger_assets, findings)
+            else:
+                check_lecture(key, ledger_lectures[key], manifest, consumers, findings, marks)
         for pool_rel in sorted(ledger_assets):
+            meta = ledger_assets[pool_rel]
+            users = sorted(k for k in ledger_lectures if pool_rel in uses[k])
+            if meta.get("canonical") == POOL:
+                guarded = [k for k in users if k not in owned]
+                check_pool_asset(pool_rel, meta, users, guarded, findings)
+                continue
             # As promote's ``users_series``: a user's canonical series, and
             # each recorded source whose copy is still at its recorded digest.
             user_series = set()
-            for entry in ledger_lectures.values():
-                if pool_rel in (entry.get("assets") or []):
-                    user_series.add(entry.get("canonical"))
-                    for s in entry.get("sources") or []:
-                        cur = read_bytes(mirror_lectures(str(s.get("series"))) / str(s.get("path")))
-                        if cur is not None and sha256_bytes(cur) == s.get("digest"):
-                            user_series.add(s.get("series"))
-            check_asset(pool_rel, ledger_assets[pool_rel], consumers, findings, user_series, marks)
+            for key in users:
+                entry = ledger_lectures[key]
+                user_series.add(entry.get("canonical"))
+                for s in entry.get("sources") or []:
+                    cur = read_bytes(mirror_lectures(str(s.get("series"))) / str(s.get("path")))
+                    if cur is not None and sha256_bytes(cur) == s.get("digest"):
+                        user_series.add(s.get("series"))
+            pool_users = [k[len("lectures/"):-3] for k in users] if users and set(users) <= owned else ()
+            check_asset(pool_rel, meta, consumers, findings, user_series, marks, pool_users)
+        check_unrecorded(ledger_lectures, marks, findings)
         check_tocs(toc_state, manifest, ledger_lectures, findings, marks)
         check_names(manifest, set(consumers) | set(marks), ledger_lectures, findings)
         check_sites(manifest, findings, marks)

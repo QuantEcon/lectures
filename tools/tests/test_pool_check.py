@@ -120,6 +120,39 @@ def test_an_asset_is_used_only_by_the_lecture_whose_folder_holds_it(make_repo):
     assert tags(res) == ["asset-owner", "asset-owner"]
 
 
+def test_pool_check_ref_missing(make_repo):
+    # Every reference of a kind promote's closure must resolve names a file
+    # in the pool; one found by pattern alone (a markdown link, a quoted
+    # string in code, a published address) is not read as a file unless one
+    # is there. So a refresh that would prune a file a pool lecture uses, or
+    # a pull request that renames a figure but not its reference, fails here.
+    repo = make_repo(["intro"])
+    write(repo, "_static/kalman/there.png", b"present")
+    body = "\n\n".join([
+        "```{figure} _static/kalman/fig.png\n```",
+        "```{image} _static/kalman/img.png\n```",
+        "```{include} _static/_shared/_admonition/gone.md\n```",
+        "```{code-cell} python3\n:load: _static/kalman/gone.py\n```",
+        "{download}`the data <_static/kalman/data.csv>`",
+        '<a href="_static/kalman/notes.pdf">notes</a>',
+        "![present](_static/kalman/there.png#frag)",
+        # Heuristic kinds: never a problem when nothing is there.
+        "[a link to no file](_static/kalman/nothing.html) and [a lecture](lake.md)",
+        "```{code-cell} python3\npath = '_static/kalman/nothing.csv'\n```",
+        "See https://intro.quantecon.org/_static/kalman/nothing.png for the original.",
+    ])
+    write(repo, "kalman.md", lecture_text("Kalman", body=body, refs=["_static/kalman/missing.png"]))
+
+    res = repo.pool_check()
+
+    assert res.returncode == 1
+    for written in ("_static/kalman/fig.png", "_static/kalman/img.png", "_static/_shared/_admonition/gone.md",
+                    "_static/kalman/gone.py", "_static/kalman/data.csv", "_static/kalman/notes.pdf",
+                    "_static/kalman/missing.png"):
+        assert f"[ref-missing] lectures/kalman.md refers to {written}, which is no file in lectures/" in res.stdout
+    assert tags(res) == ["ref-missing"] * 7
+
+
 def test_references_are_file_relative_and_stay_in_the_pool(make_repo):
     repo = make_repo(["intro"])
     body = "```{figure} /_static/kalman/fig.png\n```\n\n```{literalinclude} ../tools/promote\n```"
@@ -229,8 +262,9 @@ def test_text_that_is_not_prose_is_not_read_as_a_link_or_a_label(make_repo):
 
 def test_labels_defined_twice_are_reported_and_never_fail(make_repo):
     repo = make_repo(["intro"])
+    write(repo, "_static/lake/x.png", b"a figure")
     write(repo, "lake.md", lecture_text(
-        "Lake", body="(Model)=\n## The model\n\n```{math}\n:label: eq1\nx\n```\n\n$$\ny\n$$ (eq2)\n\n```{figure} x.png\n:name: eq1\n```"))
+        "Lake", body="(Model)=\n## The model\n\n```{math}\n:label: eq1\nx\n```\n\n$$\ny\n$$ (eq2)\n\n```{figure} _static/lake/x.png\n:name: eq1\n```"))
     write(repo, "mccall.md", lecture_text(
         "McCall", body="  (model)=\n## The model\n\n$$\nx\n$$ (eq1)\n\n```{math}\n:label: eq2\ny\n```\n\n(own)=\n"))
 
