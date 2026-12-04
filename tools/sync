@@ -193,8 +193,9 @@ def parse_mark(key, mark):
     def bad(why):
         raise SystemExit(
             f"error: series '{key}' in {MANIFEST_PATH} has a malformed `{CUTOVER_FIELD}:` mark: {why}.\n"
-            f"       `tools/promote --switch {key}` writes it as "
-            f"`{CUTOVER_FIELD}: {{date: 'YYYY-MM-DD', pin: <the 40-hex commit>}}`."
+            f"       Correct the line by hand (`tools/promote --switch {key}` reads it too, so it cannot): "
+            f"`{CUTOVER_FIELD}: {{date: 'YYYY-MM-DD', pin: <the 40-hex commit>}}`, with "
+            "`accepted: {pin, date}` beside them once a re-run of the switch has accepted a later pin."
         )
 
     def day(value, name):

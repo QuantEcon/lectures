@@ -525,8 +525,9 @@ def parse_mark(key, mark):
     def bad(why):
         raise SystemExit(
             f"error: series '{key}' in {MANIFEST_PATH} has a malformed `{CUTOVER_FIELD}:` mark: {why}.\n"
-            f"       `tools/promote --switch {key}` writes it as "
-            f"`{CUTOVER_FIELD}: {{date: 'YYYY-MM-DD', pin: <the 40-hex commit>}}`."
+            f"       Correct the line by hand (`tools/promote --switch {key}` reads it too, so it cannot): "
+            f"`{CUTOVER_FIELD}: {{date: 'YYYY-MM-DD', pin: <the 40-hex commit>}}`, with "
+            "`accepted: {pin, date}` beside them once a re-run of the switch has accepted a later pin."
         )
 
     def day(value, name):
@@ -2098,14 +2099,22 @@ def main(argv=None):
     # The switch also reads the series it switches, on a re-run too.
     read = considered + ([args.switch] if args.switch and args.switch not in considered else [])
     missing = [s for s in read if not mirror_lectures(s).is_dir()]
-    if missing:
+    unread = [s for s in missing if s != args.switch]
+    if unread:
         sys.stderr.write(
             "error: mirror missing for: "
-            + ", ".join(missing)
+            + ", ".join(unread)
             + "\n       Run `tools/sync "
-            + " ".join(missing)
+            + " ".join(unread)
             + "` first (dedup must see every non-excluded series).\n"
         )
+    if args.switch in missing:
+        sys.stderr.write(
+            f"error: mirror missing for: {args.switch}\n       Run `tools/sync {args.switch}` first: the switch "
+            f"checks that {args.switch}'s mirror is at the pin its mark records, on a re-run too (a `tools/sync` "
+            "that names no keys leaves a cut-over series' mirror alone).\n"
+        )
+    if missing:
         return 1
     for slug in map_slugs_held_nowhere(canonical_map, live, consumers):
         print(

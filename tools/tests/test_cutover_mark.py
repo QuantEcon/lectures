@@ -297,6 +297,29 @@ def test_promote_refuses_while_mark_and_ledger_disagree(make_repo):
     assert "For intro, restore intro's `cutover:` line in sync/manifest.yml (git history has it)." in res.stderr
 
 
+def test_toc_retirement_never_asks_a_marked_series(make_repo):
+    # A cut-over series is neither a holder nor an unseen series: its mirror,
+    # left stale on disk or gone, never keeps a dropped lecture from retiring.
+    repo = consumer_repo(make_repo)
+    assert repo.promote("--switch", "dp").returncode == 0
+    (repo.root / "mirror" / "intermediate" / "lectures" / "lake.md").unlink()
+    repo.toc("intermediate", ["mccall"])
+    repo.move_pin("intermediate")
+    assert (repo.root / "mirror" / "dp" / "lectures" / "lake.md").is_file()  # dp's old mirror still holds it
+
+    res = repo.promote("--toc", "intermediate", "--dry-run")
+
+    assert res.returncode == 0, res.stderr
+    assert "[lake] would retire: lectures/lake.md and its ledger entry" in res.stdout
+    assert "still holds" not in res.stdout
+
+    shutil.rmtree(repo.root / "mirror" / "dp")  # and with it gone, nothing is unseen
+    res = repo.promote("--toc", "intermediate", "--dry-run")
+    assert res.returncode == 0, res.stderr
+    assert "[lake] would retire: lectures/lake.md and its ledger entry" in res.stdout
+    assert "could not be checked" not in res.stdout
+
+
 def test_switch_a_consumer(make_repo):
     # C1-13: dp's switch writes the mark, drops dp's superseded copies, its
     # pins and its toc watch, and changes no lecture. C1-25: no watch is left
@@ -344,7 +367,11 @@ def test_switch_a_consumer(make_repo):
     # Nothing needs dp's mirror any more.
     shutil.rmtree(repo.root / "mirror" / "dp")
     assert repo.promote("--refresh").returncode == 0
-    assert repo.promote("--switch", "dp").returncode == 1  # a re-run reads dp's mirror: `tools/sync dp` first
+    res = repo.promote("--switch", "dp")  # a re-run reads dp's mirror: `tools/sync dp` first
+    assert res.returncode == 1
+    assert ("error: mirror missing for: dp\n       Run `tools/sync dp` first: the switch checks that dp's mirror "
+            "is at the pin its mark records, on a re-run too") in res.stderr
+    assert "dedup must see" not in res.stderr
 
 
 def test_switch_a_consumer_accepts_a_moved_pin(make_repo):
@@ -514,6 +541,7 @@ def test_mark_is_read_and_pool_is_reserved(make_repo, mark, why):
         res = repo.run(tool, *args)
         assert res.returncode == status, (tool, res.stdout, res.stderr)
         assert "series 'dp'" in res.stderr and "malformed `cutover:` mark" in res.stderr and why in res.stderr, tool
+        assert "Correct the line by hand (`tools/promote --switch dp` reads it too, so it cannot)" in res.stderr, tool
         assert "Traceback" not in res.stderr, tool
 
     # `pool` is the canonical value of a lecture the pool owns: no series' key.
