@@ -35,8 +35,9 @@ series may take it.
 The page-history boundary of a cut-over series is in two parts, both from
 the records: the series side is the mark's ``pin``, which never changes (a
 pin accepted later goes in ``accepted``); the monorepo side is the commit
-that added the series' ``cutover:`` line to ``sync/manifest.yml``, found from
-git history. ``--boundary SERIES`` prints both. Dates are UTC.
+that added the series' ``cutover:`` line to ``sync/manifest.yml`` (on main,
+the cutover pull request's merge commit), found from git history.
+``--boundary SERIES`` prints both. Dates are UTC.
 
 Usage
 -----
@@ -59,7 +60,8 @@ Flags
                  print the page-history boundary of a cut-over series: its
                  mark's pin, and the commit that added the mark (needs the
                  full history of this repository). Exit 2 if SERIES is not
-                 marked, no commit adds the mark, or the history is shallow.
+                 marked, no commit adds the mark, the history is shallow,
+                 or git cannot read it.
     -h/--help    show help and exit.
 
 Neither ``--update`` nor ``--pin-only`` ever re-pins a series marked
