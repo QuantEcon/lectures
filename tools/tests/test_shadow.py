@@ -1216,3 +1216,37 @@ def test_a_file_not_there_is_none_and_any_other_failure_an_error(tool, fake_gh):
         fake_gh(message)
         with pytest.raises(tool.ShadowError, match=re.escape(message)):
             tool.fetch_text("a/b", "environment.yml", commit)
+
+
+# --------------------------------------------------------------------------- #
+# The archives' size (review, #149)                                           #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("cap, value", [("MAX_MEMBERS", 3), ("MAX_BYTES", 9)])
+def test_a_release_archive_past_the_caps_is_refused_before_anything_is_written(tool, tmp_path, monkeypatch, cap, value):
+    tarball = make_tar(tmp_path / "a.tar.gz", GOOD)   # 4 members, 10 bytes
+    monkeypatch.setattr(tool, cap, value)
+    dest = tmp_path / "r"
+    assert tool.main(["extract", "--checksum", str(checksum_for(tarball)), str(tarball), str(dest)]) == 1
+    assert not dest.exists()
+    monkeypatch.setattr(tool, cap, value + 1)
+    assert tool.main(["extract", "--checksum", str(checksum_for(tarball)), str(tarball), str(dest)]) == 0
+
+
+@pytest.mark.parametrize("cap, value", [("MAX_MEMBERS", 3), ("MAX_BYTES", 6)])
+def test_a_build_artefact_past_the_caps_is_refused_before_anything_is_written(tool, tmp_path, monkeypatch, cap, value):
+    archive = make_zip(tmp_path / "build.zip", BUILD)   # 4 members; html/ holds 7 bytes
+    monkeypatch.setattr(tool, cap, value)
+    dest = tmp_path / "b"
+    assert tool.main(["extract-build", "--digest", digest_of(archive), str(archive), str(dest)]) == 1
+    assert not dest.exists()
+    monkeypatch.setattr(tool, cap, value + 1)
+    assert tool.main(["extract-build", "--digest", digest_of(archive), str(archive), str(dest)]) == 0
+
+
+def test_a_build_member_whose_data_does_not_match_its_record_is_refused(tool, tmp_path):
+    archive = make_zip(tmp_path / "build.zip", BUILD)
+    data = bytearray(archive.read_bytes())
+    at = data.index(b"<html>")
+    data[at:at + 6] = b"<HTML>"   # the CRC no longer matches
+    archive.write_bytes(bytes(data))
+    assert tool.main(["extract-build", "--digest", digest_of(archive), str(archive), str(tmp_path / "b")]) == 1
