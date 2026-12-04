@@ -15,6 +15,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import re
 import tarfile
 from pathlib import Path
@@ -110,7 +111,7 @@ class FakeGitHub:
             for rel in self.releases.get(m.group(1), []):
                 if rel["tag_name"] == m.group(2):
                     return json.dumps(rel).encode()
-            raise self.tool.ShadowError(f"`gh api {path}` failed (exit 1): HTTP 404: Not Found")
+            raise self.tool.GitHubError(f"`gh api {path}` failed (exit 1): gh: Not Found (HTTP 404)", 404)
         m = re.fullmatch(r"repos/([^/]+/[^/]+)/releases\?per_page=100", path)
         if m:
             return json.dumps(self.releases.get(m.group(1), [])).encode()
@@ -121,7 +122,7 @@ class FakeGitHub:
         m = re.fullmatch(r"repos/([^/]+/[^/]+)/contents/(.+)\?ref=(\w+)", path)
         if m and (m.group(1), m.group(2), m.group(3)) in self.files:
             return self.files[(m.group(1), m.group(2), m.group(3))].encode()
-        raise self.tool.ShadowError(f"`gh api {path}` failed (exit 1): HTTP 404: Not Found")
+        raise self.tool.GitHubError(f"`gh api {path}` failed (exit 1): gh: Not Found (HTTP 404)", 404)
 
 
 @pytest.fixture
@@ -853,7 +854,7 @@ class FakeGitHubWithRuns(FakeGitHub):
             self.calls.append(path)
             table = self.listings if m.group(2) else self.runs
             if int(m.group(1)) not in table:
-                raise self.tool.ShadowError(f"`gh api {path}` failed (exit 1): HTTP 404: Not Found")
+                raise self.tool.GitHubError(f"`gh api {path}` failed (exit 1): gh: Not Found (HTTP 404)", 404)
             return json.dumps(table[int(m.group(1))]).encode()
         return super().__call__(path, accept)
 
@@ -1177,3 +1178,41 @@ def test_the_record_s_addresses_are_built_from_checked_parts(tool):
     build = tool.check_build_run(a_run(html_url="https://github.com/test/programming/actions/runs/1\n::x"),
                                  "test/programming", "main", wanted="46345650663")
     assert build["url"] == "https://github.com/test/programming/actions/runs/46345650663"
+
+
+# --------------------------------------------------------------------------- #
+# A file not there is a 404, and only a 404 (review, #149)                    #
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def fake_gh(tmp_path, monkeypatch):
+    """A ``gh`` first on PATH that fails as gh does, with the message given."""
+    def make(stderr, rc=1):
+        bin_dir = tmp_path / "gh-bin"
+        bin_dir.mkdir(exist_ok=True)
+        gh = bin_dir / "gh"
+        gh.write_text(f"#!/bin/sh\nprintf '%s\\n' {json.dumps(stderr)} >&2\nexit {rc}\n", encoding="utf-8")
+        gh.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return make
+
+
+def test_gh_s_http_status_is_read_from_its_message(tool, fake_gh):
+    fake_gh("gh: Not Found (HTTP 404)")
+    with pytest.raises(tool.GitHubError) as err:
+        tool.gh_api("repos/a/b/contents/x?ref=" + "4" * 40)
+    assert err.value.status == 404
+    fake_gh("error connecting to api.github.com")
+    with pytest.raises(tool.GitHubError) as err:
+        tool.gh_api("repos/a/b/contents/x?ref=" + "4" * 40)
+    assert err.value.status is None
+
+
+def test_a_file_not_there_is_none_and_any_other_failure_an_error(tool, fake_gh):
+    commit = "0404" + "a" * 36   # a SHA with 404 in it, as any may have
+    fake_gh("gh: Not Found (HTTP 404)")
+    assert tool.fetch_text("a/b", "environment.yml", commit) is None
+    for message in ("gh: Server Error (HTTP 502)", "gh: API rate limit exceeded (HTTP 403)",
+                    "error connecting to api.github.com"):
+        fake_gh(message)
+        with pytest.raises(tool.ShadowError, match=re.escape(message)):
+            tool.fetch_text("a/b", "environment.yml", commit)
