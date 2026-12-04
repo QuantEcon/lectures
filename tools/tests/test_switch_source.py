@@ -619,6 +619,30 @@ def test_switch_drops_a_divergent_copy_and_the_interim_mark(make_repo):
     assert "the map entry settles nothing and can be removed" in res.stdout
 
 
+def test_switch_says_a_divergent_copy_had_changed(make_repo):
+    # programming lists its own kesten, which the canonical map settles for
+    # jax: its copy is recorded as divergent, which R6 takes as programming's
+    # own (the switch drops it, listed). A divergent copy that changed since
+    # it was recorded says so, as a watched copy's row does: nothing reports
+    # it once the row is gone.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "kesten", lecture_text("A different Kesten"))
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names", "kesten"])
+    repo.write_canonical_map({"kesten": "jax"})
+    assert repo.promote("--toc", "programming").returncode == 0
+    assert repo.drift_check("--accept-toc", "programming").returncode == 0
+    assert [i["series"] for i in repo.entry("kesten")["divergent"]] == ["programming"]
+    repo.lecture("programming", "kesten", lecture_text("A different Kesten, edited again"))
+    repo.move_pin("programming")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert ("[kesten] programming's own version of kesten is dropped (divergent): it differs from jax's, which the "
+            "pool holds, so where programming's site lists kesten it will publish jax's text; kesten stays canonical "
+            "in jax (programming's copy had changed since it was recorded)\n") in res.stdout
+
+
 def test_switch_refuses_a_bibliography_source(make_repo):
     # R5 (K4): the merged bibliography is still generated from the files of
     # the series sync/bib.yml lists; a home for a cut-over series' own comes
@@ -810,6 +834,56 @@ def test_switch_refuses_a_listed_name_the_pool_holds_as_another_series_lecture(m
     assert repo.entry("lake")["canonical"] == "intro"
     assert names_series(repo, "programming") == []
     assert repo.drift_check().returncode == 0
+
+
+def test_switch_reads_the_toc_of_a_series_it_does_not_watch(make_repo):
+    # R6 for a series with no toc watch (no sync/toc.yml entry): there is no
+    # recorded toc to compare, but each lecture its toc lists is still
+    # checked, so one the pool lacks is refused, and so is a name the pool
+    # holds as another series' lecture.
+    repo = promoted(estate(make_repo))
+    toc_state = repo.root / "sync" / "toc.yml"
+    recorded = yaml.safe_load(toc_state.read_text(encoding="utf-8"))
+    del recorded["programming"]
+    toc_state.write_text(yaml.safe_dump(recorded, sort_keys=False), encoding="utf-8")
+    repo.lecture("programming", "brand_new", lecture_text("Brand new"))
+    repo.lecture("programming", "lake", lecture_text("Programming's own lake, a different lecture"))
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names", "brand_new", "lake"])
+    repo.move_pin("programming")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [lectures/brand_new.md] is listed in programming's lectures/_toc.yml and is not in the pool (the "
+        "drift-check's `toc-unpromoted`): once programming is cut over nothing reads its toc, so it would never "
+        f"reach the pool. Promote it first: {TOC_COMMAND}\n"
+        + name_shared("lake", "intro")
+    )
+    assert files(repo) == before
+
+
+def test_a_malformed_entry_is_r3s_alone(make_repo):
+    # An entry canonical in programming that records no copy of programming's
+    # is R3's malformed ledger; R6 takes an entry canonical in the series as
+    # its own, so it does not report the lecture again as another's.
+    repo = promoted(estate(make_repo))
+    ledger = repo.ledger()
+    ledger["lectures/numba.md"]["sources"] = []
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [lectures/numba.md] records no copy of programming's under `sources`: the ledger is malformed; "
+        "restore it from git\n"
+    )
+    assert files(repo) == before
 
 
 # --------------------------------------------------------------------------- #
