@@ -2087,19 +2087,32 @@ def main(argv=None):
             )
             return 1
     # Each mirror must be the one its pin names: a refresh on a mirror behind
-    # its pin would stamp the new pin on the old text.
+    # its pin would stamp the new pin on the old text. An excluded series is
+    # not considered, but its mirror, when it is on disk, is still read (the
+    # copies a run leaves out, the holders a retirement asks after, the
+    # canonical map's checks), so it must be at its pin too; one that is
+    # absent is simply not read.
     lagging = mirror_pin_problems(read, state)
-    if lagging:
+    left_out_lagging = mirror_pin_problems(
+        [s for s in live if s in excluded and (MIRROR_DIR / s).is_dir()], state
+    )
+    if lagging or left_out_lagging:
         for _, why in lagging:
             sys.stderr.write(f"error: {why}.\n")
-        again = (
-            "`tools/promote --refresh` again (CI adds `--exclude $PROMOTE_EXCLUDE`, from "
-            ".github/workflows/drift-check.yml)" if args.refresh else "this command again"
-        )
-        sys.stderr.write(
-            f"       Run `tools/sync {' '.join(s for s, _ in lagging)}`, then {again}: nothing is "
-            "promoted from a mirror that is not at its pin.\n"
-        )
+        if lagging:
+            again = (
+                "`tools/promote --refresh` again (CI adds `--exclude $PROMOTE_EXCLUDE`, from "
+                ".github/workflows/drift-check.yml)" if args.refresh else "this command again"
+            )
+            sys.stderr.write(
+                f"       Run `tools/sync {' '.join(s for s, _ in lagging)}`, then {again}: nothing is "
+                "promoted from a mirror that is not at its pin.\n"
+            )
+        for series, why in left_out_lagging:
+            sys.stderr.write(
+                f"error: {why}: run `tools/sync {series}`, or remove mirror/{series} to leave it unread. "
+                f"{series} is excluded, but a mirror of it on disk is still read.\n"
+            )
         return 1
 
     ledger_lectures, ledger_assets = load_ledger()

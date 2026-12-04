@@ -151,6 +151,47 @@ def test_promote_refuses_a_mirror_behind_its_pin(make_repo):
     assert repo.entry("mccall")["promoted_at"]["intermediate"] == repo.pin("intermediate")
 
 
+def test_promote_refuses_an_excluded_mirror_behind_its_pin(make_repo):
+    # An excluded series is not considered, but a mirror of it on disk is
+    # still read: here a retirement asks whether advanced still holds the
+    # lecture intermediate dropped. Its mirror is behind its pin, which holds
+    # it, so a run on the old text would retire a lecture advanced publishes.
+    repo = make_repo(["intermediate", "advanced"])
+    for slug in ("mccall", "lqcontrol"):
+        repo.lecture("intermediate", slug, lecture_text(slug))
+    repo.toc("intermediate", ["mccall", "lqcontrol"])
+    assert repo.promote("--toc", "intermediate").returncode == 0
+    (repo.root / "mirror" / "intermediate" / "lectures" / "lqcontrol.md").unlink()
+    repo.toc("intermediate", ["mccall"])
+    repo.move_pin("intermediate")
+    old = repo.pin("advanced")
+    repo.move_pin("advanced", mirror=False)  # advanced's new pin holds lqcontrol; its mirror is the old one
+    before = files(repo)
+
+    res = repo.promote("--toc", "intermediate", "--exclude", "advanced")
+
+    assert res.returncode == 1
+    assert (f"error: mirror/advanced is at {old[:7]}, its pin is {repo.pin('advanced')[:7]}: run "
+            "`tools/sync advanced`, or remove mirror/advanced to leave it unread.") in res.stderr
+    assert "lectures/lqcontrol.md" in repo.ledger()
+    assert files(repo) == before
+
+    # An excluded mirror that is not on disk is not read, so it is no bar.
+    shutil.copytree(repo.root / "mirror" / "advanced", repo.root / "advanced.kept")
+    shutil.rmtree(repo.root / "mirror" / "advanced")
+    res = repo.promote("--toc", "intermediate", "--exclude", "advanced", "--dry-run")
+    assert res.returncode == 0, res.stderr
+
+    # `tools/sync advanced` rebuilds it at its pin: advanced still holds the
+    # lecture, so it is not retired.
+    shutil.move(repo.root / "advanced.kept", repo.root / "mirror" / "advanced")
+    repo.lecture("advanced", "lqcontrol", lecture_text("lqcontrol"))
+    repo.write_mirror_pin("advanced", repo.pin("advanced"))
+    res = repo.promote("--toc", "intermediate", "--exclude", "advanced")
+    assert res.returncode == 0, res.stderr
+    assert "lectures/lqcontrol.md" in repo.ledger()
+
+
 def test_promote_never_considers_a_marked_series(make_repo):
     # N2: a cut-over series is not an excluded one. Nothing of it is read or
     # recorded, and nothing waits on its mirror.
