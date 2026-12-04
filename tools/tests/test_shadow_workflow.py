@@ -425,3 +425,58 @@ def test_each_other_outcome_gets_its_line(tmp_path, env, line):
 def test_a_failed_staging_and_a_failed_comparison_both_show(tmp_path):
     summary = run_result(tmp_path, STAGE="failure", COMPARE="failure", RC="2")
     assert "Staging failed" in summary and "tools/site-compare exit 2" in summary
+
+
+# --------------------------------------------------------------------------- #
+# The archives are checked before they are read (review, #149)                #
+# --------------------------------------------------------------------------- #
+UNPACK = {
+    "Verify and unpack the release": (
+        'uv run --script tools/shadow extract --checksum="$RUNNER_TEMP/release/$CHECKSUM" '
+        '"$RUNNER_TEMP/release/$TARBALL" "$RUNNER_TEMP/release-html"',
+        {"TARBALL": "a-html-t.tar.gz", "CHECKSUM": "a-html-checksum.txt"},
+        ["run", "--script", "tools/shadow", "extract", "--checksum={t}/release/a-html-checksum.txt",
+         "{t}/release/a-html-t.tar.gz", "{t}/release-html"]),
+    "Verify and unpack the series' build": (
+        'uv run --script tools/shadow extract-build --digest="$DIGEST" "$RUNNER_TEMP/build.zip" '
+        '"$RUNNER_TEMP/build-html"',
+        {"DIGEST": "sha256:" + "ab" * 32},
+        ["run", "--script", "tools/shadow", "extract-build", "--digest=sha256:" + "ab" * 32, "{t}/build.zip",
+         "{t}/build-html"]),
+}
+
+
+@pytest.mark.parametrize("name", sorted(UNPACK))
+def test_each_archive_is_verified_and_unpacked_by_tools_shadow(name):
+    s = step("compare", name)
+    assert s["run"] == UNPACK[name][0]
+    assert "continue-on-error" not in s
+    steps = jobs()["compare"]["steps"]
+    assert steps.index(s) < steps.index(step("compare", "Compare the site with the series"))
+
+
+@pytest.mark.parametrize("name", sorted(UNPACK))
+@pytest.mark.parametrize("rc", [0, 1, 2])
+def test_the_unpack_step_runs_the_tool_and_fails_with_it(tmp_path, name, rc):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "uv-args"
+    (bin_dir / "uv").write_text(f"#!{sys.executable}\nimport json, sys\nopen({str(log)!r}, 'w').write("
+                                f"json.dumps(sys.argv[1:]))\nsys.exit({rc})\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    _, env, expected = UNPACK[name]
+    res = subprocess.run(["bash", "-eo", "pipefail", "-c", step("compare", name)["run"]], cwd=tmp_path,
+                         capture_output=True, text=True,
+                         env={**os.environ, **env, "RUNNER_TEMP": str(tmp_path),
+                              "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
+    assert json.loads(log.read_text()) == [a.format(t=tmp_path) for a in expected]
+    assert res.returncode == rc
+
+
+def test_the_comparison_reads_the_folders_the_unpacking_wrote():
+    run = step("compare", "Compare the site with the series")["run"]
+    assert 'compare "$RUNNER_TEMP/build-html" "$BUILD_LAG"' in run
+    assert run.count('compare "$RUNNER_TEMP/release-html" "$LAG"') == 2
+    assert '"$RUNNER_TEMP/candidate"' in run
+    download = step("compare", "Download the site's HTML")
+    assert download["with"]["path"] == "${{ runner.temp }}/candidate"
