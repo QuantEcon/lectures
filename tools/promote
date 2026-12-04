@@ -2341,8 +2341,11 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
       (QuantEcon/project-monorepo#163);
     * (R6) the series' toc at its pin is the one ``sync/toc.yml`` records
       (no outstanding ``toc-changed``), and every lecture it lists is in the
-      pool (no ``toc-unpromoted``): once the series is cut over nothing reads
-      its toc, so a lecture it lists that the pool lacks would be lost unseen.
+      pool (no ``toc-unpromoted``) as the series' own: canonical in it, or
+      recording its copy (no outstanding ``name-shared``). Once the series
+      is cut over nothing reads its toc, so a lecture it lists that the pool
+      lacks, or holds only as another series' different lecture, would be
+      lost unseen.
 
     Then each entry canonical in it becomes ``canonical: pool`` with
     ``switched_at: {series, pin, date, digest, pool}`` (its copy at the pin,
@@ -2655,10 +2658,12 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         ))
 
     # R6: the series' toc at its pin is the one sync/toc.yml records, and
-    # every lecture it lists is in the pool. Once the series is cut over
-    # nothing reads its toc (the drift-check's toc watch, names check and
-    # sites check all skip it), so a lecture it lists that the pool does not
-    # hold would be left out for good, unseen.
+    # every lecture it lists is in the pool as its own (canonical in it, or
+    # its copy recorded). Once the series is cut over nothing reads its toc
+    # (the drift-check's toc watch, names check and sites check all skip
+    # it), so a lecture it lists that the pool does not hold, or holds only
+    # as another series' different lecture, would be left out for good,
+    # unseen.
     toc_path = mirror_lectures(series) / "_toc.yml"
     toc_record = (toc_state or {}).get(series) if watched else None
     toc_record = toc_record if isinstance(toc_record, dict) else {}
@@ -2684,13 +2689,38 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         ))
     elif toc_path.is_file():
         for slug in toc_slugs(series):
-            if slug not in SITE_PAGES and f"lectures/{slug}.md" not in ledger_lectures:
+            key = f"lectures/{slug}.md"
+            if slug in SITE_PAGES:
+                continue
+            if key not in ledger_lectures:
                 reasons.append((
-                    f"lectures/{slug}.md",
+                    key,
                     f"is listed in {series}'s lectures/_toc.yml and is not in the pool (the drift-check's "
                     f"`toc-unpromoted`): once {series} is cut over nothing reads its toc, so it would never reach "
                     f"the pool. Promote it first: {toc_command}",
                 ))
+                continue
+            # In the pool by name is not enough: the pool's lecture of that
+            # name must be the series' own, or record the series' copy. A
+            # name it shares with another series' different lecture (the
+            # drift-check's `name-shared`, outstanding) would otherwise be
+            # closed unseen: its lecture lost, and its site publishing the
+            # other's text under the name.
+            entry = ledger_lectures[key]
+            if entry.get("canonical") == series or any(
+                names(i) for field in ("sources", "divergent", "superseded") for i in entry.get(field) or []
+            ):
+                continue
+            holder = "the pool" if is_pool(entry) else str(entry.get("canonical"))
+            reasons.append((
+                key,
+                f"is listed in {series}'s lectures/_toc.yml, and the pool's {slug} is canonical in {holder} with no "
+                f"copy of {series}'s recorded. Once {series} is cut over nothing reads its toc: if {series}'s {slug} "
+                f"is a different lecture (the drift-check's `name-shared`), it would be lost unseen, and its site "
+                f"would publish {holder}'s {slug} under the name. Reconcile it in {series} first, as the "
+                "drift-check's issue says (rename one copy with a redirect, or merge the two into one lecture); "
+                f"then, or now if it is the same lecture, record {series}'s copy: {toc_command}",
+            ))
 
     # Whatever still names the series once the plan is applied: none should.
     toc_after = {k: v for k, v in (toc_state or {}).items() if k != series}

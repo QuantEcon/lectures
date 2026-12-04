@@ -10,10 +10,10 @@ refuses, writing nothing and listing every reason, unless no canonical-map
 line or interim entry names the series (R2), the pool holds its copies at
 its pin, by content (R3), each shared file has another source at the pool's
 version (R4), it feeds no bibliography (R5), and its toc is the one
-recorded, every lecture it lists in the pool (R6); R1, every mirror at its
-pin, is promote's own check. A re-run after the pin moved accepts the pin
-only if no switched lecture's text changed since, or with ``--accept-pin``,
-and says what it did not compare."""
+recorded, every lecture it lists in the pool as its own (R6); R1, every
+mirror at its pin, is promote's own check. A re-run after the pin moved
+accepts the pin only if no switched lecture's text changed since, or with
+``--accept-pin``, and says what it did not compare."""
 
 import hashlib
 import importlib.machinery
@@ -746,6 +746,70 @@ def test_switch_refuses_a_watched_toc_gone_upstream(make_repo):
         "what follows it here, first\n"
     )
     assert files(repo) == before
+
+
+def name_shared(slug, holder):
+    """R6's refusal line for a lecture programming lists whose pool entry is
+    ``holder``'s and records no copy of programming's."""
+    return (
+        f"       [lectures/{slug}.md] is listed in programming's lectures/_toc.yml, and the pool's {slug} is canonical "
+        f"in {holder} with no copy of programming's recorded. Once programming is cut over nothing reads its toc: "
+        f"if programming's {slug} is a different lecture (the drift-check's `name-shared`), it would be lost "
+        f"unseen, and its site would publish {holder}'s {slug} under the name. Reconcile it in programming first, "
+        "as the drift-check's issue says (rename one copy with a redirect, or merge the two into one lecture); "
+        f"then, or now if it is the same lecture, record programming's copy: {TOC_COMMAND}\n"
+    )
+
+
+def test_switch_refuses_a_listed_name_the_pool_holds_as_another_series_lecture(make_repo):
+    # R6 (review D1): in the pool by name is not enough. programming writes
+    # its own lake, a different lecture from intro's (canonical intro in the
+    # pool), and lists it. `--toc programming` refuses it as a same-name
+    # collision; the toc is recorded all the same (re-accepting clears
+    # `toc-changed` and promotes nothing), leaving `name-shared` open. The
+    # switch would close it unseen: programming's lake lost, its site
+    # publishing intro's under the name. Refused, nothing written.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "lake", lecture_text("Programming's own lake, a different lecture"))
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names", "lake"])
+    repo.move_pin("programming")
+    res = repo.promote("--toc", "programming")
+    assert res.returncode == 1 and "[lake] FAILED: lake.md differs across series" in res.stderr
+    assert repo.drift_check("--accept-toc", "programming").returncode == 0
+    drift = repo.drift_check().stdout
+    assert ("[name-shared] lectures/lake.md: programming and intro both publish a lecture named lake, and they are "
+            "different lectures") in drift
+    assert "[toc-" not in drift
+    refusal = "error: programming cannot be switched yet, so nothing was written:\n" + name_shared("lake", "intro")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == refusal
+    assert files(repo) == before
+
+    # Reconciled upstream (the two merged into intro's lecture): the same
+    # lecture under the name, which the drift-check no longer reports, but
+    # programming's copy is not recorded until `--toc` records it, and the
+    # switch takes only what the pool records as programming's.
+    repo.lecture("programming", "lake", lecture_text("Lake", refs=[COMMON]))
+    repo.move_pin("programming", 3)
+    assert repo.drift_check().returncode == 0
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr == refusal
+    assert repo.promote("--toc", "programming").returncode == 0
+    assert [i["series"] for i in repo.entry("lake")["sources"]] == ["intro", "programming"]
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert ("[lake] programming's copy of lake is no longer recorded (sources); lake stays canonical in intro\n"
+            in res.stdout)
+    assert repo.entry("lake")["canonical"] == "intro"
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
 
 
 # --------------------------------------------------------------------------- #
