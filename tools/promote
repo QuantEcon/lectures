@@ -1922,7 +1922,7 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
             "sync/toc.yml` shows the records the switch removed and their return. Then remove the restored records "
             f"by hand: `tools/drift-check` lists each as a `cutover-record` violation ({series}'s `superseded` "
             f"entries, its `promoted_at` pins and its watch in sync/toc.yml). Do not check out sync/ledger.yml from "
-            "the cutover commit, which would also undo the stale pull request's own changes. Then run "
+            "the cutover commit, which would also undo every ledger change since, the stale pull request's own among them. Then run "
             f"`tools/promote --switch {series}` again, which records {pin} as `accepted` and leaves the mark's pin, "
             "the boundary, alone.\n"
         )

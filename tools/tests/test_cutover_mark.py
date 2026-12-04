@@ -492,7 +492,7 @@ def test_switch_refusal_names_the_remedy_for_rows_restored_after_a_moved_pin(mak
             "shows the records the switch removed and their return. Then remove the restored records by hand: "
             "`tools/drift-check` lists each as a `cutover-record` violation (dp's `superseded` entries, its "
             "`promoted_at` pins and its watch in sync/toc.yml). Do not check out sync/ledger.yml from the cutover "
-            "commit, which would also undo the stale pull request's own changes. Then run `tools/promote --switch "
+            "commit, which would also undo every ledger change since, the stale pull request's own among them. Then run `tools/promote --switch "
             f"dp` again, which records {moved} as `accepted` and leaves the mark's pin, the boundary, alone.\n"
             ) in res.stderr
     assert (f"error: dp's `cutover:` mark in sync/manifest.yml names pin {pin}, but dp's pin in sync/state.yml is "
