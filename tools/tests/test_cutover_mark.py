@@ -434,8 +434,8 @@ def test_switch_refuses_a_hand_written_mark_with_a_mistyped_pin(make_repo):
     assert res.returncode == 1
     assert (f"error: dp's `cutover:` mark in sync/manifest.yml names pin {typo}, but dp's pin in sync/state.yml is "
             f"{pin}, and dp's records are still there (2 superseded copies and 2 pins in sync/ledger.yml and its toc "
-            "watch in sync/toc.yml), which the switch removes: most likely the mark was written by hand and the "
-            "switch has not run for it") in res.stderr
+            "watch in sync/toc.yml), which the switch removes before it writes a mark: most likely the mark was "
+            "written by hand and the switch has not run for it") in res.stderr
     assert f"If the mark's pin is mistyped, correct the line to `pin: {pin}`." in res.stderr
     assert files(repo) == before
 
@@ -450,7 +450,8 @@ def test_switch_refuses_a_hand_written_mark_with_a_mistyped_pin(make_repo):
     repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
     res = repo.promote("--switch", "dp")
     assert res.returncode == 1
-    assert "and dp's records are still there (its toc watch in sync/toc.yml), which the switch removes" in res.stderr
+    assert ("and dp's records are still there (its toc watch in sync/toc.yml), which the switch removes before it "
+            "writes a mark") in res.stderr
 
     # Corrected, it is kept as it is, and nothing is accepted beside it.
     path.write_text(path.read_text(encoding="utf-8").replace(typo, pin), encoding="utf-8")
@@ -466,7 +467,8 @@ def test_switch_refusal_names_the_remedy_for_rows_restored_after_a_moved_pin(mak
     # merge-window race), and a pull request from before the cutover, merged
     # after it, brought dp's rows back. The mark is right, and correcting it
     # or taking it out would move the page-history boundary, so the refusal
-    # names a third remedy: remove the restored rows and re-run, which
+    # names a third remedy, with how to tell the cases apart: remove the
+    # restored rows by hand (the drift-check lists them) and re-run, which
     # accepts the new pin and leaves the mark's pin alone.
     repo = consumer_repo(make_repo)
     rows = repo.ledger_path.read_bytes()
@@ -481,16 +483,32 @@ def test_switch_refusal_names_the_remedy_for_rows_restored_after_a_moved_pin(mak
     res = repo.promote("--switch", "dp")
 
     assert res.returncode == 1
-    assert ("If instead this mark has been on main since its switch and only the records came back (a pull request "
-            "from before the cutover, merged after it), the mark is right and neither of those applies, since each "
-            "would move the page-history boundary: remove the restored records (they are the pre-cutover ones) and "
-            f"run `tools/promote --switch dp` again, which then records {moved} as `accepted` and leaves the mark's "
-            "pin, the boundary, alone.") in res.stderr
+    assert ("\n       If instead this mark has been on main since its switch and only the records came back (a pull "
+            "request from before the cutover, merged after it), the mark is right and neither of those applies, "
+            "since each would move the page-history boundary. Check that first, because for a mistyped mark what "
+            "follows would make the typo the boundary for good: `tools/sync --boundary dp` prints the commit that "
+            "added the mark, which must be one already on main (if it finds none, or names a commit of the change "
+            "in hand, the mark is new, and the cases above apply), and `git log -p -- sync/ledger.yml sync/toc.yml` "
+            "shows the records the switch removed and their return. Then remove the restored records by hand: "
+            "`tools/drift-check` lists each as a `cutover-record` violation (dp's `superseded` entries, its "
+            "`promoted_at` pins and its watch in sync/toc.yml). Do not check out sync/ledger.yml from the cutover "
+            "commit, which would also undo the stale pull request's own changes. Then run `tools/promote --switch "
+            f"dp` again, which records {moved} as `accepted` and leaves the mark's pin, the boundary, alone.\n"
+            ) in res.stderr
     assert (f"error: dp's `cutover:` mark in sync/manifest.yml names pin {pin}, but dp's pin in sync/state.yml is "
             f"{moved}, and dp's records are still there (2 superseded copies and 2 pins in sync/ledger.yml), which "
-            "the switch removes: most likely the mark was written by hand") in res.stderr
+            "the switch removes before it writes a mark: most likely the mark was written by hand") in res.stderr
     assert "the switch has not run for this mark" not in res.stderr  # no longer asserted as fact
     assert files(repo) == before
+
+    # As the refusal says, the drift-check lists each restored record.
+    listed = [line.strip() for line in repo.drift_check().stdout.splitlines() if "[cutover-record]" in line]
+    assert listed == [
+        f"[cutover-record] lectures/{slug}.md {problem}: run `tools/promote --switch dp`"
+        for slug in ("lake", "mccall")
+        for problem in ("records dp's copy under `superseded`, and dp is cut over",
+                        "has a `promoted_at` pin for dp, which is cut over")
+    ]
 
     # The remedy: the restored rows out, and the switch again.
     repo.ledger_path.write_bytes(switched)

@@ -1836,10 +1836,11 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
     series' pin: one that does not is refused as most likely mistyped. The
     refusal cannot tell that from a switched mark whose pin moved and whose
     records a pull request from before the cutover brought back, so its
-    remedy names that case too: remove the restored records and re-run, which
-    accepts the new pin and leaves the mark's alone. An accepted pin's
-    ancestry is not checked (this tool works offline), so the switch says to
-    check it."""
+    remedy names that case too, with how to tell the two apart (``tools/sync
+    --boundary``, the ledger's history): remove the restored records by hand
+    and re-run, which accepts the new pin and leaves the mark's alone. An
+    accepted pin's ancestry is not checked (this tool works offline), so the
+    switch says to check it."""
     pin = ((state.get(series) or {}).get("sha") or "").strip()
     if not pin:
         sys.stderr.write(f"error: no pinned SHA for '{series}' in {STATE_PATH.name}: the mark records it; run `tools/sync --update {series}` first.\n")
@@ -1892,7 +1893,9 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
     # beside it. The known false positive: a mark switched at its pin, the
     # pin moved since (the merge-window race), and the records brought back
     # by a pull request from before the cutover. The mark is right there,
-    # and the remedy is to remove the restored records and re-run.
+    # and the remedy is to remove the restored records and re-run; followed
+    # for a mistyped mark, it would make the typo the boundary for good, so
+    # the message says how to tell the two apart first.
     if mark is not None and (rows or pins or watched) and pin not in (mark["pin"], effective_pin(mark)):
         held = []
         if rows or pins:
@@ -1903,18 +1906,25 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
             f"error: {series}'s `{CUTOVER_FIELD}:` mark in sync/manifest.yml names pin {mark['pin']}"
             + (f" (accepted {mark['accepted']['pin']})" if mark.get("accepted") else "")
             + f", but {series}'s pin in sync/state.yml is {pin}, and {series}'s records are still there "
-            f"({' and '.join(held)}), which the switch removes: most likely the mark was written by hand and the "
-            "switch has not run for it, and then it should name the pin the series is at. A mistyped pin would be "
-            "made permanent, so nothing was written.\n"
+            f"({' and '.join(held)}), which the switch removes before it writes a mark: most likely the mark was "
+            "written by hand and the switch has not run for it, and then it should name the pin the series is at. "
+            "A mistyped pin would be made permanent, so nothing was written.\n"
             f"       If the mark's pin is mistyped, correct the line to `pin: {pin}`. If it names the commit "
             f"{series} is to cut over at, take the line out, bring {series}'s pin there (`tools/sync --update "
             f"{series}` pins its branch's head; `tools/sync` never re-pins a marked series), then run `tools/sync "
-            f"{series}` and `tools/promote --switch {series}`, which writes the mark itself. If instead this mark "
-            "has been on main since its switch and only the records came back (a pull request from before the "
-            "cutover, merged after it), the mark is right and neither of those applies, since each would move the "
-            "page-history boundary: remove the restored records (they are the pre-cutover ones) and run "
-            f"`tools/promote --switch {series}` again, which then records {pin} as `accepted` and leaves the mark's "
-            "pin, the boundary, alone.\n"
+            f"{series}` and `tools/promote --switch {series}`, which writes the mark itself.\n"
+            "       If instead this mark has been on main since its switch and only the records came back (a pull "
+            "request from before the cutover, merged after it), the mark is right and neither of those applies, "
+            "since each would move the page-history boundary. Check that first, because for a mistyped mark what "
+            f"follows would make the typo the boundary for good: `tools/sync --boundary {series}` prints the commit "
+            "that added the mark, which must be one already on main (if it finds none, or names a commit of the "
+            "change in hand, the mark is new, and the cases above apply), and `git log -p -- sync/ledger.yml "
+            "sync/toc.yml` shows the records the switch removed and their return. Then remove the restored records "
+            f"by hand: `tools/drift-check` lists each as a `cutover-record` violation ({series}'s `superseded` "
+            f"entries, its `promoted_at` pins and its watch in sync/toc.yml). Do not check out sync/ledger.yml from "
+            "the cutover commit, which would also undo the stale pull request's own changes. Then run "
+            f"`tools/promote --switch {series}` again, which records {pin} as `accepted` and leaves the mark's pin, "
+            "the boundary, alone.\n"
         )
         return 1
     if mark is None:
