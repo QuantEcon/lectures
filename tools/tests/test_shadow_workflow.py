@@ -273,7 +273,7 @@ def test_staging_and_the_comparison_follow_a_good_build_and_not_each_other():
 # --------------------------------------------------------------------------- #
 # The comparison                                                               #
 # --------------------------------------------------------------------------- #
-def run_compare(tmp_path, rc, gpu="false", site_list=False, build="", rcs=None):
+def run_compare(tmp_path, rc, gpu="false", site_list=False, build="", rcs=None, no_report=False):
     """The compare step's script, with a uv that records each call's
     arguments and exits ``rc`` (or, call by call, each of ``rcs``) in
     site-compare's and tools/shadow merge's place."""
@@ -281,11 +281,16 @@ def run_compare(tmp_path, rc, gpu="false", site_list=False, build="", rcs=None):
     bin_dir.mkdir()
     log, count = tmp_path / "uv-calls", tmp_path / "uv-count"
     codes = list(rcs or [rc, rc, 0])
+    # As site-compare does, it writes report.json in --out (unless NO_REPORT).
     (bin_dir / "uv").write_text(
         f"#!{sys.executable}\nimport json, os, sys\n"
         f"n = int(open({str(count)!r}).read()) if os.path.exists({str(count)!r}) else 0\n"
         f"open({str(count)!r}, 'w').write(str(n + 1))\n"
         f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[3] == 'tools/site-compare' and not os.environ.get('NO_REPORT'):\n"
+        "    out = sys.argv[sys.argv.index('--out') + 1]\n"
+        "    os.makedirs(out, exist_ok=True)\n"
+        "    open(os.path.join(out, 'report.json'), 'w').write('{}')\n"
         f"sys.exit({codes!r}[n] if n < {len(codes)} else 0)\n", encoding="utf-8")
     (bin_dir / "uv").chmod(0o755)
     work = tmp_path / "work"
@@ -296,7 +301,7 @@ def run_compare(tmp_path, rc, gpu="false", site_list=False, build="", rcs=None):
     out = tmp_path / "github-output"
     env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(tmp_path),
            "GITHUB_OUTPUT": str(out), "SITE": "programming", "LAG": "numpy,pandas", "BUILD_LAG": "",
-           "GPU": gpu, "BUILD_ARTIFACT": build}
+           "GPU": gpu, "BUILD_ARTIFACT": build, **({"NO_REPORT": "1"} if no_report else {})}
     res = subprocess.run(["bash", "-eo", "pipefail", "-c", step("compare", "Compare the site with the series")["run"]],
                          cwd=work, capture_output=True, text=True, env=env)
     calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
@@ -307,7 +312,7 @@ def run_compare(tmp_path, rc, gpu="false", site_list=False, build="", rcs=None):
 def test_no_defect_or_defects_are_a_result_and_the_job_goes_on(tmp_path, rc):
     res, calls, out = run_compare(tmp_path, rc)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert f"rc={rc}" in out and len(calls) == 1
+    assert out == f"rc={rc}\n" and len(calls) == 1
 
 
 @pytest.mark.parametrize("rc", [2, 3, 127])
@@ -480,3 +485,18 @@ def test_the_comparison_reads_the_folders_the_unpacking_wrote():
     assert '"$RUNNER_TEMP/candidate"' in run
     download = step("compare", "Download the site's HTML")
     assert download["with"]["path"] == "${{ runner.temp }}/candidate"
+
+
+@pytest.mark.parametrize("rcs, worst", [([1, 0, 0], 1), ([0, 1, 0], 1), ([0, 0, 0], 0), ([1, 1, 0], 1)])
+def test_given_a_build_the_worse_status_is_kept(tmp_path, rcs, worst):
+    res, calls, out = run_compare(tmp_path, 0, build="15343964745", rcs=rcs)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert out == f"rc={worst}\n" and len(calls) == 3
+
+
+@pytest.mark.parametrize("rc, build", [(0, ""), (1, ""), (1, "15343964745")])
+def test_a_comparison_that_wrote_no_report_is_no_result(tmp_path, rc, build):
+    res, calls, out = run_compare(tmp_path, rc, build=build, no_report=True, rcs=[rc, rc, 0])
+    assert res.returncode == 3
+    assert out == "rc=3\n" and len(calls) == 1
+    assert "wrote no report.json" in res.stdout and "defects against" not in res.stdout

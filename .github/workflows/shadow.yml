@@ -416,20 +416,32 @@ jobs:
           if [ "$GPU" = true ]; then
             common+=(--gpu)
           fi
+          # rc, the output: the worse of the comparisons' statuses, written
+          # once they and the merge are done, or the failing one's.
+          worst=0
           compare() {
             set +e
             uv run --script tools/site-compare "$1" "$RUNNER_TEMP/candidate" "${common[@]}" --lag="$2" --out "$3"
             rc=$?
             set -e
-            echo "rc=$rc" >> "$GITHUB_OUTPUT"
+            # A comparison that ends with 0 or 1 has written its report; one
+            # that has not did not finish, whatever its status says.
+            if [ "$rc" -le 1 ] && [ ! -s "$3/report.json" ]; then
+              echo "::error::tools/site-compare exited $rc against $1 but wrote no report.json in $3, so the comparison did not finish"
+              rc=3
+            fi
             case "$rc" in
               0) echo "tools/site-compare: no defect against $1." ;;
               1) echo "tools/site-compare: defects against $1, which is a result (the report lists them), not a failure." ;;
               *)
+                echo "rc=$rc" >> "$GITHUB_OUTPUT"
                 echo "::error::tools/site-compare exited $rc against $1: the comparison itself failed (2 a usage error, 3 an error in the comparison), which is not a finding"
                 exit "$rc"
                 ;;
             esac
+            if [ "$rc" -gt "$worst" ]; then
+              worst=$rc
+            fi
           }
           out="$RUNNER_TEMP/shadow-$SITE"
           if [ -n "$BUILD_ARTIFACT" ]; then
@@ -439,6 +451,7 @@ jobs:
           else
             compare "$RUNNER_TEMP/release-html" "$LAG" "$out"
           fi
+          echo "rc=$worst" >> "$GITHUB_OUTPUT"
 
       # Reported, never blocking: a failure leaves a note in its place.
       - name: Write the environment delta
