@@ -62,13 +62,23 @@ from a mirror that lags its pin.
 (``dp``) it writes the mark (the one line, at the end of the series' stanza,
 every comment kept), removes every ``superseded`` row and ``promoted_at``
 pin that names the series and its ``sync/toc.yml`` watch, and changes no
-lecture. Run again, it changes nothing while the series' pin is the
-mark's; if the pin moved after the switch (a sync before the cutover pull
-request merged), it records the new pin as ``accepted: {pin, date}`` and
+lecture. For a series that owns lectures (a source series) it makes the
+pool their source of truth (``switch_source``): once the pool holds the
+series' copies at its pin, checked by content, each entry canonical in it
+becomes ``canonical: pool`` with ``switched_at``, each file only pool
+lectures use becomes the pool's, a shared file canonical in it moves to the
+next series that holds the pool's version, the series' rows leave every
+other record, and its toc watch goes; it refuses, writing nothing, while
+``sync/canonical.yml`` names the series, a lecture or file it holds has a
+change the pool has not taken (or the pool's copy was edited by hand), a
+shared file has no other series at the pool's version, or the series feeds
+the merged bibliography. No file in ``lectures/`` changes. Run again, it
+changes nothing while the series' pin is the mark's; if the pin moved after
+the switch (a sync before the cutover pull request merged), it records the
+new pin as ``accepted: {pin, date}`` (for a source series, only if no
+switched lecture changed since the switch, or with ``--accept-pin``) and
 never changes the mark's ``pin``, which is the page-history boundary's
-series side (``tools/sync --boundary``). Dates are UTC. The switch for a
-series that owns lectures (a source series) is refused until a later
-release of this tool.
+series side (``tools/sync --boundary``). Dates are UTC.
 
 Lectures and files the pool owns. A lecture whose entry says ``canonical:
 pool`` (its series cut over, recorded with ``switched_at``; or written in
@@ -115,6 +125,8 @@ Usage
     tools/promote --refresh        # re-promote entries whose canonical pin moved
     tools/promote --retire SLUG [SLUG...]   # take lectures out of the pool
     tools/promote --switch dp      # mark a consumer series cut over
+    tools/promote --switch programming   # cut a series that owns lectures
+                                         # over: they become the pool's
 
 Retirement. A lecture renamed or removed upstream leaves the pool by being
 RETIRED: its ledger entry and pool file go, and so do the assets no other
@@ -186,12 +198,18 @@ Flags
                        and for a lecture the pool owns while a
                        sites/<key>/_toc.yml lists it.
                        All or nothing: one refusal retires none.
-    --switch SERIES    mark a consumer series cut over: write its
-                       ``cutover:`` mark, and remove its superseded rows,
-                       its promoted_at pins and its toc watch. Changes no
-                       lecture. Idempotent; a pin that moved after the
-                       switch is recorded as ``accepted``. Refused for a
-                       series that owns lectures, for now.
+    --switch SERIES    cut a series over: write its ``cutover:`` mark,
+                       and remove its rows, its promoted_at pins and its
+                       toc watch. A consumer's switch changes no lecture;
+                       a series that owns lectures hands them, and the
+                       files only they use, to the pool (``canonical:
+                       pool``), refused unless the pool holds its copies
+                       at its pin. Idempotent; a pin that moved after the
+                       switch is recorded as ``accepted``.
+    --accept-pin       with --switch, on a re-run after a source series'
+                       pin moved: accept the pin although a switched
+                       lecture changed since the switch (the change was
+                       ported into the pool, or dropped on purpose).
     --exclude SERIES [SERIES...]
                        series excluded from source/dedup consideration for
                        this run (none is excluded by default; never a
@@ -2262,6 +2280,531 @@ def replay_rewrites(text: str, rewrites) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# The switch for a series that owns lectures                                   #
+# --------------------------------------------------------------------------- #
+BIB_RULINGS_PATH = SYNC_DIR / "bib.yml"
+# The refresh, as CI runs it: a switch refused for a change the pool has not
+# taken yet names it.
+REFRESH_COMMAND = (
+    "`tools/promote --refresh` (CI adds `--exclude $PROMOTE_EXCLUDE`, from .github/workflows/drift-check.yml)"
+)
+
+
+def plural(n: int, one: str, many: str = "") -> str:
+    """``1 lecture``, ``2 lectures``."""
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def pool_record_of(series, pin, today, digest, sources):
+    """The record of a file that becomes the pool's at ``series``' switch,
+    shaped as ``apply_asset_regime`` writes one."""
+    return {
+        "canonical": POOL,
+        "switched_at": {"series": series, "pin": pin, "date": today},
+        "digest": digest,
+        "sources": sources,
+    }
+
+
+def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
+                  order, considered, consumers, dry_run, accept_pin) -> int:
+    """``--switch SERIES`` for a series that owns lectures (a source series):
+    the pool becomes the source of truth for its lectures. Returns the exit
+    status. Nothing is written unless every precondition holds, and every
+    reason it does not is listed:
+
+    * (R1, checked by ``main`` first) every mirror read is at its pin;
+    * (R2) no ``sync/canonical.yml`` line names the series, and no entry
+      canonical in it is ``interim``;
+    * (R3) the pool holds the series' copies at its pin, by content: each
+      entry canonical in it has its recorded copy (the copy's digest is the
+      one recorded) and the pool file is that copy with its rewrites
+      replayed; each file the series holds the pool's version of is still at
+      that version; and the pool file of each file canonical in it, or that
+      becomes the pool's, is its recorded version (no hand edit absorbed);
+    * (R4) each file canonical in it that a lecture from another series
+      still uses is held at the pool's version by another series it is
+      recorded in: its canonical moves to the first such, in manifest order;
+    * (R5) the series feeds no bibliography (``sync/bib.yml``'s ``series``):
+      the merged bibliography is still generated from the series' files,
+      and a cut-over series' file would be frozen in its mirror
+      (QuantEcon/project-monorepo#163).
+
+    Then each entry canonical in it becomes ``canonical: pool`` with
+    ``switched_at: {series, pin, date, digest, pool}`` (its copy at the pin,
+    and the pool file then), its own row and pin dropped and other series'
+    rows kept as watched copies; the series' rows and pins leave every other
+    record; the records follow the pool (``follow_pool_lectures``,
+    ``apply_asset_regime``), so each file only pool lectures use is the
+    pool's; its toc watch goes; and the mark is written, last. No file in
+    ``lectures/`` changes.
+
+    Run again once the mark is there, it reads the series' mirror at its pin
+    in sync/state.yml: at the mark's pin it changes nothing; at a pin that
+    moved after the switch (a sync before the cutover pull request merged)
+    it compares the series' copy of each switched lecture with
+    ``switched_at.digest``, and records the pin as ``accepted: {pin, date}``
+    if none changed, or with ``accept_pin`` (the operator ported each change
+    into the pool, or dropped it). The mark's ``pin`` and the ``switched_at``
+    records never change: the page-history boundary stays where it is."""
+    pin = ((state.get(series) or {}).get("sha") or "").strip()
+    if not pin:
+        sys.stderr.write(f"error: no pinned SHA for '{series}' in {STATE_PATH.name}: the mark records it; run `tools/sync --update {series}` first.\n")
+        return 1
+    mark = marks.get(series)
+    today = utc_today()
+
+    def names(item):
+        return isinstance(item, dict) and item.get("series") == series
+
+    owned = sorted(k for k, e in ledger_lectures.items() if e.get("canonical") == series)
+    rows = sorted(
+        (k, field) for k, e in ledger_lectures.items() if k not in owned
+        for field in ("sources", "divergent", "superseded") if any(names(i) for i in e.get(field) or [])
+    )
+    pins = sorted(k for k, e in ledger_lectures.items() if k not in owned and series in (e.get("promoted_at") or {}))
+    files = sorted(
+        rel for rel, m in ledger_assets.items()
+        if m.get("canonical") == series or any(names(i) for i in m.get("sources") or [])
+    )
+    watched = series in (toc_state or {})
+    switched_before = sorted(
+        k for k, e in ledger_lectures.items()
+        if is_pool(e) and isinstance(e.get("switched_at"), dict) and e["switched_at"].get("series") == series
+    )
+    revert = (
+        "Undo what that pull request did to sync/ledger.yml, sync/toc.yml and lectures/: it re-promoted "
+        f"{series}'s lectures over the pool's, and `tools/drift-check` lists each record it brought back as a "
+        "`cutover-record` violation. Revert its merge commit (a refresh it made for another series comes back "
+        "with the next refresh), or take its changes out by hand; do not check out sync/ledger.yml or "
+        "lectures/ from the cutover commit, which would also undo every change since. Then run "
+        f"`tools/promote --switch {series}` again"
+    )
+    if mark is None and switched_before:
+        sys.stderr.write(
+            f"error: {plural(len(switched_before), 'lecture')} {'was' if len(switched_before) == 1 else 'were'} "
+            f"switched from {series} (`switched_at`), but {series} has no `{CUTOVER_FIELD}:` mark in "
+            f"sync/manifest.yml: {mark_remedy(series, marks)}, then run this again. A new mark would move the "
+            "page-history boundary. Nothing was written.\n"
+        )
+        return 1
+    if mark is not None and (owned or rows or pins or files or watched):
+        held = []
+        counts = [
+            plural(len(owned), "lecture") + f" canonical in {series}" if owned else "",
+            plural(len(rows), "row") + f" naming {series}" if rows else "",
+            plural(len(pins), "pin") + f" for {series}" if pins else "",
+            plural(len(files), "file's record", "files' records") + f" naming {series}" if files else "",
+        ]
+        if any(counts):
+            held.append(", ".join(c for c in counts if c) + " in sync/ledger.yml")
+        if watched:
+            held.append("its toc watch in sync/toc.yml")
+        if switched_before:
+            # Records back beside lectures already switched from the series:
+            # a pull request from before the cutover, merged after it. A
+            # switch now would freeze whatever text it brought, unseen.
+            sys.stderr.write(
+                f"error: {series} is cut over (`{CUTOVER_FIELD}:` in sync/manifest.yml), and "
+                f"{plural(len(switched_before), 'lecture')} switched from it {'is' if len(switched_before) == 1 else 'are'} "
+                f"the pool's, but {series}'s records are back ({' and '.join(held)}): a pull request from before the "
+                "cutover, merged after it, most likely brought them, and switching them again would make whatever "
+                f"text it brought the pool's, unseen. Nothing was written.\n       {revert}.\n"
+            )
+            return 1
+        if pin not in (mark["pin"], effective_pin(mark)):
+            sys.stderr.write(mistyped_mark(
+                series, mark, pin, held, "hands to the pool or removes",
+                f"{revert}, which accepts {pin} if no switched lecture changed, lists the ones that did, and leaves "
+                "the mark's pin, the boundary, alone.\n",
+            ))
+            return 1
+    if mark is not None and not (owned or rows or pins or files or watched):
+        return switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, accept_pin)
+    if accept_pin:
+        sys.stderr.write(
+            f"error: --accept-pin is for a re-run of the switch, after {series}'s pin moved; {series} has not been "
+            "switched yet. Nothing was written.\n"
+        )
+        return 1
+
+    # ------------------------------------------------------------------ #
+    # The plan, in memory: every record as the switch leaves it.          #
+    # ------------------------------------------------------------------ #
+    reasons = []  # (subject, why): every precondition that fails
+    refresh_first = False  # a reason the refresh settles
+
+    # R2: a collision the canonical map settles in favour of the series.
+    for slug, named in sorted(canonical_map.items()):
+        if named == series:
+            reasons.append((
+                CANONICAL_MAP_PATH.relative_to(REPO_ROOT).as_posix(),
+                f"names {series} for {slug}: settle the collision it settles upstream (a rename or a merge) and "
+                "delete the line first, since after the switch no series' copy competes for the name",
+            ))
+    for key in owned:
+        entry = ledger_lectures[key]
+        if entry.get("interim") or entry.get("divergent"):
+            differing = ", ".join(str(i.get("series")) for i in entry.get("divergent") or [] if isinstance(i, dict))
+            reasons.append((
+                key,
+                f"is interim: canonical in {series} over differing copies"
+                + (f" ({differing})" if differing else "")
+                + " by sync/canonical.yml; settle the collision upstream first",
+            ))
+
+    # R3, for lectures: the pool holds the series' copy at its pin.
+    new_lectures = {}
+    for key in owned:
+        entry = ledger_lectures[key]
+        own = next((i for i in entry.get("sources") or [] if names(i)), None)
+        rel = str((own or {}).get("path") or key[len("lectures/"):])
+        try:
+            data = (mirror_lectures(series) / rel).read_bytes()
+        except OSError:
+            data = None
+        try:
+            pool_bytes = (REPO_ROOT / key).read_bytes()
+        except OSError:
+            pool_bytes = None
+        if own is None:
+            reasons.append((key, f"records no copy of {series}'s under `sources`: the ledger is malformed; restore it from git"))
+        elif data is None:
+            reasons.append((
+                key,
+                f"{series}'s copy, lectures/{rel}, is gone upstream (removed or renamed): retire it or re-home it "
+                f"first. {retire_remedy(slug_of(key[len('lectures/'):]), series)}",
+            ))
+        elif hashlib.sha256(data).hexdigest() != own.get("digest"):
+            taken = ((entry.get("promoted_at") or {}).get(series) or "")[:7] or "an earlier pin"
+            reasons.append((
+                key,
+                f"{series}'s copy at its pin {pin[:7]} is not the one the pool took (at {taken}): the pool must "
+                "take it first, by the refresh",
+            ))
+            refresh_first = True
+        elif pool_bytes is None:
+            reasons.append((key, "its pool file is missing: restore it from git"))
+        else:
+            try:
+                expected = replay_rewrites(data.decode("utf-8"), entry.get("rewrites")).encode("utf-8")
+            except UnicodeDecodeError:
+                expected = None
+            if expected != pool_bytes:
+                reasons.append((
+                    key,
+                    f"the pool file is not {series}'s copy with its recorded rewrites: it was edited in the pool "
+                    "(the drift-check's `pool-edited`), and the switch would make the edit the pool's text "
+                    f"unseen: revert it, or make the change in {series} and let the refresh bring it",
+                ))
+        new = {
+            "canonical": POOL,
+            "switched_at": {
+                "series": series, "pin": pin, "date": today,
+                "digest": hashlib.sha256(data).hexdigest() if data is not None else "",
+                "pool": hashlib.sha256(pool_bytes).hexdigest() if pool_bytes is not None else "",
+            },
+        }
+        new.update(copy.deepcopy({k: v for k, v in entry.items() if k not in ("canonical", "interim")}))
+        new_lectures[key] = new
+
+    # The series' rows and pins leave every record.
+    lost = []  # (key, field, canonical, changed): a guarded entry's row of the series, dropped
+    for key, entry in ledger_lectures.items():
+        entry = new_lectures.get(key) or copy.deepcopy(entry)
+        for field in ("sources", "divergent", "superseded"):
+            if field not in entry:
+                continue
+            items = entry[field] or []
+            kept = [i for i in items if not names(i)]
+            if len(kept) == len(items):
+                continue
+            if key not in owned:
+                for item in items:
+                    if names(item):
+                        f = mirror_lectures(series) / str(item.get("path"))
+                        changed = not f.is_file() or sha256_file(f) != item.get("digest")
+                        lost.append((key, field, entry.get("canonical"), changed))
+            if kept or field == "sources":
+                entry[field] = kept
+            else:
+                del entry[field]
+                if field == "divergent":
+                    entry.pop("interim", None)
+        if series in (entry.get("promoted_at") or {}):
+            entry["promoted_at"] = {s: p for s, p in entry["promoted_at"].items() if s != series}
+        new_lectures[key] = entry
+
+    # Records follow the pool: the switched lectures' assets are what their
+    # text uses, and a lecture the series' site lists with no entry is the
+    # pool's. With the series marked, as the switch leaves it.
+    new_mark = mark or {"date": today, "pin": pin}
+    marks_after = {**marks, series: new_mark}
+    follow_notes = follow_pool_lectures(new_lectures, ledger_assets, marks_after, today)
+    users = {}
+    for key, entry in new_lectures.items():
+        for dest in entry.get("assets") or []:
+            users.setdefault(dest, set()).add(key)
+
+    # R3 for files, and R4: the series' rows leave each file's record, and a
+    # file canonical in it that a lecture from another series still uses
+    # moves to the first other series holding the pool's version.
+    new_assets = copy.deepcopy(ledger_assets)
+    moved = []  # (dest, new canonical, the lectures from other series that use it)
+    for dest in files:
+        meta = new_assets[dest]
+        recorded = ledger_asset_digest(dest, meta)
+        items = meta.get("sources") or []
+        for item in items:
+            if names(item) and "digest" not in item:
+                f = mirror_lectures(series) / str(item.get("path"))
+                if not f.is_file() or sha256_file(f) != recorded:
+                    reasons.append((
+                        f"lectures/{dest}",
+                        f"{series}'s copy, lectures/{item.get('path')}, "
+                        + ("is gone upstream" if not f.is_file() else "changed upstream")
+                        + " and the pool has not taken the change yet: the pool must take it first, by the refresh",
+                    ))
+                    refresh_first = True
+        rest = [i for i in items if not names(i)]
+        guarded = sorted(slug_of(k[len("lectures/"):]) for k in users.get(dest, ()) if not is_pool(new_lectures[k]))
+        if meta.get("canonical") == series and guarded:
+            found, lagging = None, []
+            for item in sorted(rest, key=lambda i: order.index(i.get("series")) if i.get("series") in order else len(order)):
+                other = item.get("series")
+                f = mirror_lectures(str(other)) / str(item.get("path"))
+                if item.get("differs"):
+                    lagging.append(f"{other} holds a different file under the name")
+                elif other not in considered or other in consumers:
+                    lagging.append(f"{other}'s copy is not read in this run")
+                elif not f.is_file():
+                    lagging.append(f"{other}'s copy is gone upstream")
+                elif sha256_file(f) != recorded:
+                    lagging.append(f"{other}'s copy is not the pool's version")
+                else:
+                    found = item
+                    break
+            if found is None:
+                reasons.append((
+                    f"lectures/{dest}",
+                    f"is canonical in {series} and still used by {', '.join(guarded)} from other series, and no "
+                    "other series it is recorded in holds the pool's version"
+                    + (f" ({'; '.join(lagging)})" if lagging else " (it is recorded in no other series)")
+                    + ": bring a copy up to the pool's version upstream, so the file has a source once "
+                    f"{series} is no longer read",
+                ))
+            else:
+                rest = [{"series": i["series"], "path": i["path"]} if i is found else i for i in rest]
+                meta["canonical"] = found["series"]
+                moved.append((dest, found["series"], guarded))
+        elif meta.get("canonical") == series and not users.get(dest):
+            # No lecture uses it: the series' file becomes the pool's, kept
+            # while it is there (a file the pool owns is never deleted on
+            # its own), so no record names the series once it is cut over.
+            new_assets[dest] = pool_record_of(series, pin, today, recorded, [])
+            continue
+        meta["sources"] = rest
+    regime_notes = apply_asset_regime(new_lectures, new_assets, state, today)
+    now_pool = sorted(
+        d for d in new_assets if is_pool(new_assets[d]) and d in ledger_assets and not is_pool(ledger_assets[d])
+    )
+
+    # R3 for files: no hand edit to a file the switch hands to another
+    # series or to the pool is absorbed.
+    for dest in sorted(set(now_pool) | {d for d in files if ledger_assets[d].get("canonical") == series}):
+        recorded = ledger_asset_digest(dest, ledger_assets[dest])
+        f = POOL_DIR / dest
+        if not f.is_file():
+            reasons.append((f"lectures/{dest}", "its pool file is missing: restore it from git"))
+        elif sha256_file(f) != recorded:
+            reasons.append((
+                f"lectures/{dest}",
+                "the pool file is not its recorded version: it was edited in the pool (the drift-check's "
+                "`asset-edited`), and the switch would make the edit the pool's unseen: revert it",
+            ))
+
+    # R5: the merged bibliography is still generated from the series' files.
+    bib = load_yaml(BIB_RULINGS_PATH) or {}
+    if isinstance(bib.get("series"), list) and series in bib["series"]:
+        reasons.append((
+            BIB_RULINGS_PATH.relative_to(REPO_ROOT).as_posix(),
+            f"lists {series} as a source of the merged bibliography, which is still generated from the series' "
+            f"own files: once {series} is cut over its file would be frozen in its mirror while its authors cite "
+            "new keys in the pool. A home for a cut-over series' bibliography (QuantEcon/project-monorepo#163) "
+            "lands first, and its cutover check with it",
+        ))
+
+    # Whatever still names the series once the plan is applied: none should.
+    toc_after = {k: v for k, v in (toc_state or {}).items() if k != series}
+    seen = {subject for subject, _ in reasons}
+    for named, subject, problem in mark_problems(marks_after, new_lectures, new_assets, toc_after, canonical_map):
+        if named == series and subject not in seen:
+            reasons.append((subject, f"{problem}, and the switch could not bring it into step"))
+
+    if reasons:
+        sys.stderr.write(f"error: {series} cannot be switched yet, so nothing was written:\n")
+        for subject, why in reasons:
+            sys.stderr.write(f"       [{subject}] {why}\n")
+        if refresh_first:
+            sys.stderr.write(
+                f"       The refresh: merge the refresh pull request the drift-check opens (or run {REFRESH_COMMAND} "
+                f"after `tools/sync`), then run `tools/promote --switch {series}` again on that main.\n"
+            )
+        return 1
+
+    # ------------------------------------------------------------------ #
+    # Report and write.                                                    #
+    # ------------------------------------------------------------------ #
+    manifest_text = None
+    if new_mark != mark:
+        text = MANIFEST_PATH.read_text(encoding="utf-8")
+        try:
+            manifest_text = with_mark(text, series, new_mark)
+        except PromoteError as exc:
+            sys.stderr.write(
+                f"error: cannot write {series}'s mark into sync/manifest.yml: {exc}. Nothing was written. "
+                f"Add the line yourself, at the end of {series}'s stanza:\n"
+                f"         {mark_text(new_mark)}\n"
+                f"       then run `tools/promote --switch {series}` again.\n"
+            )
+            return 1
+    lines = []
+    for key in owned:
+        lines.append(f"[{slug_of(key[len('lectures/'):])}] switched: canonical {series} -> {POOL}")
+    for dest in now_pool:
+        last = (new_assets[dest].get("switched_at") or {}).get("series")
+        lines.append(
+            f"[{dest}] switched: canonical {last} -> {POOL}, "
+            + ("only pool lectures use it" if users.get(dest) else "no lecture uses it")
+        )
+    for dest, other, guarded in moved:
+        lines.append(f"[{dest}] canonical moved: {series} -> {other} (still used by {', '.join(guarded)})")
+    for key in owned:
+        for item in new_lectures[key].get("sources") or []:
+            lines.append(f"[{slug_of(key[len('lectures/'):])}] watched: {item.get('series')}'s copy stays recorded")
+    for dest in now_pool:
+        for item in new_assets[dest].get("sources") or []:
+            lines.append(f"[{dest}] watched: {item.get('series')}'s copy stays recorded")
+    for key, field, canonical, changed in lost:
+        slug = slug_of(key[len("lectures/"):])
+        lines.append(
+            f"[{slug}] {series}'s copy of {slug} is no longer recorded ({field}); {slug} stays canonical in "
+            f"{canonical}" + (f" ({series}'s copy had changed since it was recorded)" if changed else "")
+        )
+    for note in follow_notes + [n for n in regime_notes if n.split(": ", 1)[0] not in now_pool]:
+        lines.append(f"[ledger] follows the pool: {note}")
+    done = [
+        plural(len(owned), "lecture") + " and " + plural(len(now_pool), "file") + " now the pool's",
+    ]
+    if moved:
+        done.append(plural(len(moved), "file's canonical", "files' canonicals") + " moved")
+    if lost:
+        done.append(plural(len(lost), "row") + " on other series' lectures removed")
+    if watched:
+        done.append("toc watch removed")
+    if mark is None:
+        done.append(f"cut over at {pin} ({today})")
+    else:
+        done.append(f"cut over at {mark['pin']} ({mark['date']}), the mark written by hand")
+    line = f"{series}: " + ", ".join(done) + "; no file in lectures/ changed"
+    for text in lines:
+        print(text)
+    if dry_run:
+        print(f"{line} (dry run: nothing written)")
+        return 0
+    body = dump_ledger(new_lectures, new_assets)
+    if LEDGER_PATH.read_bytes() != body.encode("utf-8"):
+        atomic_write(LEDGER_PATH, body.encode("utf-8"))
+    if watched:
+        atomic_write(TOC_STATE_PATH, (TOC_HEADER + yaml.safe_dump(toc_after, sort_keys=True, default_flow_style=False)).encode("utf-8"))
+    # The mark goes last: once it is there, everything else is done.
+    if manifest_text is not None:
+        atomic_write(MANIFEST_PATH, manifest_text.encode("utf-8"))
+    print(line)
+    return 0
+
+
+def switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, accept_pin) -> int:
+    """A re-run of a source series' switch, its records already the pool's
+    (see ``switch_source``). ``pin`` is the series' pin in sync/state.yml,
+    its mirror there (``main`` checked it)."""
+    changed = []  # (key, why): a switched lecture whose copy moved since the switch
+    if pin != effective_pin(mark) and pin != mark["pin"]:
+        for key in sorted(ledger_lectures):
+            entry = ledger_lectures[key]
+            switched = entry.get("switched_at") if is_pool(entry) else None
+            if not (isinstance(switched, dict) and switched.get("series") == series):
+                continue
+            f = mirror_lectures(series) / key[len("lectures/"):]
+            if not f.is_file():
+                changed.append((key, f"{series}'s copy is gone"))
+            elif sha256_file(f) != switched.get("digest"):
+                changed.append((key, f"{series}'s copy changed"))
+    if changed and not accept_pin:
+        sys.stderr.write(
+            f"error: {series}'s pin moved after its switch, from {effective_pin(mark)} to {pin}, and "
+            f"{plural(len(changed), 'switched lecture')} changed in {series} since: the pool does not have "
+            f"{'that change' if len(changed) == 1 else 'those changes'}. Nothing was written.\n"
+        )
+        for key, why in changed:
+            sys.stderr.write(f"       [{key}] {why} since the switch at {(ledger_lectures[key]['switched_at'].get('pin') or '')[:7]}\n")
+        sys.stderr.write(
+            f"       Port each change into the pool by pull request (`git diff {effective_pin(mark)[:12]} {pin[:12]} -- "
+            f"lectures/` in {series}'s repository shows them), or decide to drop it; then run `tools/promote "
+            f"--switch {series} --accept-pin`, which records {pin} as `accepted`. The mark's pin, the page-history "
+            "boundary, never changes.\n"
+        )
+        return 1
+    if pin == effective_pin(mark):
+        new_mark = mark
+        said = f"already cut over at {mark['pin']} ({mark['date']}), at its pin"
+    elif pin == mark["pin"]:
+        new_mark = {"date": mark["date"], "pin": mark["pin"]}
+        said = f"cut over at {mark['pin']} ({mark['date']}); its pin is back at the mark's, so the accepted pin is dropped"
+    else:
+        new_mark = {"date": mark["date"], "pin": mark["pin"], "accepted": {"pin": pin, "date": today}}
+        said = (
+            f"cut over at {mark['pin']} ({mark['date']}); its pin moved to {pin} after the switch, accepted on "
+            f"{today} ("
+            + (
+                f"{plural(len(changed), 'switched lecture')} changed since, which --accept-pin says "
+                f"{'was' if len(changed) == 1 else 'were'} ported into the pool or dropped: "
+                + ", ".join(slug_of(k[len('lectures/'):]) for k, _ in changed)
+                if changed else "no switched lecture changed"
+            )
+            + "; the mark's pin, the page-history boundary, is unchanged)"
+        )
+    line = f"{series}: {said}; no file in lectures/ changed"
+    note = None
+    if new_mark.get("accepted") and new_mark != mark:
+        note = (
+            f"{series}: check that the accepted pin {pin} comes after the mark's pin {mark['pin']} in "
+            f"{series}'s history: this tool works offline and cannot check a pin's ancestry"
+        )
+    manifest_text = None
+    if new_mark != mark:
+        text = MANIFEST_PATH.read_text(encoding="utf-8")
+        try:
+            manifest_text = with_mark(text, series, new_mark)
+        except PromoteError as exc:
+            sys.stderr.write(
+                f"error: cannot write {series}'s mark into sync/manifest.yml: {exc}. Nothing was written. "
+                f"Change the line yourself, at the end of {series}'s stanza, to:\n"
+                f"         {mark_text(new_mark)}\n"
+            )
+            return 1
+    if dry_run:
+        print(f"{line} (dry run: nothing written)")
+    else:
+        if manifest_text is not None:
+            atomic_write(MANIFEST_PATH, manifest_text.encode("utf-8"))
+        print(line)
+    if note:
+        print(note)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # CLI                                                                          #
 # --------------------------------------------------------------------------- #
 def build_parser():
@@ -2303,9 +2846,17 @@ def build_parser():
     parser.add_argument(
         "--switch",
         metavar="SERIES",
-        help="mark a consumer series cut over: its `cutover:` mark, and its "
-        "superseded rows, promoted_at pins and toc watch removed; no lecture "
-        "changes.",
+        help="cut a series over: its `cutover:` mark, and its rows, pins and "
+        "toc watch removed. A consumer's switch changes no lecture; a series "
+        "that owns lectures hands them, and the files only they use, to the "
+        "pool (`canonical: pool`), once the pool holds its copies at its pin.",
+    )
+    parser.add_argument(
+        "--accept-pin",
+        action="store_true",
+        help="with --switch, on a re-run after the series' pin moved: accept "
+        "the new pin although a switched lecture changed since the switch "
+        "(the change was ported into the pool, or dropped on purpose).",
     )
     parser.add_argument(
         "--exclude",
@@ -2352,18 +2903,18 @@ def main(argv=None):
             f"--exclude names {', '.join(cut)}, cut over (`{CUTOVER_FIELD}:` in sync/manifest.yml): "
             "no run considers a cut-over series, so there is nothing to exclude."
         )
+    if args.accept_pin and not args.switch:
+        parser.error("--accept-pin goes with --switch SERIES")
     if args.switch:
         if args.switch not in order:
             parser.error(f"unknown series '{args.switch}' (valid: {', '.join(order)})")
         if args.switch in excluded:
             parser.error(f"--switch {args.switch} cannot also exclude {args.switch}.")
-        if args.switch not in consumers:
-            sys.stderr.write(
-                f"error: {args.switch} owns lectures (it is not `class: consumer` in sync/manifest.yml), and "
-                "the switch for a series that owns lectures lands in a later release of this tool (the third "
-                "pull request of QuantEcon/project-monorepo#104). Nothing was written.\n"
+        if args.accept_pin and args.switch in consumers:
+            parser.error(
+                f"--accept-pin is for a series that owns lectures: {args.switch} is a consumer, whose moved pin "
+                "a re-run of the switch accepts without it."
             )
-            return 1
 
     # The series this run reads. A cut-over (marked) series is not one of
     # them, and it is not an EXCLUDED one either: ``live`` is the manifest
@@ -2470,8 +3021,13 @@ def main(argv=None):
         sys.stderr.write("       Nothing was written.\n")
         return 1
 
-    if args.switch:
+    if args.switch in consumers:
         return switch(args.switch, marks, state, ledger_lectures, ledger_assets, toc_state, args.dry_run)
+    if args.switch:
+        return switch_source(
+            args.switch, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
+            order, considered, consumers, args.dry_run, args.accept_pin,
+        )
 
     # Records follow the pool: a pool lecture's assets are what its text
     # uses, read now, so every count of an asset's users below reads the

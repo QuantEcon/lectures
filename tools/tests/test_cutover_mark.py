@@ -521,19 +521,14 @@ def test_switch_refusal_names_the_remedy_for_rows_restored_after_a_moved_pin(mak
     assert names_dp(repo) == []
 
 
-def test_switch_refuses_a_source_series_for_now(make_repo):
+def test_switch_takes_one_known_series_and_no_other_mode(make_repo):
+    # The switch for a series that owns lectures is test_switch_source.py's.
     repo = consumer_repo(make_repo)
     before = files(repo)
-
-    res = repo.promote("--switch", "intermediate")
-
-    assert res.returncode == 1
-    assert ("intermediate owns lectures (it is not `class: consumer` in sync/manifest.yml), and the switch for a "
-            "series that owns lectures lands in a later release of this tool") in res.stderr
-    assert "the third pull request of QuantEcon/project-monorepo#104" in res.stderr
-    assert files(repo) == before
     assert repo.promote("--switch", "nosuch").returncode == 2
     assert repo.promote("--switch", "dp", "--refresh").returncode == 2
+    assert repo.promote("--switch", "dp", "--exclude", "dp").returncode == 2
+    assert files(repo) == before
 
 
 def test_switch_writes_nothing_to_a_stanza_it_cannot_edit(make_repo):
