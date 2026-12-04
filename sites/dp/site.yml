@@ -8,9 +8,15 @@ cell_timeout: 2400
 # its publish.yml runs two builds, the jupyter builder (notebooks) and HTML, since
 # QuantEcon/lecture-dp#87 (at afb26ea, read 2026-11-26): no PDF
 publishes: [html, notebooks]
-# html.baseurl in _config.yml
+# html.baseurl in _config.yml; dp keeps this address after its cutover, a
+# custom address to be discussed (QuantEcon/lecture-dp#2; dp.quantecon.org is
+# the Dynamic Programming textbook's)
 url: https://quantecon.github.io/lecture-dp/
-# installed before the build, as the image has no jax: mccall_risk, the site's
-# addition from intermediate, imports it without installing it (the owner's
-# decision, 2026-11-17); pip installs the CPU wheel on ubuntu-latest
-extra_packages: [jax]
+# the one environment every site builds in, from dp's cutover build
+# (QuantEcon/project-monorepo#85); its change was compared on its own first, with
+# no defect (QuantEcon/project-monorepo#26). The base list carries jax, so the
+# extra_packages: [jax] dp's own environment needed retires.
+environment: base
+# links to lectures dp carries become links within the site
+# (tools/stage-site --local-links), switched on at its cutover (sites/README.md)
+local_links: true
