@@ -1833,9 +1833,13 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
     never changes (a consumer owns no lecture, so nothing needs porting); if
     it is back at the mark's own ``pin``, ``accepted`` goes. A mark a person
     wrote, found with the series' records still there, must name the
-    series' pin: one that does not is refused as most likely mistyped. An
-    accepted pin's ancestry is not checked (this tool works offline), so
-    the switch says to check it."""
+    series' pin: one that does not is refused as most likely mistyped. The
+    refusal cannot tell that from a switched mark whose pin moved and whose
+    records a pull request from before the cutover brought back, so its
+    remedy names that case too: remove the restored records and re-run, which
+    accepts the new pin and leaves the mark's alone. An accepted pin's
+    ancestry is not checked (this tool works offline), so the switch says to
+    check it."""
     pin = ((state.get(series) or {}).get("sha") or "").strip()
     if not pin:
         sys.stderr.write(f"error: no pinned SHA for '{series}' in {STATE_PATH.name}: the mark records it; run `tools/sync --update {series}` first.\n")
@@ -1881,10 +1885,14 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
 
     today = utc_today()
     mark = marks.get(series)
-    # A mark with the series' records still there was not written by this
-    # switch, which removes them first: a person wrote it. Its pin should be
-    # the series' pin; one that is not is most likely mistyped, and a re-run
-    # would make it permanent, accepting the real pin beside it.
+    # A mark with the series' records still there was most likely written
+    # by a person, since this switch removes them before it writes a mark.
+    # Its pin should be the series' pin; one that is not is most likely
+    # mistyped, and a re-run would make it permanent, accepting the real pin
+    # beside it. The known false positive: a mark switched at its pin, the
+    # pin moved since (the merge-window race), and the records brought back
+    # by a pull request from before the cutover. The mark is right there,
+    # and the remedy is to remove the restored records and re-run.
     if mark is not None and (rows or pins or watched) and pin not in (mark["pin"], effective_pin(mark)):
         held = []
         if rows or pins:
@@ -1895,12 +1903,18 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
             f"error: {series}'s `{CUTOVER_FIELD}:` mark in sync/manifest.yml names pin {mark['pin']}"
             + (f" (accepted {mark['accepted']['pin']})" if mark.get("accepted") else "")
             + f", but {series}'s pin in sync/state.yml is {pin}, and {series}'s records are still there "
-            f"({' and '.join(held)}): the switch has not run for this mark, which should name the pin the series "
-            "is at. A mistyped pin would be made permanent, so nothing was written.\n"
+            f"({' and '.join(held)}), which the switch removes: most likely the mark was written by hand and the "
+            "switch has not run for it, and then it should name the pin the series is at. A mistyped pin would be "
+            "made permanent, so nothing was written.\n"
             f"       If the mark's pin is mistyped, correct the line to `pin: {pin}`. If it names the commit "
             f"{series} is to cut over at, take the line out, bring {series}'s pin there (`tools/sync --update "
             f"{series}` pins its branch's head; `tools/sync` never re-pins a marked series), then run `tools/sync "
-            f"{series}` and `tools/promote --switch {series}`, which writes the mark itself.\n"
+            f"{series}` and `tools/promote --switch {series}`, which writes the mark itself. If instead this mark "
+            "has been on main since its switch and only the records came back (a pull request from before the "
+            "cutover, merged after it), the mark is right and neither of those applies, since each would move the "
+            "page-history boundary: remove the restored records (they are the pre-cutover ones) and run "
+            f"`tools/promote --switch {series}` again, which then records {pin} as `accepted` and leaves the mark's "
+            "pin, the boundary, alone.\n"
         )
         return 1
     if mark is None:

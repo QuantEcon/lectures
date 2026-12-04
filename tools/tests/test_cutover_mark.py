@@ -434,7 +434,8 @@ def test_switch_refuses_a_hand_written_mark_with_a_mistyped_pin(make_repo):
     assert res.returncode == 1
     assert (f"error: dp's `cutover:` mark in sync/manifest.yml names pin {typo}, but dp's pin in sync/state.yml is "
             f"{pin}, and dp's records are still there (2 superseded copies and 2 pins in sync/ledger.yml and its toc "
-            "watch in sync/toc.yml): the switch has not run for this mark") in res.stderr
+            "watch in sync/toc.yml), which the switch removes: most likely the mark was written by hand and the "
+            "switch has not run for it") in res.stderr
     assert f"If the mark's pin is mistyped, correct the line to `pin: {pin}`." in res.stderr
     assert files(repo) == before
 
@@ -449,7 +450,7 @@ def test_switch_refuses_a_hand_written_mark_with_a_mistyped_pin(make_repo):
     repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
     res = repo.promote("--switch", "dp")
     assert res.returncode == 1
-    assert f"and dp's records are still there (its toc watch in sync/toc.yml): the switch has not run" in res.stderr
+    assert "and dp's records are still there (its toc watch in sync/toc.yml), which the switch removes" in res.stderr
 
     # Corrected, it is kept as it is, and nothing is accepted beside it.
     path.write_text(path.read_text(encoding="utf-8").replace(typo, pin), encoding="utf-8")
@@ -457,6 +458,49 @@ def test_switch_refuses_a_hand_written_mark_with_a_mistyped_pin(make_repo):
     assert res.returncode == 0, res.stderr
     assert f"already cut over at {pin} (2026-12-10), at its pin" in res.stdout
     assert load_tool(repo, "promote").load_marks()["dp"] == {"date": "2026-12-10", "pin": pin}
+
+
+def test_switch_refusal_names_the_remedy_for_rows_restored_after_a_moved_pin(make_repo):
+    # The mistyped-pin refusal's known false positive: dp switched at its
+    # pin, the pin moved before the cutover pull request merged (the
+    # merge-window race), and a pull request from before the cutover, merged
+    # after it, brought dp's rows back. The mark is right, and correcting it
+    # or taking it out would move the page-history boundary, so the refusal
+    # names a third remedy: remove the restored rows and re-run, which
+    # accepts the new pin and leaves the mark's pin alone.
+    repo = consumer_repo(make_repo)
+    rows = repo.ledger_path.read_bytes()
+    assert repo.promote("--switch", "dp").returncode == 0
+    pin, when = repo.pin("dp"), today()
+    switched = repo.ledger_path.read_bytes()
+    repo.move_pin("dp")
+    moved = repo.pin("dp")
+    repo.ledger_path.write_bytes(rows)  # the stale pull request's rows
+    before = files(repo)
+
+    res = repo.promote("--switch", "dp")
+
+    assert res.returncode == 1
+    assert ("If instead this mark has been on main since its switch and only the records came back (a pull request "
+            "from before the cutover, merged after it), the mark is right and neither of those applies, since each "
+            "would move the page-history boundary: remove the restored records (they are the pre-cutover ones) and "
+            f"run `tools/promote --switch dp` again, which then records {moved} as `accepted` and leaves the mark's "
+            "pin, the boundary, alone.") in res.stderr
+    assert (f"error: dp's `cutover:` mark in sync/manifest.yml names pin {pin}, but dp's pin in sync/state.yml is "
+            f"{moved}, and dp's records are still there (2 superseded copies and 2 pins in sync/ledger.yml), which "
+            "the switch removes: most likely the mark was written by hand") in res.stderr
+    assert "the switch has not run for this mark" not in res.stderr  # no longer asserted as fact
+    assert files(repo) == before
+
+    # The remedy: the restored rows out, and the switch again.
+    repo.ledger_path.write_bytes(switched)
+    res = repo.promote("--switch", "dp")
+    assert res.returncode == 0, res.stderr
+    assert (f"dp: cut over at {pin} ({when}); its pin moved to {moved} after the switch, accepted on "
+            f"{today()}") in res.stdout
+    assert load_tool(repo, "promote").load_marks()["dp"] == {
+        "date": when, "pin": pin, "accepted": {"pin": moved, "date": today()}}
+    assert names_dp(repo) == []
 
 
 def test_switch_refuses_a_source_series_for_now(make_repo):
