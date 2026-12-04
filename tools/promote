@@ -2901,8 +2901,8 @@ def switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, acce
         notes.append(
             f"{series}: only the switched lectures' text was compared. Not compared: their files (figures, data, "
             f"includes), and any lecture {series} added since the switch. Read `git diff {mark['pin'][:12]} "
-            f"{pin[:12]} -- lectures/` in {series}'s repository and port what the pool needs by pull request; the "
-            "two-week watch (QuantEcon/project-monorepo#82) sees what changes after this pin"
+            f"{pin[:12]} -- lectures/` in {series}'s repository and port what the pool needs by pull request; a "
+            f"later change in {series} is for the two-week watch (QuantEcon/project-monorepo#82) to catch"
         )
         notes.append(
             f"{series}: check that the accepted pin {pin} comes after the mark's pin {mark['pin']} in "

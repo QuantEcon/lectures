@@ -820,8 +820,8 @@ def not_compared(pin, moved):
     return (
         "programming: only the switched lectures' text was compared. Not compared: their files (figures, data, "
         f"includes), and any lecture programming added since the switch. Read `git diff {pin[:12]} {moved[:12]} -- "
-        "lectures/` in programming's repository and port what the pool needs by pull request; the two-week watch "
-        "(QuantEcon/project-monorepo#82) sees what changes after this pin"
+        "lectures/` in programming's repository and port what the pool needs by pull request; a later change in "
+        "programming is for the two-week watch (QuantEcon/project-monorepo#82) to catch"
     )
 
 
