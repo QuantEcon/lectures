@@ -254,6 +254,10 @@ def test_a_refresh_never_moves_a_file_a_pool_lecture_uses(make_repo):
     repo = two_series(make_repo)
     repo.hand_switch("intro")
     append(repo, "lake", "![reused](_static/mccall/fig.png)")
+    pc = repo.pool_check()
+    assert pc.returncode == 1
+    assert ("[asset-owner] lectures/lake.md uses _static/mccall/fig.png, which belongs to lectures/mccall.md: "
+            "lake is a pool lecture, so copy the file to _static/lake/ and point lectures/lake.md at the copy") in pc.stdout
     before = repo.ledger_path.read_bytes()
 
     repo.lecture("intermediate", "mccall2", lecture_text("McCall 2", refs=["_static/lecture_specific/mccall/fig.png"]))

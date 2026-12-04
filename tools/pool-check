@@ -22,11 +22,22 @@ is reported under a tag:
   merged bibliography, ``quant-econ.bib``.
 * ``asset-owner``   — a file under ``_static/<slug>/`` is used by
   ``<slug>.md`` alone. An asset a second lecture uses belongs in
-  ``_static/_shared/``.
+  ``_static/_shared/``; when the second lecture is one the pool owns
+  (``canonical: pool`` in ``sync/ledger.yml``, or in no ledger entry), it
+  takes a copy of its own in ``_static/<its slug>/`` instead, since
+  ``tools/promote``, not a person, moves a guarded file, and it never moves
+  one a pool lecture uses.
 * ``root-relative`` — asset references are file-relative
   (``_static/<slug>/fig.png``, never ``/_static/...``), so a lecture
   resolves under any project root.
 * ``escapes``       — no reference leaves ``lectures/``.
+* ``ref-missing``   — every reference of a kind promote's closure must
+  resolve (a figure, an image, an include, a ``:load:``, a download, a raw
+  HTML link) names a file in ``lectures/``. The kinds found by pattern
+  alone (a markdown link, a quoted string in code, a published address) are
+  not read as a file unless one is there. So a refresh that would prune a
+  file a pool lecture uses fails here, and so does a pull request that
+  renames a figure but not its reference.
 * ``doc-target``    — every ``{doc}`` link resolves. A plain target
   (``{doc}`mccall```) names a pool lecture or a site page, which each
   site supplies (``tools/promote``'s ``SITE_PAGES``). A prefixed
@@ -385,8 +396,10 @@ def check_layout(pool: Path, bib_name: str):
     return lectures, problems
 
 
-def check_references(pool: Path, lectures, promote):
-    """Every reference rule a pool lecture breaks, as ``(tag, message)``."""
+def check_references(pool: Path, lectures, promote, owned=frozenset()):
+    """Every reference rule a pool lecture breaks, as ``(tag, message)``.
+    ``owned``: the lectures the pool owns (``canonical: pool``, or in no
+    ledger entry), whose asset-owner remedy is a copy of their own."""
     problems = []
     for slug in lectures:
         where = f"lectures/{slug}.md"
@@ -408,16 +421,50 @@ def check_references(pool: Path, lectures, promote):
             if rel == ".." or rel.startswith("../"):
                 problems.append(("escapes", f"{where} refers to {written}, outside lectures/"))
                 continue
+            if not (pool / rel).is_file():
+                # A kind found by pattern alone is skipped above; any other
+                # names a file the lecture needs, as promote's closure does.
+                problems.append((
+                    "ref-missing",
+                    f"{where} refers to {written}, which is no file in lectures/: restore the file, or correct the "
+                    "reference",
+                ))
             if literal.startswith("/"):
                 problems.append(("root-relative", f"{where} refers to {written}: write it file-relative, as {rel}"))
             parts = rel.split("/")
             if len(parts) > 2 and parts[0] == "_static" and parts[1] not in (SHARED_DIR, slug):
                 problems.append((
                     "asset-owner",
-                    f"{where} uses {rel}, which belongs to lectures/{parts[1]}.md: an asset two lectures use goes "
-                    f"in _static/{SHARED_DIR}/",
+                    f"{where} uses {rel}, which belongs to lectures/{parts[1]}.md: "
+                    + (
+                        # tools/promote, not a person, moves a guarded file
+                        # to _shared/, and it never moves one a pool lecture uses.
+                        f"{slug} is a pool lecture, so copy the file to _static/{slug}/ and point {where} at the copy"
+                        if slug in owned
+                        else f"an asset two lectures use goes in _static/{SHARED_DIR}/"
+                    ),
                 ))
     return problems
+
+
+def pool_owned(ledger_path: Path, lectures):
+    """The pool's lectures the pool owns: ``canonical: pool`` in the ledger,
+    or in no ledger entry (written in the pool, not promoted). Empty when
+    there is no ledger to read."""
+    if not ledger_path.is_file():
+        return set()
+    import yaml
+
+    try:
+        ledger = yaml.safe_load(ledger_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise PoolCheckError(f"{ledger_path.name} could not be read: {exc}")
+    owned = set()
+    for slug in lectures:
+        entry = ledger.get(f"lectures/{slug}.md")
+        if not isinstance(entry, dict) or entry.get("canonical") == "pool":
+            owned.add(slug)
+    return owned
 
 
 def read_lecture(pool: Path, slug: str) -> str:
@@ -1216,7 +1263,7 @@ def main(argv=None):
             raise PoolCheckError(f"{POOL_DIR} does not exist")
         promote = promote_module()
         lectures, problems = check_layout(POOL_DIR, promote.BIB_BASENAME)
-        problems += check_references(POOL_DIR, lectures, promote)
+        problems += check_references(POOL_DIR, lectures, promote, pool_owned(promote.LEDGER_PATH, lectures))
         try:
             series_keys, consumers = promote.load_manifest()
             marks = promote.load_marks()
