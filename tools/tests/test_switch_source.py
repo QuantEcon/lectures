@@ -12,7 +12,8 @@ its pin, by content (R3), each shared file has another source at the pool's
 version (R4), it feeds no bibliography (R5), and its toc is the one
 recorded, every lecture it lists in the pool (R6); R1, every mirror at its
 pin, is promote's own check. A re-run after the pin moved accepts the pin
-only if no switched lecture changed since, or with ``--accept-pin``."""
+only if no switched lecture's text changed since, or with ``--accept-pin``,
+and says what it did not compare."""
 
 import hashlib
 import shutil
@@ -679,6 +680,16 @@ def test_switch_refuses_a_watched_toc_gone_upstream(make_repo):
 # --------------------------------------------------------------------------- #
 # The re-run                                                                  #
 # --------------------------------------------------------------------------- #
+def not_compared(pin, moved):
+    """What the re-run says on every pin it accepts: what it did not compare."""
+    return (
+        "programming: only the switched lectures' text was compared. Not compared: their files (figures, data, "
+        f"includes), and any lecture programming added since the switch. Read `git diff {pin[:12]} {moved[:12]} -- "
+        "lectures/` in programming's repository and port what the pool needs by pull request; the two-week watch "
+        "(QuantEcon/project-monorepo#82) sees what changes after this pin"
+    )
+
+
 def test_pin_moves_between_switch_and_merge(make_repo):
     # C3-1: a sync re-pins programming between the cutover pull request's
     # last regeneration and its merge. The drift-check's issue asks for the
@@ -699,10 +710,14 @@ def test_pin_moves_between_switch_and_merge(make_repo):
     res = repo.promote("--switch", "programming")
 
     assert res.returncode == 0, res.stderr
-    assert (f"programming: cut over at {pin} ({when}); its pin moved to {moved} after the switch, accepted on "
-            f"{today()} (no switched lecture changed; the mark's pin, the page-history boundary, is unchanged); no "
-            "file in lectures/ changed") in res.stdout
-    assert f"check that the accepted pin {moved} comes after the mark's pin {pin}" in res.stdout
+    assert res.stdout.splitlines() == [
+        f"programming: cut over at {pin} ({when}); its pin moved to {moved} after the switch, accepted on {today()} "
+        "(the text of each of the 4 switched lectures is unchanged since the switch, and nothing else was "
+        "compared; the mark's pin, the page-history boundary, is unchanged); no file in lectures/ changed",
+        not_compared(pin, moved),
+        f"programming: check that the accepted pin {moved} comes after the mark's pin {pin} in programming's "
+        "history: this tool works offline and cannot check a pin's ancestry",
+    ]
     marks = yaml.safe_load((repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
     assert marks["programming"]["cutover"] == {"date": when, "pin": pin, "accepted": {"pin": moved, "date": today()}}
     assert repo.ledger_path.read_bytes() == ledger  # switched_at never moves
@@ -730,6 +745,7 @@ def test_pin_moves_between_switch_and_merge(make_repo):
     assert res.returncode == 0, res.stderr
     assert ("accepted on " + today() + " (1 switched lecture changed since, which --accept-pin says was ported into "
             "the pool or dropped: numba; the mark's pin, the page-history boundary, is unchanged)") in res.stdout
+    assert not_compared(pin, later) + "\n" in res.stdout
     marks = yaml.safe_load((repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
     assert marks["programming"]["cutover"] == {"date": when, "pin": pin, "accepted": {"pin": later, "date": today()}}
     assert repo.ledger_path.read_bytes() == ledger
@@ -740,6 +756,32 @@ def test_pin_moves_between_switch_and_merge(make_repo):
     assert res.returncode == 0, res.stderr
     marks = yaml.safe_load((repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
     assert marks["programming"]["cutover"] == {"date": when, "pin": pin}
+
+
+def test_the_re_run_says_what_it_did_not_compare(make_repo):
+    # Departure (b), the messaging: the re-run compares the switched lectures'
+    # text only, as the design specifies. A file the switch handed to the
+    # pool, the shared include, and a lecture new in the series all change in
+    # the window; the pin is accepted, and the line says what was not compared
+    # and gives the diff to read, instead of reading as an all-clear.
+    repo = promoted(estate(make_repo))
+    assert repo.promote("--switch", "programming").returncode == 0
+    pin = repo.pin("programming")
+    ledger = repo.ledger_path.read_bytes()
+    repo.mirror_file("programming", OWN, b"names' own figure, redrawn in the window")
+    repo.mirror_file("programming", "_admonition/gpu.md", GPU_V2)
+    repo.lecture("programming", "brand_new", lecture_text("Brand new"))
+    repo.move_pin("programming")
+    moved = repo.pin("programming")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert "no switched lecture changed" not in res.stdout
+    assert ("(the text of each of the 4 switched lectures is unchanged since the switch, and nothing else was "
+            "compared;") in res.stdout
+    assert not_compared(pin, moved) + "\n" in res.stdout
+    assert repo.ledger_path.read_bytes() == ledger
 
 
 def test_a_hand_written_mark_completes_the_switch(make_repo):

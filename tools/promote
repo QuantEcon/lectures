@@ -2351,8 +2351,11 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     it compares the series' copy of each switched lecture with
     ``switched_at.digest``, and records the pin as ``accepted: {pin, date}``
     if none changed, or with ``accept_pin`` (the operator ported each change
-    into the pool, or dropped it). The mark's ``pin`` and the ``switched_at``
-    records never change: the page-history boundary stays where it is."""
+    into the pool, or dropped it). It compares the lectures' text only:
+    their files, and lectures the series added since, are not compared, and
+    every accepted pin says so, with the diff to read. The mark's ``pin``
+    and the ``switched_at`` records never change: the page-history boundary
+    stays where it is."""
     pin = ((state.get(series) or {}).get("sha") or "").strip()
     if not pin:
         sys.stderr.write(f"error: no pinned SHA for '{series}' in {STATE_PATH.name}: the mark records it; run `tools/sync --update {series}` first.\n")
@@ -2773,12 +2776,14 @@ def switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, acce
     (see ``switch_source``). ``pin`` is the series' pin in sync/state.yml,
     its mirror there (``main`` checked it)."""
     changed = []  # (key, why): a switched lecture whose copy moved since the switch
+    compared = 0  # the switched lectures whose text was compared
     if pin != effective_pin(mark) and pin != mark["pin"]:
         for key in sorted(ledger_lectures):
             entry = ledger_lectures[key]
             switched = entry.get("switched_at") if is_pool(entry) else None
             if not (isinstance(switched, dict) and switched.get("series") == series):
                 continue
+            compared += 1
             f = mirror_lectures(series) / key[len("lectures/"):]
             if not f.is_file():
                 changed.append((key, f"{series}'s copy is gone"))
@@ -2814,14 +2819,25 @@ def switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, acce
                 f"{plural(len(changed), 'switched lecture')} changed since, which --accept-pin says "
                 f"{'was' if len(changed) == 1 else 'were'} ported into the pool or dropped: "
                 + ", ".join(slug_of(k[len('lectures/'):]) for k, _ in changed)
-                if changed else "no switched lecture changed"
+                if changed else
+                f"the text of {'the' if compared == 1 else 'each of the'} {plural(compared, 'switched lecture')} "
+                "is unchanged since the switch, and nothing else was compared"
             )
             + "; the mark's pin, the page-history boundary, is unchanged)"
         )
     line = f"{series}: {said}; no file in lectures/ changed"
-    note = None
+    notes = []
     if new_mark.get("accepted") and new_mark != mark:
-        note = (
+        # The comparison reads the switched lectures' text only (as
+        # designed): say so on every accepted pin, so the line never reads
+        # as an all-clear for what it did not compare.
+        notes.append(
+            f"{series}: only the switched lectures' text was compared. Not compared: their files (figures, data, "
+            f"includes), and any lecture {series} added since the switch. Read `git diff {mark['pin'][:12]} "
+            f"{pin[:12]} -- lectures/` in {series}'s repository and port what the pool needs by pull request; the "
+            "two-week watch (QuantEcon/project-monorepo#82) sees what changes after this pin"
+        )
+        notes.append(
             f"{series}: check that the accepted pin {pin} comes after the mark's pin {mark['pin']} in "
             f"{series}'s history: this tool works offline and cannot check a pin's ancestry"
         )
@@ -2843,7 +2859,7 @@ def switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, acce
         if manifest_text is not None:
             atomic_write(MANIFEST_PATH, manifest_text.encode("utf-8"))
         print(line)
-    if note:
+    for note in notes:
         print(note)
     return 0
 
