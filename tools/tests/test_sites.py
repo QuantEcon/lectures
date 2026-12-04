@@ -1187,6 +1187,32 @@ def test_site_yml_is_the_sites_own_and_never_site_stale(make_repo):
     assert stale(res) == []
 
 
+def test_compare_expected_is_the_sites_own_and_never_site_stale(make_repo):
+    # tools/site-compare's list for the site (QuantEcon/lectures#143) lives
+    # only here: the series has no copy, so it is not one to follow.
+    repo, site, mirror = drift_repo(make_repo)
+    write(site / "compare-expected.yml", "# the differences this site's comparison expects\n[]\n")
+    assert not (mirror / "compare-expected.yml").exists()
+
+    res = repo.drift_check()
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert stale(res) == []
+
+    # Only the folder's own: a file of that name deeper in, which the series
+    # lacks, is a copy like any other.
+    write(site / "_static" / "compare-expected.yml", "[]\n")
+    assert not (mirror / "_static" / "compare-expected.yml").exists()
+
+    res = repo.drift_check()
+
+    assert res.returncode == 1
+    assert stale(res) == [
+        "[site-stale] sites/intro/_static/compare-expected.yml: intro no longer has "
+        "lectures/_static/compare-expected.yml upstream",
+    ]
+
+
 def test_a_series_file_that_changed_upstream_is_site_stale(make_repo):
     repo, site, mirror = drift_repo(make_repo)
     write(mirror / "_config.yml", UPSTREAM_CONFIG.replace('"cache"', '"off"'))

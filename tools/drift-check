@@ -77,10 +77,11 @@ two of them list must be one lecture in both, by the rule above
 
 The sites check: each series' site, ``sites/<key>/``, holds copies of the
 series' own files (``sites/README.md``), and a copy must follow its series.
-Every file in the folder but ``site.yml`` is compared with the series'
-``lectures/<path>`` at the pin: the pages and the ``_static/`` files byte for
-byte, and ``_config.yml`` and ``_toc.yml`` once the site's additions are
-removed. An addition is a whole line holding the marker ``# site addition``
+Every file in the folder but the site's own, ``site.yml`` and
+``compare-expected.yml`` (tools/site-compare's list), is compared with the
+series' ``lectures/<path>`` at the pin: the pages and the ``_static/`` files
+byte for byte, and ``_config.yml`` and ``_toc.yml`` once the site's additions
+are removed. An addition is a whole line holding the marker ``# site addition``
 (a comment line, or a trailing comment), so removing every such line gives
 back the series' file exactly. Each file that differs, or that the series no
 longer has, is ``site-stale``. A folder whose name is not a series key in the
@@ -164,8 +165,10 @@ CONSUMER_CLASS = "consumer"
 # A site's addition to its series' _config.yml or _toc.yml: a whole line
 # holding the marker, as a comment of its own or after the YAML it adds.
 SITE_ADDITION_RE = re.compile(r"(?:^|\s)# site addition\b")
-# Read by the build where they are; the site's own, not a series' file.
-SITE_OWN_FILES = ("site.yml",)
+# The site's own, not copies of a series' files: site.yml, read by the build
+# where it is, and compare-expected.yml, tools/site-compare's list for the
+# site, which no series has.
+SITE_OWN_FILES = ("site.yml", "compare-expected.yml")
 SITE_STRIPPED_FILES = ("_config.yml", "_toc.yml")
 
 
