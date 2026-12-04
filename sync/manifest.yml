@@ -17,6 +17,20 @@
 # series' lectures: it is never canonical, contributes no lecture to the pool,
 # and tools/promote records its copies as superseded, which tools/drift-check
 # never watches.
+#
+# `cutover:` marks a series that has cut over: the pool is its source of
+# truth (QuantEcon/project-monorepo#104). `tools/promote --switch <key>`
+# writes it, as one line at the end of the series' stanza:
+#   cutover: {date: 'YYYY-MM-DD', pin: <the commit the pool was taken at>}
+# with the switch's date in UTC. The stanza stays, keeping `class:`, so the
+# tools that read series keys and classes still find the series. tools/sync
+# never re-pins a marked series and rebuilds its mirror only when named; only
+# a re-run of the switch reads that mirror (`tools/sync <key>` first), and no
+# other tool does. The `pin` never changes: it is the series side of the
+# page-history boundary (`tools/sync --boundary <key>`). A later pin a re-run
+# of the switch accepts is added beside it, `accepted: {pin, date}`. Write the
+# line by hand only when the switch says it cannot. The key `pool` is
+# reserved: no series may take it.
 
 defaults:
   branch: main

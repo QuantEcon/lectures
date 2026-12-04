@@ -4,6 +4,8 @@
 its toc, whose canonical copy is gone and whose name no series holds;
 ``--retire SLUG`` retires by name; ``--refresh`` never retires."""
 
+import yaml
+
 from conftest import lecture_text
 
 
@@ -178,27 +180,33 @@ def test_retire_refuses_a_lecture_still_in_its_toc_and_retires_none(make_repo):
     assert "lectures/nosuch.md is not in the ledger" in res.stderr
 
 
-def test_retirement_never_acts_on_a_series_out_of_the_manifest(make_repo):
-    # A series the pool has taken over leaves the manifest: its lectures are
-    # the pool's own, and nothing retires them.
+def test_retirement_never_acts_on_a_lecture_the_pool_owns(make_repo):
+    # A series that cuts over keeps its stanza, marked `cutover:`, and its
+    # lectures become the pool's (`canonical: pool`, its rows and pins gone,
+    # as the switch for a series that owns lectures writes them): nothing
+    # retires them, and its toc is never read again.
     repo = make_repo(["intro", "extra"])
     repo.lecture("extra", "only_extra", lecture_text("Only in extra"))
     repo.lecture("intro", "kept", lecture_text("Kept"))
     repo.toc("intro", ["kept"])
     assert repo.promote("only_extra", "kept").returncode == 0
-    repo.order = ["intro"]
-    repo.write_manifest()
-    repo.write_state({"intro": repo.pin("intro")})
+    ledger = repo.ledger()
+    entry = ledger["lectures/only_extra.md"]
+    entry.update(canonical="pool", sources=[], promoted_at={},
+                 switched_at={"series": "extra", "pin": repo.pin("extra"), "date": "2026-12-10"})
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    repo.write_manifest(marks={"extra": {"date": "2026-12-10", "pin": repo.pin("extra")}})
 
     res = repo.promote("--retire", "only_extra")
     assert res.returncode == 1
-    assert "its canonical series 'extra' is not in sync/manifest.yml" in res.stderr
-    assert "retirement never acts on it" in res.stderr
+    assert ("[only_extra] FAILED: not retired: it is canonical in the pool (switched from extra on 2026-12-10): "
+            "its series cut over, and retirement never acts on a lecture the pool owns") in res.stderr
 
     res = repo.promote("--toc", "intro")
     assert res.returncode == 0, res.stderr
     assert "lectures/only_extra.md" in repo.ledger()
     assert repo.pool("only_extra.md").is_file()
+    assert repo.promote("--toc", "extra").returncode == 2
 
 
 def test_a_dry_run_retires_nothing(make_repo):

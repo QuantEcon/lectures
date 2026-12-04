@@ -18,6 +18,27 @@ Two files drive this script:
 * ``sync/state.yml``    — MACHINE STATE: the exact SHA each series is pinned to
   (written by this script; do not hand-edit).
 
+Each reconstructed mirror records the commit it was taken at in
+``mirror/<key>/.pin``, outside its ``lectures/``, so a tool that reads the
+mirror can tell one that lags its pin (``tools/promote`` and
+``tools/drift-check`` refuse it).
+
+A series that has CUT OVER keeps its stanza in the manifest, marked
+``cutover: {date, pin}`` by ``tools/promote --switch`` (and, once a later pin
+is accepted, ``accepted: {pin, date}``). The pool is then its source of
+truth, so this script never re-pins it: its pin in ``sync/state.yml`` stays
+frozen. Its mirror is rebuilt only when its key is named (``tools/sync dp``),
+at that frozen pin; a run that names no keys leaves it alone. The name
+``pool`` is reserved (the canonical value of a lecture the pool owns), so no
+series may take it.
+
+The page-history boundary of a cut-over series is in two parts, both from
+the records: the series side is the mark's ``pin``, which never changes (a
+pin accepted later goes in ``accepted``); the monorepo side is the commit
+that added the series' ``cutover:`` line to ``sync/manifest.yml`` (on main,
+the cutover pull request's merge commit), found from git history.
+``--boundary SERIES`` prints both. Dates are UTC.
+
 Usage
 -----
     tools/sync                     # reconstruct all series at their pinned SHAs
@@ -26,6 +47,7 @@ Usage
     tools/sync --update dp         # re-pin + rebuild only dp
     tools/sync --update --pin-only # re-pin every series, but do NOT download
     tools/sync --pin-only          # (implies resolve) write SHAs, skip rebuild
+    tools/sync --boundary dp       # print a cut-over series' page-history boundary
 
 Flags
 -----
@@ -34,7 +56,16 @@ Flags
                  sync/state.yml — but only when the resolved HEAD actually
                  differs from the already-pinned SHA.
     --pin-only   resolve and write SHAs but SKIP reconstruction (no downloads).
+    --boundary SERIES
+                 print the page-history boundary of a cut-over series: its
+                 mark's pin, and the commit that added the mark (needs the
+                 full history of this repository). Exit 2 if SERIES is not
+                 marked, no commit adds the mark, the history is shallow,
+                 or git cannot read it.
     -h/--help    show help and exit.
+
+Neither ``--update`` nor ``--pin-only`` ever re-pins a series marked
+``cutover:``; they say so and leave its pin as it is.
 
 This script NEVER commits anything — CI is responsible for committing the
 refreshed sync/state.yml.
@@ -43,10 +74,11 @@ refreshed sync/state.yml.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 try:
@@ -74,6 +106,17 @@ MIRROR_DIR = REPO_ROOT / "mirror"
 # Sensible fallbacks if the manifest omits a `defaults` block.
 DEFAULT_BRANCH = "main"
 DEFAULT_PATHS = ["lectures/", "environment.yml"]
+
+# The commit a reconstructed mirror was taken at: mirror/<key>/.pin, beside
+# (never inside) the series' lectures/, so no reader of the mirror sees it.
+MIRROR_PIN = ".pin"
+
+# A cut-over series' mark on its manifest stanza (tools/promote --switch
+# writes it), and the canonical value of a pool-owned lecture, which no
+# series key may take.
+CUTOVER_FIELD = "cutover"
+RESERVED_KEYS = ("pool",)
+SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 # Byte-identical to the committed sync/state.yml header, so round-tripping the
 # state file (regenerate then diff) is a no-op when nothing upstream moved.
@@ -142,12 +185,52 @@ def load_yaml(path: Path):
     return data
 
 
-def load_manifest():
-    """Return an ordered mapping ``key -> {repo, branch, paths}``.
+def parse_mark(key, mark):
+    """A series' ``cutover:`` mark, checked and normalised: ``{date, pin}``,
+    and ``accepted: {pin, date}`` once a re-run of the switch has accepted a
+    later pin. A malformed mark is an error, never ignored: it decides
+    whether the series is ever re-pinned. ``tools/promote``'s ``parse_mark``
+    applies the same rules."""
 
-    ``defaults`` (branch/paths) apply to every series unless a series stanza
-    overrides them.
-    """
+    def bad(why):
+        raise SystemExit(
+            f"error: series '{key}' in {MANIFEST_PATH} has a malformed `{CUTOVER_FIELD}:` mark: {why}.\n"
+            f"       Correct the line by hand (`tools/promote --switch {key}` reads it too, so it cannot): "
+            f"`{CUTOVER_FIELD}: {{date: 'YYYY-MM-DD', pin: <the 40-hex commit>}}`, with "
+            "`accepted: {pin, date}` beside them once a re-run of the switch has accepted a later pin."
+        )
+
+    def day(value, name):
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value.isoformat()  # written unquoted, YAML reads a date
+        try:
+            if isinstance(value, str) and len(value) == 10:
+                return date.fromisoformat(value).isoformat()
+        except ValueError:
+            pass
+        bad(f"`{name}` must be a date, YYYY-MM-DD")
+
+    def pin(value, name):
+        if not (isinstance(value, str) and SHA_RE.fullmatch(value)):
+            bad(f"`{name}` must be a full commit SHA (40 lowercase hex digits)")
+        return value
+
+    if not isinstance(mark, dict):
+        bad("expected a mapping")
+    unknown = sorted(str(k) for k in mark if k not in ("date", "pin", "accepted"))
+    if unknown:
+        bad(f"unknown field(s): {', '.join(unknown)}")
+    out = {"date": day(mark.get("date"), "date"), "pin": pin(mark.get("pin"), "pin")}
+    if "accepted" in mark:
+        accepted = mark["accepted"]
+        if not isinstance(accepted, dict) or sorted(map(str, accepted)) != ["date", "pin"]:
+            bad("`accepted` must be {pin, date}")
+        out["accepted"] = {"pin": pin(accepted["pin"], "accepted.pin"), "date": day(accepted["date"], "accepted.date")}
+    return out
+
+
+def manifest_series():
+    """The manifest's ``series:`` block, checked for a reserved key."""
     data = load_yaml(MANIFEST_PATH)
     if data is None:
         raise SystemExit(
@@ -156,6 +239,45 @@ def load_manifest():
             "mirror.\n"
             "       Restore sync/manifest.yml before running tools/sync."
         )
+    series_block = data.get("series") or {}
+    reserved = [k for k in RESERVED_KEYS if isinstance(series_block, dict) and k in series_block]
+    if reserved:
+        raise SystemExit(
+            f"error: {MANIFEST_PATH} has a series named '{reserved[0]}', a reserved name "
+            "(the canonical value of a lecture the pool owns): rename the series."
+        )
+    return data, series_block
+
+
+def load_marks():
+    """Return ``{key: mark}`` for every series marked ``cutover:``, in
+    manifest order (see ``parse_mark``)."""
+    _, series_block = manifest_series()
+    if not isinstance(series_block, dict):
+        return {}
+    return {
+        key: parse_mark(key, cfg[CUTOVER_FIELD])
+        for key, cfg in series_block.items()
+        if isinstance(cfg, dict) and CUTOVER_FIELD in cfg
+    }
+
+
+def mark_note(mark) -> str:
+    """How a log line names a cut-over series' mark."""
+    note = f"cut over at {mark['pin'][:7]} ({mark['date']})"
+    if mark.get("accepted"):
+        note += f", pin {mark['accepted']['pin'][:7]} accepted ({mark['accepted']['date']})"
+    return note
+
+
+def load_manifest():
+    """Return an ordered mapping ``key -> {repo, branch, paths}``.
+
+    ``defaults`` (branch/paths) apply to every series unless a series stanza
+    overrides them. A cut-over series is in it like any other: ``load_marks``
+    says which are marked.
+    """
+    data, _ = manifest_series()
 
     defaults = data.get("defaults") or {}
     default_branch = defaults.get("branch", DEFAULT_BRANCH)
@@ -207,6 +329,15 @@ def write_state(state, order):
     STATE_PATH.write_text(STATE_HEADER + body)
 
 
+def mirror_pin(key: str) -> str:
+    """The commit ``mirror/<key>/`` was reconstructed at, or "" when it
+    records none (a mirror built before ``.pin``, or one that failed)."""
+    try:
+        return (MIRROR_DIR / key / MIRROR_PIN).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 # --------------------------------------------------------------------------- #
 # Core operations                                                              #
 # --------------------------------------------------------------------------- #
@@ -255,6 +386,8 @@ def reconstruct(key: str, url: str, sha: str, paths):
     allowlist, a shallow fetch of the exact SHA, checkout, then the nested
     ``.git`` is removed so the mirror is inert plain files. The ``.git`` removal
     runs in a ``finally`` so a mid-run failure never leaves a live nested repo.
+    Only a checkout that succeeded writes ``mirror/<key>/.pin``, so a mirror
+    that failed part-way records no pin and is refused by its readers.
     """
     dest = MIRROR_DIR / key
     if dest.exists():
@@ -282,6 +415,157 @@ def reconstruct(key: str, url: str, sha: str, paths):
         git_dir = dest / ".git"
         if git_dir.exists():
             shutil.rmtree(git_dir, ignore_errors=True)
+    (dest / MIRROR_PIN).write_text(sha + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# The page-history boundary                                                    #
+# --------------------------------------------------------------------------- #
+def git_here(args):
+    """``git`` in this repository: ``(returncode, stdout)``."""
+    proc = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return proc.returncode, proc.stdout
+
+
+class GitFailed(Exception):
+    """A git command the boundary needs failed: the message names it."""
+
+
+def git_read(args):
+    """``git`` in this repository: its stdout, or ``GitFailed`` naming the
+    command and git's own error."""
+    proc = subprocess.run(["git", "-C", str(REPO_ROOT), *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        said = proc.stderr.strip().splitlines()
+        raise GitFailed(f"`git {' '.join(args)}` failed: " + (said[-1] if said else f"exit {proc.returncode}"))
+    return proc.stdout
+
+
+# The commits on HEAD's first-parent line whose diff against their first
+# parent adds or removes a line holding the pin. A merge is diffed against
+# its first parent, so a mark merged from a branch is found at the merge
+# commit, the one on main. git before 2.31 has no --diff-merges, and there
+# -m with --first-parent does the same. --no-patch: only the commits are
+# wanted, and a recent git prints a merge's patch with --diff-merges.
+FIRST_PARENT_LOGS = (["--first-parent", "--diff-merges=first-parent"], ["--first-parent", "-m"])
+
+
+def utc_time(epoch: str) -> str:
+    return datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def boundary(key: str) -> int:
+    """Print the page-history boundary of a cut-over series (exit 0), or say
+    why there is none (exit 2).
+
+    The series side is the mark's ``pin``: the commit the pool was taken at,
+    written once by the switch and never changed. The monorepo side is the
+    most recent commit on HEAD's first-parent line (on main, the cutover
+    pull request's merge commit) at which the series' own ``cutover.pin``,
+    read by parsing ``sync/manifest.yml``, became the mark's pin: git's
+    ``-G`` finds the commits whose diff against their first parent touches
+    a line holding the pin, and the first, newest first, at which the
+    series' mark has that pin and its first parent's does not is the one.
+    So an ``accepted`` field added later, a comment quoting the pin before
+    or after, a stanza moved or another series' mark never moves it, and
+    after a revert and a re-apply the re-apply wins. It needs the full
+    history: a shallow clone's oldest commit would seem to add everything.
+    A git command that fails (a partial clone offline, say) is an error of
+    its own.
+    """
+    manifest = load_manifest()
+    if key not in manifest:
+        sys.stderr.write(f"error: unknown series key '{key}' (valid keys: {', '.join(manifest)})\n")
+        return 2
+    mark = load_marks().get(key)
+    if mark is None:
+        sys.stderr.write(
+            f"error: {key} is not marked `{CUTOVER_FIELD}:` in sync/manifest.yml, so it has no "
+            f"page-history boundary: `tools/promote --switch {key}` marks it at its cutover.\n"
+        )
+        return 2
+    rc, top = git_here(["rev-parse", "--show-toplevel"])
+    if rc != 0 or Path(top.strip()).resolve() != REPO_ROOT.resolve():
+        sys.stderr.write(f"error: {REPO_ROOT} is not a git repository: the boundary is read from its history.\n")
+        return 2
+    rc, out = git_here(["rev-parse", "--is-shallow-repository"])
+    if out.strip() == "true":
+        sys.stderr.write(
+            "error: the boundary needs full history, and this clone is shallow: run "
+            "`git fetch --unshallow` (in CI, check out with `fetch-depth: 0`).\n"
+        )
+        return 2
+    pin = mark["pin"]
+    rel = "sync/manifest.yml"
+
+    def pin_at(rev):
+        """``key``'s mark pin in sync/manifest.yml at ``rev``; None when there
+        is no manifest there, no mark, or one that does not parse."""
+        if not git_read(["ls-tree", "--name-only", rev, "--", rel]).strip():
+            return None
+        try:
+            node = yaml.safe_load(git_read(["show", f"{rev}:{rel}"]))
+        except yaml.YAMLError:
+            return None
+        for field in ("series", key, CUTOVER_FIELD, "pin"):
+            node = node.get(field) if isinstance(node, dict) else None
+        return node if isinstance(node, str) else None
+
+    def first_parent_log():
+        # The last failure is the one to report: on a git before 2.31 the
+        # first is only its refusal of --diff-merges.
+        for flags in FIRST_PARENT_LOGS:
+            try:
+                return git_read(["log", *flags, "--no-patch", f"-G{pin}", "--format=%H %ct", "HEAD", "--", rel])
+            except GitFailed as exc:
+                failed = exc
+        raise failed
+
+    added = None
+    try:
+        if pin_at("HEAD") == pin:
+            for line in first_parent_log().splitlines():
+                if not line.strip():
+                    continue
+                sha, stamp = line.split()
+                parents = git_read(["rev-list", "--parents", "-n", "1", sha]).split()
+                if pin_at(sha) == pin and (len(parents) < 2 or pin_at(parents[1]) != pin):
+                    added = (sha, utc_time(stamp))
+                    break
+    except GitFailed as exc:
+        sys.stderr.write(
+            f"error: git could not read the history of sync/manifest.yml, and the boundary is read from it: "
+            f"{exc}. In a partial (blobless) clone, fetch with the network on, or clone in full.\n"
+        )
+        return 2
+    if added is None:
+        sys.stderr.write(
+            f"error: no commit adds the mark: {key}'s `{CUTOVER_FIELD}:` line (pin {pin[:12]}) is not in "
+            "sync/manifest.yml at HEAD. Commit it first (on main, the cutover pull request's merge commit "
+            "adds it).\n"
+        )
+        return 2
+    repo = manifest[key]["repo"]
+    print(f"{key}: the page-history boundary ({mark_note(mark)}; dates UTC)")
+    print(
+        f"  series side:   {repo} at {pin}: the series' history of lectures/<path> up to and "
+        "including this commit"
+    )
+    print(
+        f"  monorepo side: {added[0]} ({added[1]}): the commit that added {key}'s `{CUTOVER_FIELD}:` "
+        "line; the history of lectures/<slug>.md after it"
+    )
+    if mark.get("accepted"):
+        print(
+            f"  accepted:      {mark['accepted']['pin']} ({mark['accepted']['date']}): a later pin a re-run "
+            "of the switch accepted; the watch reads from it, and the boundary does not move"
+        )
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -314,6 +598,12 @@ def build_parser():
         action="store_true",
         help="resolve and write SHAs but skip reconstruction (no downloads).",
     )
+    parser.add_argument(
+        "--boundary",
+        metavar="SERIES",
+        help="print the page-history boundary of a cut-over series (its "
+        "mark's pin, and the commit that added the mark), then exit.",
+    )
     return parser
 
 
@@ -325,6 +615,9 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.boundary and (args.keys or args.update or args.pin_only):
+        parser.error("--boundary takes one SERIES, and no other key or option")
+
     if shutil.which("git") is None:
         sys.stderr.write(
             "error: `git` was not found on PATH. tools/sync drives git to "
@@ -332,7 +625,11 @@ def main(argv=None):
         )
         return 2
 
+    if args.boundary:
+        return boundary(args.boundary)
+
     manifest = load_manifest()
+    marks = load_marks()
     valid_keys = list(manifest.keys())
 
     if args.keys:
@@ -368,11 +665,22 @@ def main(argv=None):
     MIRROR_DIR.mkdir(parents=True, exist_ok=True)
 
     results = []  # list of (key, ok: bool)
+    skipped = []  # cut-over series a run naming no keys leaves alone
     for key in selected:
         cfg = manifest[key]
         url = repo_url(cfg["repo"])
-        try:
+        mark = marks.get(key)
+        if mark is not None:
+            # Never re-pinned; rebuilt only when named, at its frozen pin.
             if do_resolve:
+                print(f"[{key}] {mark_note(mark)}: not re-pinned")
+            if not args.keys:
+                if do_reconstruct:
+                    print(f"[{key}] {mark_note(mark)}: not reconstructed (`tools/sync {key}` rebuilds it)")
+                skipped.append(key)
+                continue
+        try:
+            if do_resolve and mark is None:
                 new_sha = resolve_head(url, cfg["branch"])
                 old_sha = ((state.get(key) or {}).get("sha") or "").strip()
                 if new_sha != old_sha:
@@ -390,6 +698,11 @@ def main(argv=None):
                 sha = new_sha
             else:
                 sha = ((state.get(key) or {}).get("sha") or "").strip()
+                if not sha and mark is not None:
+                    raise SyncError(
+                        f"no pinned SHA for '{key}' in {STATE_PATH.name}, and it is cut over, so "
+                        "`--update` never pins it: restore its pin from git history."
+                    )
                 if not sha:
                     raise SyncError(
                         f"no pinned SHA for '{key}' in {STATE_PATH.name} — run "
@@ -421,9 +734,14 @@ def main(argv=None):
         if args.pin_only
         else ("update + reconstruct" if args.update else "reconstruct")
     )
-    print(f"summary [{mode}]: {len(passed)} ok, {len(failed)} failed")
+    print(
+        f"summary [{mode}]: {len(passed)} ok, {len(failed)} failed"
+        + (f", {len(skipped)} cut over (left alone)" if skipped else "")
+    )
     if passed:
         print("  PASS: " + ", ".join(passed))
+    if skipped:
+        print("  CUT OVER: " + ", ".join(skipped))
     if failed:
         print("  FAIL: " + ", ".join(failed))
     print("─" * 60)

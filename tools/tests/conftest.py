@@ -3,10 +3,20 @@
 Each test builds a small repository in a temp dir — ``mirror/<series>/
 lectures/``, ``sync/manifest.yml``, ``sync/state.yml``, an empty pool — and
 copies the real ``tools/promote``, ``tools/drift-check``, ``tools/bib-merge``,
-``tools/pool-check``, ``tools/assets-report`` and ``tools/stage-site`` into
-it. The tools resolve every path from their own location, so a copy runs against the scratch repository and never touches the
-real mirror, pool or ledger. They are run as subprocesses, exactly as CI runs
-them.
+``tools/pool-check``, ``tools/assets-report``, ``tools/stage-site``,
+``tools/affected-sites`` and ``tools/sync`` into it. The tools resolve every
+path from their own location, so a copy runs against the scratch repository
+and never touches the real mirror, pool or ledger. They are run as
+subprocesses, exactly as CI runs them.
+
+Each scratch mirror records its pin in ``mirror/<series>/.pin``, as
+``tools/sync`` writes it, whenever the state's pins are written or moved: a
+test's mirror is the one its pin names unless the test says otherwise.
+
+``Upstreams`` stands in for GitHub when a test runs ``tools/sync`` itself:
+each series is a local bare repository, reached through git's
+``url.<base>.insteadOf`` set in the environment, so the sync's own
+``git ls-remote`` and ``git fetch`` run unchanged and offline.
 """
 
 from __future__ import annotations
@@ -40,12 +50,21 @@ def lecture_text(title: str, body: str = "", refs=()) -> str:
     return "\n".join(lines)
 
 
+def mark_line(mark) -> str:
+    """A ``cutover:`` mark as ``tools/promote --switch`` writes it."""
+    inner = f"date: '{mark['date']}', pin: {mark['pin']}"
+    if mark.get("accepted"):
+        inner += f", accepted: {{pin: {mark['accepted']['pin']}, date: '{mark['accepted']['date']}'}}"
+    return "cutover: {" + inner + "}"
+
+
 class ScratchRepo:
     def __init__(self, root: Path, series, consumers=()):
         self.root = root
         self.order = list(series)
         (root / "tools").mkdir(parents=True)
-        for name in ("promote", "drift-check", "bib-merge", "pool-check", "assets-report", "stage-site", "affected-sites"):
+        for name in ("promote", "drift-check", "bib-merge", "pool-check", "assets-report", "stage-site",
+                     "affected-sites", "sync"):
             shutil.copy(TOOLS_DIR / name, root / "tools" / name)
         (root / "sync").mkdir()
         (root / "lectures").mkdir()
@@ -55,28 +74,46 @@ class ScratchRepo:
         self.write_state({key: fake_sha(key) for key in self.order})
 
     # -- inputs ------------------------------------------------------------ #
-    def write_manifest(self, consumers=()):
+    def write_manifest(self, consumers=(), marks=None):
+        """``marks``: ``{series: {date, pin[, accepted]}}``, each written as
+        the one ``cutover:`` line the switch writes, at its stanza's end."""
+        self.consumers = tuple(consumers)
         lines = ["defaults:", "  branch: main", "series:"]
         for key in self.order:
             lines += [f"  {key}:", f"    repo: test/{key}"]
             if key in consumers:
                 lines.append("    class: consumer")
+            if marks and key in marks:
+                lines.append("    " + mark_line(marks[key]))
         (self.root / "sync" / "manifest.yml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def write_mirror_pin(self, series, sha):
+        """``mirror/<series>/.pin``, as tools/sync writes it after a checkout."""
+        folder = self.root / "mirror" / series
+        if folder.is_dir():
+            (folder / ".pin").write_text(sha + "\n", encoding="utf-8")
 
     def write_state(self, pins):
         state = {key: {"sha": sha, "synced_at": "2026-10-06T00:00:00Z"} for key, sha in pins.items()}
         (self.root / "sync" / "state.yml").write_text(yaml.safe_dump(state, sort_keys=False), encoding="utf-8")
+        for key, sha in pins.items():
+            self.write_mirror_pin(key, sha)
 
     def pin(self, series):
         state = yaml.safe_load((self.root / "sync" / "state.yml").read_text(encoding="utf-8"))
         return state[series]["sha"]
 
-    def move_pin(self, series, n=2):
+    def move_pin(self, series, n=2, mirror=True):
+        """Move a series' pin, as ``tools/sync --update`` does; with
+        ``mirror``, its mirror is the new pin's too (the test writes what is
+        in it)."""
         state = yaml.safe_load((self.root / "sync" / "state.yml").read_text(encoding="utf-8"))
         state[series]["sha"] = fake_sha(series, n)
         # tools/sync stamps the time a pin moves.
         state[series]["synced_at"] = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         (self.root / "sync" / "state.yml").write_text(yaml.safe_dump(state, sort_keys=False), encoding="utf-8")
+        if mirror:
+            self.write_mirror_pin(series, state[series]["sha"])
 
     def write_canonical_map(self, mapping):
         text = "# test canonical map\n" + "".join(f"{slug}: {series}\n" for slug, series in mapping.items())
@@ -134,6 +171,9 @@ class ScratchRepo:
     def stage_site(self, *args):
         return self.run("stage-site", *args)
 
+    def sync(self, *args, env=None):
+        return self.run("sync", *args, env=env)
+
     # -- outputs ----------------------------------------------------------- #
     @property
     def ledger_path(self):
@@ -147,6 +187,86 @@ class ScratchRepo:
 
     def pool(self, rel):
         return self.root / "lectures" / rel
+
+
+GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout
+
+
+class Upstreams:
+    """The series' repositories, as local bare repositories under ``root``:
+    ``test/<series>`` (the scratch manifest's ``repo``) is
+    ``root/test/<series>.git``. ``env`` points git's
+    ``url.<base>.insteadOf`` at them, so ``tools/sync``'s
+    ``https://github.com/test/<series>.git`` reaches the bare repository."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.work = root / "_work"
+
+    def commit(self, series, files, message="a commit"):
+        """Commit ``{path: text}`` (``None`` removes a path) to the series'
+        main branch; return the new commit's SHA."""
+        bare = self.root / "test" / f"{series}.git"
+        work = self.work / series
+        if not bare.exists():
+            bare.parent.mkdir(parents=True, exist_ok=True)
+            git(self.root, "init", "-q", "--bare", "-b", "main", str(bare))
+            # A fetch by SHA (tools/sync's) asks for a commit that need not be a tip.
+            git(bare, "config", "uploadpack.allowAnySHA1InWant", "true")
+            work.mkdir(parents=True)
+            git(work, "init", "-q", "-b", "main")
+            git(work, "remote", "add", "origin", str(bare))
+        for rel, text in files.items():
+            path = work / rel
+            if text is None:
+                path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        git(work, "add", "-A")
+        git(work, *GIT_ID, "commit", "-q", "--allow-empty", "-m", message)
+        git(work, "push", "-q", "origin", "main")
+        return git(work, "rev-parse", "HEAD").strip()
+
+    @property
+    def env(self):
+        return {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{self.root.as_uri()}/.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/",
+        }
+
+
+@pytest.fixture
+def upstreams(tmp_path):
+    return Upstreams(tmp_path / "upstreams")
+
+
+@pytest.fixture
+def fake_uv(tmp_path):
+    """``(env, log)``: a ``uv`` first on PATH that runs ``uv run --quiet
+    --script TOOL ARGS`` as ``python TOOL ARGS`` with this interpreter,
+    offline, and logs each call's arguments to ``log`` (the drift-check and
+    bib-merge reconstruct the mirror through ``uv run --script tools/sync``)."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    log = tmp_path / "uv.log"
+    uv = bin_dir / "uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        f"open({str(log)!r}, 'a').write(' '.join(args) + '\\n')\n"
+        "assert args[:3] == ['run', '--quiet', '--script'], args\n"
+        f"sys.exit(subprocess.call([{sys.executable!r}, *args[3:]]))\n",
+        encoding="utf-8",
+    )
+    uv.chmod(0o755)
+    return {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}, log
 
 
 @pytest.fixture

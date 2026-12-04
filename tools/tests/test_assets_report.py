@@ -1,6 +1,7 @@
 """tools/assets-report: the audit of static assets and the shared-asset index (QuantEcon/project-monorepo#9)."""
 
 import json
+import shutil
 
 from conftest import lecture_text
 
@@ -166,6 +167,11 @@ def test_addresses_of_files_on_github_are_listed_by_repository(make_repo):
 # --------------------------------------------------------------------------- #
 # The pool and the index                                                       #
 # --------------------------------------------------------------------------- #
+def site_toc(repo, key, *slugs):
+    """``sites/<key>/_toc.yml``, listing ``slugs``: the lectures the site publishes."""
+    write_pool(repo, f"../sites/{key}/_toc.yml", "format: jb-book\nroot: intro\nchapters:\n" + "".join(f"- file: {s}\n" for s in slugs))
+
+
 def test_the_index_lists_each_shared_file_its_users_and_their_series(make_repo):
     repo = make_repo(["intro", "intermediate", "dp"], consumers=("dp",))
     # dp republishes mccall: the ledger records its copy as superseded.
@@ -176,6 +182,10 @@ def test_the_index_lists_each_shared_file_its_users_and_their_series(make_repo):
     repo.mirror_file("dp", "_static/lecture_specific/common/fig.png", b"a figure both use")
     shared_pool(repo)
     assert {s["series"] for s in repo.entry("mccall")["superseded"]} == {"dp"}
+    # What publishes a lecture is the sites' tocs.
+    site_toc(repo, "intro", "lake")
+    site_toc(repo, "intermediate", "mccall")
+    site_toc(repo, "dp", "mccall")
 
     res = repo.assets_report("--write-index")
 
@@ -185,9 +195,53 @@ def test_the_index_lists_each_shared_file_its_users_and_their_series(make_repo):
     assert "| `common/fig.png` | `lake`, `mccall` | intro, intermediate, dp |" in index
     assert "mccall/own.png" not in index  # a lecture's own folder needs no index
     assert repo.assets_report("--check-index").returncode == 0
-    # The index sits in _shared/ without breaking the pool's layout.
+    # The index sits in _shared/ without breaking the pool's layout (the
+    # bare site folders above are no full sites, so they go first).
+    shutil.rmtree(repo.root / "sites")
     write_pool(repo, "_static/quant-econ.bib", "")
     assert repo.pool_check().returncode == 0
+
+
+def test_index_publishers_come_from_the_sites(make_repo):
+    # N4: the sites' tocs are what is published. dp's switch drops its
+    # superseded copies from the ledger, and the index does not change.
+    repo = make_repo(["intro", "intermediate", "dp"], consumers=("dp",))
+    for rel, data in (("mccall.md", lecture_text("McCall", refs=["_static/lecture_specific/common/fig.png"])),
+                      ("_static/lecture_specific/common/fig.png", b"a figure both use")):
+        repo.mirror_file("dp", rel, data)
+    shared_pool(repo)
+    site_toc(repo, "intro", "lake")
+    site_toc(repo, "intermediate", "mccall")
+    site_toc(repo, "dp", "mccall")
+    assert repo.assets_report("--write-index").returncode == 0
+    before = repo.pool(INDEX).read_bytes()
+    assert "| `common/fig.png` | `lake`, `mccall` | intro, intermediate, dp |" in before.decode()
+
+    assert repo.promote("--switch", "dp").returncode == 0
+    assert "superseded" not in repo.entry("mccall")
+
+    assert repo.assets_report("--check-index").returncode == 0
+    assert repo.assets_report("--write-index").returncode == 0
+    assert repo.pool(INDEX).read_bytes() == before
+    # A site that stops listing a lecture stops publishing it.
+    site_toc(repo, "dp")
+    assert repo.assets_report("--check-index").returncode == 1
+    assert repo.assets_report("--write-index").returncode == 0
+    assert "| `common/fig.png` | `lake`, `mccall` | intro, intermediate |" in repo.pool(INDEX).read_text()
+
+
+def test_assets_report_skips_a_marked_series(make_repo):
+    # N8: after dp's switch the check job no longer rebuilds dp's mirror,
+    # and the nightly report goes on without it.
+    repo = make_repo(["intro", "intermediate", "dp"], consumers=("dp",))
+    shared_pool(repo)
+    shutil.rmtree(repo.root / "mirror" / "dp")
+    res = repo.assets_report()
+    assert res.returncode == 2 and "mirror/dp/lectures/ does not exist" in res.stderr
+
+    repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-10", "pin": repo.pin("dp")}})
+    _, md, data = report(repo)
+    assert [s["series"] for s in data["series"]] == ["intro", "intermediate"]
 
 
 def test_a_stale_or_missing_index_fails_the_check(make_repo):

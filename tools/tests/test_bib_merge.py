@@ -575,6 +575,36 @@ def test_a_consumer_series_is_never_a_source(make_repo):
     assert "doi" not in body(repo)
 
 
+def test_bib_merge_skips_a_marked_series(make_repo, upstreams, fake_uv):
+    # A cut-over series is no longer synced: --reconstruct leaves its mirror
+    # alone, and what is left of it is not read for unused keys or reported
+    # as an unlisted bibliography.
+    repo = make_repo(["intro", "intermediate", "jax"])
+    bibs = {"intro": entry("Smith2000", SMITH) + entry("Jax2020", SMITH), "intermediate": ""}
+    for series, text in bibs.items():
+        repo.bib(series, text)
+    repo.bib("jax", entry("Jax2020", SMITH))
+    repo.mirror_file("jax", "jax_intro.md", "See {cite}`Jax2020`.\n")
+    repo.bib_rulings(SERIES)
+    repo.pool("lake.md").write_text("See {cite}`Smith2000`.\n", encoding="utf-8")
+    res = repo.bib_merge("--write")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "[info:series-unlisted] jax has a quant-econ.bib" in res.stdout
+    assert "[info:unused]" not in res.stdout  # jax's lecture cites Jax2020
+
+    pins = {s: upstreams.commit(s, {"lectures/_static/quant-econ.bib": text}) for s, text in bibs.items()}
+    repo.write_state({**pins, "jax": repo.pin("jax")})
+    repo.write_manifest(marks={"jax": {"date": "2026-12-10", "pin": repo.pin("jax")}})
+    env, log = fake_uv
+
+    res = repo.run("bib-merge", "--reconstruct", env={**upstreams.env, **env})
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert log.read_text().split()[-2:] == ["intro", "intermediate"]
+    assert "series-unlisted" not in res.stdout
+    assert "[info:unused]" in res.stdout and "Jax2020" in res.stdout
+
+
 def test_the_report_goes_to_stdout_and_the_check_to_stderr(make_repo):
     repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH_DOI))
     res = repo.bib_merge("--report")

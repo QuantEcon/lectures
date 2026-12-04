@@ -999,6 +999,53 @@ def test_site_yml_local_links_is_true_or_false_and_only_a_consumers(make_repo):
     ]
 
 
+def test_marked_manifest_keeps_the_site_checks(make_repo):
+    # K1: a cut-over series keeps its stanza, so its site is still a series'
+    # site (`type: series`), still a consumer's (`local_links`), and
+    # stage-site still rewrites its links.
+    repo = links_repo(make_repo)
+    write(repo.root / "sites/dp/site.yml", site_yml(local_links=True))
+    repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-10", "pin": repo.pin("dp")}})
+
+    res = repo.pool_check()
+    assert res.returncode == 0, res.stdout + res.stderr
+    res = repo.stage_site("--local-links", "dp")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "4 link(s) in 1 lecture(s) rewritten" in res.stdout
+    assert repo.stage_site("--clean", "dp").returncode == 0
+
+
+def test_doc_holders_of_a_marked_series_come_from_its_site(make_repo):
+    # N3: a cut-over series holds no ledger row, so a prefixed {doc} link to
+    # it resolves to what its site publishes.
+    repo = pool_repo(make_repo, series=("intro", "dp"), consumers=("dp",))
+    write(repo.pool("carried.md"), lecture_text("Carried"))
+    write(repo.pool("elsewhere.md"), lecture_text("Elsewhere"))
+    write(repo.pool("linking.md"), lecture_text("Linking", "See {doc}`dp:carried` and {doc}`dp:elsewhere`."))
+    make_site(repo, key="dp", toc=("intro", "carried", "linking"), cfg=config("dp", mapping={"intro": [URL, None]}))
+    make_site(repo, key="intro", toc=("intro", "elsewhere", "solow"))
+    rows = {"canonical": "intro", "sources": [{"series": "intro", "path": "x.md", "digest": "0"}]}
+    ledger = {f"lectures/{slug}.md": dict(rows) for slug in ("solow", "elsewhere", "linking")}
+    ledger["lectures/carried.md"] = {**rows, "superseded": [{"series": "dp", "path": "carried.md", "digest": "0"}]}
+    repo.ledger_path.write_text(yaml.safe_dump(ledger), encoding="utf-8")
+
+    res = repo.pool_check()
+    assert problems(res) == [
+        "[doc-target] lectures/linking.md links to {doc}`dp:elsewhere`: by the ledger, dp holds no lecture named "
+        "elsewhere (held by: intro)",
+    ]
+
+    # dp cuts over: its superseded row goes, and its site's toc speaks for it.
+    del ledger["lectures/carried.md"]["superseded"]
+    repo.ledger_path.write_text(yaml.safe_dump(ledger), encoding="utf-8")
+    repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-10", "pin": repo.pin("dp")}})
+    res = repo.pool_check()
+    assert problems(res) == [
+        "[doc-target] lectures/linking.md links to {doc}`dp:elsewhere`: by its site's sites/dp/_toc.yml, dp "
+        "publishes no lecture named elsewhere (held by: intro)",
+    ]
+
+
 @pytest.mark.parametrize("name", ["_config.yml", "_toc.yml"])
 def test_stage_site_refuses_a_config_or_toc_already_in_the_pool_which_pool_check_fails(make_repo, name):
     repo = pool_repo(make_repo)

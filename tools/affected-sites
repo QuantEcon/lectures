@@ -27,6 +27,14 @@ order given, or an empty line when none is. Each path is placed by the first rul
 * ``tools/sync`` and ``sync/state.yml`` (``SERIES_INPUTS``): the sites
   whose ``site.yml`` sets ``environment: series`` (the default), here or
   at the base, since only those run tools/sync; today, dp alone;
+* ``sync/manifest.yml``, with ``--base``, when the change adds, changes or
+  removes a series' ``cutover:`` mark and the file reads the same at the
+  base and here once every mark is removed: the sites of the series whose
+  mark changed. A build reads the manifest only for its series keys and
+  classes, which a mark leaves alone, and a series' site is built and
+  published at its cutover anyway, so a cutover pull request does not
+  rebuild every site. Any other change to it, one that touches no mark
+  included, is a build input (below);
 * any other path under ``lectures/`` (the bibliography among them, which
   every site cites), and every other input of the build (``BUILD_INPUTS``:
   with ``SERIES_INPUTS``, the paths of site-build.yml's filter outside the
@@ -45,6 +53,8 @@ With ``--base <commit>``, the contents lists and the ledger are read at
 that commit too, and a site is reached if either reading reaches it: a
 lecture a change deletes, or drops from a contents list, still builds
 the sites that listed it, so their strict builds catch a link left to it.
+The manifest is read at both too, for the cutover rule; without
+``--base`` a change to it reaches every site.
 
 Usage
 -----
@@ -65,6 +75,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LEDGER = "sync/ledger.yml"
+MANIFEST = "sync/manifest.yml"
+# A cut-over series' mark on its manifest stanza (tools/promote --switch).
+CUTOVER_FIELD = "cutover"
 # site-build.yml's path filter, outside lectures/ and sites/, is these two
 # lists together. Keep them in step (tools/tests checks they are). A change
 # to a build input can change every site's build; a change to a series
@@ -149,7 +162,39 @@ def readings(keys, base):
     return lists, users, series
 
 
-def affected(paths, keys, lists, users, series, base=None) -> list[str]:
+def marks_changed(base):
+    """The series whose ``cutover:`` mark differs between ``base`` and the
+    working tree, when ``sync/manifest.yml`` differs in nothing else; None
+    when it does, or when either reading cannot be parsed, and an empty set
+    when no mark changed (every site, then, as for any build input: the rule
+    errs towards building more)."""
+    import yaml
+
+    def split(text):
+        try:
+            data = yaml.safe_load(text) if text is not None else None
+        except yaml.YAMLError:
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("series"), dict):
+            return None
+        stanzas, marks = {}, {}
+        for key, stanza in data["series"].items():
+            if isinstance(stanza, dict) and CUTOVER_FIELD in stanza:
+                marks[key] = stanza[CUTOVER_FIELD]
+                stanza = {k: v for k, v in stanza.items() if k != CUTOVER_FIELD}
+            stanzas[key] = stanza
+        return {**data, "series": stanzas}, marks
+
+    old, new = split(read(MANIFEST, base)), split(read(MANIFEST, None))
+    if old is None or new is None or old[0] != new[0]:
+        return None
+    return {key for key in set(old[1]) | set(new[1]) if old[1].get(key) != new[1].get(key)}
+
+
+def affected(paths, keys, lists, users, series, base=None, marked=None) -> list[str]:
+    """``marked``: the series whose mark alone a change to sync/manifest.yml
+    changes (``marks_changed``); None or empty when it changes more than
+    marks, or no mark."""
     reached = set()
     every = set(keys)
 
@@ -174,6 +219,8 @@ def affected(paths, keys, lists, users, series, base=None) -> list[str]:
                 reached.add(parts[1])
         elif path in SERIES_INPUTS:
             reached |= series
+        elif path == MANIFEST and marked:
+            reached |= every & marked
         elif any(fnmatch.fnmatch(path, pattern) for pattern in BUILD_INPUTS):
             reached |= every
     return [key for key in keys if key in reached]
@@ -203,7 +250,8 @@ def main(argv=None):
     except yaml.YAMLError as exc:
         sys.stderr.write(f"error: a contents list, a site.yml or the ledger cannot be parsed: {exc}\n")
         return 2
-    print(" ".join(affected(paths, args.keys, lists, users, series, args.base)))
+    marked = marks_changed(args.base) if args.base is not None and MANIFEST in paths else None
+    print(" ".join(affected(paths, args.keys, lists, users, series, args.base, marked)))
     return 0
 
 
