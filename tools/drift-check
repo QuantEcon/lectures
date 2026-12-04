@@ -955,10 +955,10 @@ def check_marks(marks, state, ledger_lectures, ledger_assets, toc_state, finding
             continue
         findings.append(Finding(
             "drift", "cutover-pin", f"sync/state.yml ({series})",
-            f"{series}'s pin in sync/state.yml is {pin[:12] or 'missing'}, and its cutover mark's is {frozen[:12]}: "
+            f"{series}'s pin in sync/state.yml is {pin or 'missing'}, and its cutover mark's is {frozen}: "
             f"its pin moved after its switch",
             detail=(
-                f"{series} was cut over at {mark['pin'][:12]} on {mark['date']} (`cutover:` in `sync/manifest.yml`), "
+                f"{series} was cut over at {mark['pin']} on {mark['date']} (`cutover:` in `sync/manifest.yml`), "
                 f"and `tools/sync` never re-pins a cut-over series, so the pin moved before the mark reached main: a "
                 f"sync ran between the cutover pull request's last regeneration and its merge. Run `tools/sync "
                 f"{series}` and `tools/promote --switch {series}`, which accepts the pin if no switched lecture "

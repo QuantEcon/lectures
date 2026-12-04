@@ -304,7 +304,7 @@ def test_switch_a_consumer(make_repo):
     repo = consumer_repo(make_repo)
     before = files(repo)
     pin = repo.pin("dp")
-    said = f"dp: 2 superseded copies and 2 pins removed, toc watch removed, cut over at {pin[:7]} ({today()}); no lecture changed"
+    said = f"dp: 2 superseded copies and 2 pins removed, toc watch removed, cut over at {pin} ({today()}); no lecture changed"
 
     res = repo.promote("--switch", "dp", "--dry-run")
     assert res.returncode == 0, res.stderr
@@ -338,7 +338,7 @@ def test_switch_a_consumer(make_repo):
     # Idempotent.
     res = repo.promote("--switch", "dp")
     assert res.returncode == 0, res.stderr
-    assert f"dp: already cut over at {pin[:7]} ({today()}), at its pin; no lecture changed" in res.stdout
+    assert f"dp: already cut over at {pin} ({today()}), at its pin; no lecture changed" in res.stdout
     assert files(repo) == after
 
     # Nothing needs dp's mirror any more.
@@ -360,8 +360,10 @@ def test_switch_a_consumer_accepts_a_moved_pin(make_repo):
     res = repo.promote("--switch", "dp")
 
     assert res.returncode == 0, res.stderr
-    assert (f"dp: cut over at {pin[:7]} ({when}); its pin moved to {moved[:7]} after the switch, accepted on "
+    assert (f"dp: cut over at {pin} ({when}); its pin moved to {moved} after the switch, accepted on "
             f"{today()} (dp owns no lecture, so nothing needs porting") in res.stdout
+    assert (f"dp: check that the accepted pin {moved} comes after the mark's pin {pin} in dp's history: this "
+            "tool works offline and cannot check a pin's ancestry") in res.stdout
     mark = load_tool(repo, "promote").load_marks()["dp"]
     assert mark == {"date": when, "pin": pin, "accepted": {"pin": moved, "date": today()}}
     assert f"    cutover: {{date: '{when}', pin: {pin}, accepted: {{pin: {moved}, date: '{today()}'}}}}\n" in (
@@ -375,6 +377,37 @@ def test_switch_a_consumer_accepts_a_moved_pin(make_repo):
     res = repo.promote("--switch", "dp")
     assert res.returncode == 0, res.stderr
     assert load_tool(repo, "promote").load_marks()["dp"] == {"date": when, "pin": pin}
+
+
+def test_switch_refuses_a_hand_written_mark_with_a_mistyped_pin(make_repo):
+    # A mark written by hand, its last hex digit wrong, with dp's records
+    # still there. Taken for a re-run, the switch would drop the records and
+    # accept the real pin beside the mistyped one, making the typo the
+    # page-history boundary for good.
+    repo = consumer_repo(make_repo)
+    pin = repo.pin("dp")
+    typo = pin[:-1] + ("0" if pin[-1] != "0" else "1")
+    path = repo.root / "sync" / "manifest.yml"
+    path.write_text(MANIFEST.replace(
+        "    class: consumer\n", f"    class: consumer\n    cutover: {{date: '2026-12-10', pin: {typo}}}\n"),
+        encoding="utf-8")
+    before = files(repo)
+
+    res = repo.promote("--switch", "dp")
+
+    assert res.returncode == 1
+    assert (f"error: dp's `cutover:` mark in sync/manifest.yml names pin {typo}, but dp's pin in sync/state.yml is "
+            f"{pin}, and dp's records are still there (2 superseded copies and 2 pins in sync/ledger.yml and its toc "
+            "watch in sync/toc.yml): the switch has not run for this mark") in res.stderr
+    assert f"If the mark's pin is mistyped, correct the line to `pin: {pin}`." in res.stderr
+    assert files(repo) == before
+
+    # Corrected, it is kept as it is, and nothing is accepted beside it.
+    path.write_text(path.read_text(encoding="utf-8").replace(typo, pin), encoding="utf-8")
+    res = repo.promote("--switch", "dp")
+    assert res.returncode == 0, res.stderr
+    assert f"already cut over at {pin} (2026-12-10), at its pin" in res.stdout
+    assert load_tool(repo, "promote").load_marks()["dp"] == {"date": "2026-12-10", "pin": pin}
 
 
 def test_switch_refuses_a_source_series_for_now(make_repo):
@@ -576,7 +609,7 @@ def test_cutover_pin_finding(make_repo):
     (found,) = json.loads((repo.root / "report.json").read_text())["findings"]
     assert (found["severity"], found["kind"], found["series"]) == ("drift", "cutover-pin", "dp")
     assert found["issue_title"] == "drift(dp): pin moved after its cutover"
-    assert f"dp's pin in sync/state.yml is {repo.pin('dp')[:12]}, and its cutover mark's is {pin[:12]}" in found["summary"]
+    assert f"dp's pin in sync/state.yml is {repo.pin('dp')}, and its cutover mark's is {pin}" in found["summary"]
     assert ("Run `tools/sync dp` and `tools/promote --switch dp`, which accepts the pin if no switched lecture "
             "changed and lists the ones that did, for a port by hand.") in res.stdout
     assert "### drift(dp): pin moved after its cutover" in res.stdout
