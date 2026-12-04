@@ -622,6 +622,32 @@ def test_cutover_pin_finding(make_repo):
     assert res.returncode == 0, res.stdout + res.stderr
 
 
+def test_drift_check_refuses_a_mirror_not_at_its_pin(make_repo):
+    # Every check reads the mirrors, so a mirror behind its pin, or one that
+    # records none, stops the run before any finding is made of old text.
+    repo = make_repo(["intro"])
+    repo.lecture("intro", "lake", lecture_text("Lake"))
+    assert repo.promote("lake").returncode == 0
+    old = repo.pin("intro")
+    repo.move_pin("intro", mirror=False)  # the pin moved; the mirror was not rebuilt
+
+    res = repo.drift_check()
+
+    assert res.returncode == 2
+    assert (f"mirror/ is not at its pin: mirror/intro is at {old[:7]}, its pin is {repo.pin('intro')[:7]}\n"
+            "       run `tools/sync intro` first, or pass --reconstruct.") in res.stderr
+
+    (repo.root / "mirror" / "intro" / ".pin").unlink()  # a mirror from before .pin, or a failed one
+    res = repo.drift_check()
+    assert res.returncode == 2
+    assert (f"mirror/ is not at its pin: mirror/intro records no pin (.pin is missing), its pin is "
+            f"{repo.pin('intro')[:7]}\n       run `tools/sync intro` first, or pass --reconstruct.") in res.stderr
+
+    repo.write_mirror_pin("intro", repo.pin("intro"))  # tools/sync rebuilt it
+    res = repo.drift_check()
+    assert "not at its pin" not in res.stderr, res.stderr
+
+
 def test_drift_check_refuses_a_mirror_with_no_pin_on_either_side(make_repo):
     # A mirror that records no pin, for a series with no pin in
     # sync/state.yml: two missing pins are two problems, not one pin.
