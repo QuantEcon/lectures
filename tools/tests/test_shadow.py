@@ -1250,3 +1250,20 @@ def test_a_build_member_whose_data_does_not_match_its_record_is_refused(tool, tm
     data[at:at + 6] = b"<HTML>"   # the CRC no longer matches
     archive.write_bytes(bytes(data))
     assert tool.main(["extract-build", "--digest", digest_of(archive), str(archive), str(tmp_path / "b")]) == 1
+
+
+def test_only_the_newest_release_is_judged_with_no_tag(tool, scratch, tmp_path, monkeypatch):
+    """An older release with two manifests among the newest 100 does not
+    refuse a run that does not pick it; the one picked is still judged."""
+    repo = "test/programming"
+    rels = [release(repo, "publish-2026nov30", "2026-11-30T00:00:00Z", 1),
+            release(repo, "publish-2026aug01", "2026-08-01T00:00:00Z", 2, assets=("manifest", "extra-manifest"))]
+    monkeypatch.setattr(tool, "gh_api", FakeGitHub(tool, releases=[(repo, r) for r in rels],
+                                                   manifests={10: manifest(repo, "publish-2026nov30")}))
+    rc, meta = run_release(tool, tmp_path, "--site", "programming")
+    assert rc == 0 and json.loads(meta.read_text())["release"]["tag"] == "publish-2026nov30"
+
+    rels[0] = release(repo, "publish-2026nov30", "2026-11-30T00:00:00Z", 1, assets=("manifest", "extra-manifest"))
+    monkeypatch.setattr(tool, "gh_api", FakeGitHub(tool, releases=[(repo, r) for r in rels]))
+    rc, _ = run_release(tool, tmp_path, "--site", "programming")
+    assert rc == 1
