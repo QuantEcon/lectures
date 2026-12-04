@@ -2761,7 +2761,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         )
     for dest, item, canonical in lost_files:
         if item.get("differs"):
-            how = f" (a different file under the name, which {series}'s own lectures showed; the pool's show {canonical}'s)"
+            how = (f" (a different file under the name, which {series}'s own lectures showed; the pool's show "
+                   f"{canonical}'s)")
         elif "digest" in item:
             how = f" ({series}'s copy was behind the pool's version" + (
                 f", since {item['stale_since']})" if item.get("stale_since") else ")")
@@ -2769,7 +2770,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             how = ""
         lines.append(
             f"[{dest}] {series}'s copy (lectures/{item.get('path')}) is no longer recorded{how}; "
-            + ("the file is now the pool's" if is_pool(new_assets[dest]) else f"the file stays canonical in {canonical}")
+            + ("the file is now the pool's" if is_pool(new_assets[dest])
+               else f"the file stays canonical in {canonical}")
         )
     for note in follow_notes + [n for n in regime_notes if n.split(": ", 1)[0] not in now_pool]:
         lines.append(f"[ledger] follows the pool: {note}")
