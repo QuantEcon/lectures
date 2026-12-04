@@ -1067,6 +1067,50 @@ def test_advanceds_list_expects_chang_credibles_lost_notice_but_not_a_new_warnin
     assert ("chang_credible.html", "warnings", "expected") in classes(report)
 
 
+@pytest.mark.parametrize("n_outputs, notice, want", [
+    # The notice lost and one more output: a second block lost still blocks.
+    (4, False, [("chang_credible.html", "structure")]),
+    # The notice kept and a text output lost: one block lost is expected on
+    # this page, as the entry's reason says (the two lines can't be required
+    # together). Pinned so the behaviour stays visible.
+    (4, True, []),
+])
+def test_advanceds_list_takes_one_block_lost_on_chang_credible_and_no_more(tmp_path, n_outputs, notice, want):
+    def outputs(n):
+        return "".join('<div class="cell_output"><pre>[1. 2.]</pre></div>' for _ in range(n))
+    ref = build(tmp_path / "a", pages={"chang_credible.html": raw_page(outputs(5) + STDERR), "other.html": page(figures=0)})
+    cand = build(tmp_path / "b", pages={"chang_credible.html": raw_page(outputs(n_outputs) + (STDERR if notice else "")),
+                                        "other.html": page(figures=0)})
+    res, report = run(ref, cand, tmp_path, *site_list("advanced"))
+    assert defects(report) == want, classes(report)
+
+
+LRG = "_pdf/quantecon-python-intro.pdf#long_run_growth"
+TOOZE = "pltsavefigstaticlecturespecificlongrungrowthtoozechgraphpngdpi"
+
+
+@pytest.mark.parametrize("page_, ref, cand, same", [
+    (LRG, TOOZE, "pltsavefigstaticlongrungrowthtoozechgraphpngdpi", True),
+    # Another file name still differs.
+    (LRG, TOOZE, "pltsavefigstaticlongrungrowthothergraphpngdpi", False),
+    # Another file's folder, moved the same way, is not set aside: only the one file's.
+    (LRG, "pltsavefigstaticlecturespecificlongrungrowthothergraphpngdpi",
+     "pltsavefigstaticlongrungrowthothergraphpngdpi", False),
+    # Another lecture's section is not touched.
+    ("_pdf/quantecon-python-intro.pdf#lp_intro", TOOZE, "pltsavefigstaticlongrungrowthtoozechgraphpngdpi", False),
+])
+def test_intros_list_sets_aside_only_the_folder_in_long_run_growths_pdf_section(page_, ref, cand, same):
+    sc = load_tool()
+    entries = [e for e in sc.load_expected([SHARED, SITES / "intro" / "compare-expected.yml"]) if e.normalise is not None]
+
+    def n(text, ref):
+        for e in entries:
+            if e.applies(page_, "pdf"):
+                text = e.normalise.sub(e.replacement(ref), text)
+        return text
+    assert (n(ref, True) == n(cand, False)) is same
+
+
 @pytest.mark.parametrize("slug, file, cand_file, defect", [
     ("arma", "time_series_book.pdf", "time_series_book.pdf", False),
     ("stationary_densities", "ECTA6180.pdf", "ECTA6180.pdf", False),

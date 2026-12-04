@@ -19,8 +19,11 @@
     pip-freeze.txt), so polytope prints nothing there and solves its linear
     programmes with GLPK instead (its outputs are only reported), and the
     page has one output block fewer. dp's list has the same entry for its
-    copy of the lecture. Only that output lost is expected; a new warning
-    still blocks.
+    copy of the lecture. site-compare cannot require the two lines
+    together, so on the structure check any one output block lost on this
+    page is expected: a text output lost while the notice still prints
+    would not block. A second block lost, a lost figure (the figures check)
+    or a new warning still blocks.
   checks: [warnings, structure]
   pages: [chang_credible.html]
   lines: '^(?:output stderr: 1 -> 0|cell_output: 6 -> 5)$'
