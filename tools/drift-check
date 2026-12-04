@@ -956,17 +956,21 @@ def check_unrecorded(ledger_lectures: dict, marks, findings: list):
     other check (``pool-unrecorded``). A lecture a cut-over series' site
     lists (``sites/<key>/_toc.yml``) was written in the pool after that
     series' cutover: a refresh finding, which the refresh clears by
-    recording it. Any other is a violation."""
+    recording it. Any other is a violation. Run on a tree with no site
+    staged (``tools/stage-site --clean``): a staged site's pages are not the
+    pool's."""
+    unrecorded = [p for p in sorted((ROOT / "lectures").glob("*.md")) if f"lectures/{p.name}" not in ledger_lectures]
     listed = {}
-    if marks:
-        for key, slugs in promote_module().site_listings().items():
-            if key in marks:
-                for slug in slugs:
-                    listed.setdefault(slug, key)
-    for path in sorted((ROOT / "lectures").glob("*.md")):
+    if unrecorded and marks:
+        try:
+            sites = promote_module().site_listings(set(marks))
+        except SystemExit as exc:  # promote's reader exits on a toc it cannot parse
+            raise DriftError(str(exc).removeprefix("error: "))
+        for key in marks:
+            for slug in sorted(sites.get(key, ())):
+                listed.setdefault(slug, key)
+    for path in unrecorded:
         key = f"lectures/{path.name}"
-        if key in ledger_lectures:
-            continue
         site = listed.get(path.stem)
         if site:
             findings.append(Finding(

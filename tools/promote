@@ -2092,20 +2092,24 @@ def toc_file_slugs(data):
     return list(dict.fromkeys(slugs))
 
 
-def site_listings():
-    """``{key: {slugs}}``: what each site lists, from every
-    ``sites/<key>/_toc.yml``. A site's toc is what it publishes."""
+def site_listings(keys=None):
+    """``{key: {slugs}}``: what each site lists, from its
+    ``sites/<key>/_toc.yml`` (every site's, or those of ``keys``). A site's
+    toc is what it publishes. Read only when a pool lecture needs it, so a
+    site's toc never stops a run that does not."""
     out = {}
     if not SITES_DIR.is_dir():
         return out
     for site in sorted(SITES_DIR.iterdir()):
         toc = site / "_toc.yml"
+        if keys is not None and site.name not in keys:
+            continue
         if site.is_dir() and toc.is_file():
             out[site.name] = set(toc_file_slugs(load_yaml(toc) or {}))
     return out
 
 
-def follow_pool_lectures(ledger_lectures, ledger_assets, marks, sites, today):
+def follow_pool_lectures(ledger_lectures, ledger_assets, marks, today):
     """Bring the pool lectures' records into step with the pool (records
     follow the pool, QuantEcon/project-monorepo#104), in place, and say
     what changed. Each pool lecture's ``assets`` are re-derived from its
@@ -2127,13 +2131,19 @@ def follow_pool_lectures(ledger_lectures, ledger_assets, marks, sites, today):
         if found is not None and found != list(entry.get("assets") or []):
             entry["assets"] = found
             notes.append(f"{key}: its `assets` follow its text ({len(found)} file{'' if len(found) == 1 else 's'})")
+    unrecorded = [
+        f for f in sorted(POOL_DIR.glob("*.md"))
+        if f"lectures/{f.name}" not in ledger_lectures and f.stem not in SITE_PAGES
+    ]
     listed = {}
-    for key in marks:
-        for slug in sorted(sites.get(key, ())):
-            listed.setdefault(slug, key)
-    for f in sorted(POOL_DIR.glob("*.md")):
+    if unrecorded and marks:
+        sites = site_listings(set(marks))
+        for key in marks:
+            for slug in sorted(sites.get(key, ())):
+                listed.setdefault(slug, key)
+    for f in unrecorded:
         key = f"lectures/{f.name}"
-        if key in ledger_lectures or f.stem in SITE_PAGES or f.stem not in listed:
+        if f.stem not in listed:
             continue
         ledger_lectures[key] = {
             "canonical": POOL,
@@ -2445,8 +2455,7 @@ def main(argv=None):
     # uses, read now, so every count of an asset's users below reads the
     # text; and a lecture a cut-over series' site lists is recorded.
     today = utc_today()
-    sites = site_listings()
-    follow_notes = follow_pool_lectures(ledger_lectures, ledger_assets, marks, sites, today)
+    follow_notes = follow_pool_lectures(ledger_lectures, ledger_assets, marks, today)
 
     # ------------------------------------------------------------------ #
     # Target selection                                                    #
@@ -2456,6 +2465,8 @@ def main(argv=None):
     retire_notes = []  # lines printed with the plan
     if args.retire:
         slugs, refusals = [], []
+        # A pool lecture is published by the sites whose toc lists it.
+        sites = site_listings() if any(is_pool(ledger_lectures.get(f"lectures/{slug_of(s)}.md")) for s in args.slugs) else {}
         for slug in dict.fromkeys(slug_of(s) for s in args.slugs):
             why = retire_refusal(slug, ledger_lectures, order, considered, consumers, marks, sites)
             if why:

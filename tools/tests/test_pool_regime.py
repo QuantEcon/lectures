@@ -479,6 +479,26 @@ def test_add_a_pool_lecture(make_repo):
     assert res.returncode == 1 and "canonical in the pool (added on " in res.stderr
 
 
+def test_a_site_toc_is_read_only_when_a_pool_lecture_needs_it(make_repo):
+    # Promote reads a site's toc to record or retire a pool lecture, and for
+    # nothing else: one it cannot parse never stops a refresh that has no
+    # use for it, while the drift-check that needs one says so, as an error.
+    repo = new_pool_lecture(make_repo)
+    (repo.root / "sites" / "intermediate" / "_toc.yml").write_text("chapters: [unparseable\n", encoding="utf-8")
+    repo.pool("search.md").unlink()
+
+    res = repo.promote("--refresh")
+    assert res.returncode == 0, res.stderr
+    assert "nothing to refresh" in res.stdout
+    assert repo.drift_check().returncode == 0
+
+    repo.pool("search.md").write_text(lecture_text("Job search"), encoding="utf-8")
+    res = repo.promote("--refresh")
+    assert res.returncode == 1 and "could not parse" in res.stderr
+    dc = repo.drift_check()
+    assert dc.returncode == 2 and "could not parse" in dc.stderr
+
+
 def test_retire_a_pool_lecture(make_repo):
     # C3-3: a switched lecture leaves the pool once no site lists it, with the
     # files the pool owns that no other lecture uses.
