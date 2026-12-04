@@ -379,6 +379,7 @@ def test_switch_a_consumer_accepts_a_moved_pin(make_repo):
     # The re-run accepts it beside the mark, whose pin (the page-history
     # boundary's series side) never changes.
     repo = consumer_repo(make_repo)
+    rows = repo.ledger_path.read_bytes()
     assert repo.promote("--switch", "dp").returncode == 0
     pin, when = repo.pin("dp"), today()
     repo.move_pin("dp")  # the sync ran before the cutover pull request merged
@@ -398,6 +399,14 @@ def test_switch_a_consumer_accepts_a_moved_pin(make_repo):
     before = files(repo)
     assert repo.promote("--switch", "dp").returncode == 0
     assert files(repo) == before
+
+    # dp's rows back (a pull request from before the cutover, merged after
+    # it): at the accepted pin, the mark is no typo, and the rows go again.
+    repo.ledger_path.write_bytes(rows)
+    res = repo.promote("--switch", "dp")
+    assert res.returncode == 0, res.stderr
+    assert f"dp: 2 superseded copies and 2 pins removed, already cut over at {pin} ({when}), at its pin" in res.stdout
+    assert files(repo)["sync/manifest.yml"] == before["sync/manifest.yml"]
 
     # Back at the mark's own pin, the accepted pin goes.
     repo.write_state({**{k: repo.pin(k) for k in repo.order}, "dp": pin})
@@ -428,6 +437,19 @@ def test_switch_refuses_a_hand_written_mark_with_a_mistyped_pin(make_repo):
             "watch in sync/toc.yml): the switch has not run for this mark") in res.stderr
     assert f"If the mark's pin is mistyped, correct the line to `pin: {pin}`." in res.stderr
     assert files(repo) == before
+
+    # dp's rows taken out by hand, its toc watch left: still not switched.
+    ledger = repo.ledger()
+    for entry in ledger.values():
+        kept = [i for i in entry.get("superseded") or [] if i.get("series") != "dp"]
+        entry.pop("superseded", None)
+        if kept:
+            entry["superseded"] = kept
+        (entry.get("promoted_at") or {}).pop("dp", None)
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    res = repo.promote("--switch", "dp")
+    assert res.returncode == 1
+    assert f"and dp's records are still there (its toc watch in sync/toc.yml): the switch has not run" in res.stderr
 
     # Corrected, it is kept as it is, and nothing is accepted beside it.
     path.write_text(path.read_text(encoding="utf-8").replace(typo, pin), encoding="utf-8")
