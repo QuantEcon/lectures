@@ -96,8 +96,26 @@ An expected-list file is a YAML list of entries::
                                 # regex finds, on the named checks and pages,
                                 # before comparing (the report counts the
                                 # pages where it did)
+      renumber: {45: 46}        # optional, with normalise: what normalise
+                                # finds is a number, set aside only where the
+                                # two builds agree after renumbering the
+                                # reference's (below)
 
 An entry with neither ``lines`` nor ``normalise`` covers the whole difference.
+
+With ``renumber``, a match is set aside as ``~`` and a number, not ``~``
+alone: on the reference's side, an old number (a key) becomes ``~`` and its
+new number; on the candidate's, a new number (a value) becomes ``~`` and
+itself; any other match is left as it is. So the two agree only where the
+candidate shows the number the reference's maps to, and, on the checks the
+entry names, a chapter the site renumbers still blocks where its old number
+survives, or where a reference names the wrong chapter. A number one entry
+renumbered is marked with a character no page holds until every entry has
+run, so no other entry renumbers it again (for a pattern that matches whole
+numbers); a ``~`` that was already there, in the text or from a plain
+``normalise``, stops nothing. The map must be of numbers, one to one: two
+old numbers mapped to one new one would let a reference to the wrong one
+of the two pass.
 
 Usage
 -----
@@ -583,6 +601,11 @@ def fallback(page: "Page", reference: "Page"):
     return list(dict.fromkeys(out))
 
 
+# What a renumber entry sets aside, until every entry has run: a character
+# no page holds, so neither the text nor a plain normalise can fake it.
+RENUMBERED = "\x00"
+
+
 class Entry:
     def __init__(self, raw: dict, origin: str):
         if not isinstance(raw, dict) or not raw.get("reason") or not raw.get("checks"):
@@ -595,11 +618,36 @@ class Entry:
         self.pages = list(raw.get("pages") or ["*"])
         self.lines = re.compile(raw["lines"]) if raw.get("lines") else None
         self.normalise = re.compile(raw["normalise"]) if raw.get("normalise") else None
+        renumber = raw.get("renumber")
+        # A key that is there with no value (`renumber:` or null) is refused too,
+        # not read as no renumbering, which would set both numbers aside.
+        if "renumber" in raw and (
+                self.normalise is None or not isinstance(renumber, dict) or not renumber
+                or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0
+                           for x in (*renumber, *renumber.values()))
+                or len(set(renumber.values())) != len(renumber)):
+            raise ValueError(f"{origin}: renumber is a map of old numbers to new ones, one to one, with the "
+                             f"normalise pattern that finds them: {raw!r}")
+        self.renumber = {str(k): str(v) for k, v in renumber.items()} if renumber else None
+        self.renumbered = set(self.renumber.values()) if renumber else set()
         self.origin = origin
         self.hit_pages = set()
 
     def applies(self, page: str, check: str) -> bool:
         return check in self.checks and any(fnmatch.fnmatch(page, g) for g in self.pages)
+
+    def replacement(self, reference: bool):
+        """What a normalise match becomes on one side (the module's docstring).
+        A renumbered number is marked with RENUMBERED, which compare() turns
+        into `~` once every entry has run."""
+        if self.renumber is None:
+            return "~"
+
+        def marked(m):  # a number another entry renumbered
+            return m.start() > 0 and m.string[m.start() - 1] == RENUMBERED
+        if reference:
+            return lambda m: RENUMBERED + self.renumber[m[0]] if m[0] in self.renumber and not marked(m) else m[0]
+        return lambda m: RENUMBERED + m[0] if m[0] in self.renumbered and not marked(m) else m[0]
 
 
 def load_expected(paths):
@@ -624,15 +672,17 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
         if lines:
             diffs.append({"page": page, "check": check, "lines": lines, **({"never_blocks": True} if never_blocks else {})})
 
-    def n(page, check, items):
+    def n(page, check, items, ref=False):
+        """``items`` normalised; ``ref``: they are the reference's."""
         out = list(items)
         for e in normalisers:
             if e.applies(page, check):
-                new = [e.normalise.sub("~", x) for x in out]
+                rep = e.replacement(ref)
+                new = [e.normalise.sub(rep, x) for x in out]
                 if new != out:
                     e.hit_pages.add(page)
                 out = new
-        return out
+        return [x.replace(RENUMBERED, "~") for x in out]
 
     fa, fb = files(ref), files(cand)
     for rel in sorted(fa ^ fb):
@@ -654,18 +704,18 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
         if gpu:
             add(rel, "gpu", n(rel, "gpu", fallback(y, x)))
         if x.refresh or y.refresh or x.script_target or y.script_target:
-            add(rel, "redirects", multiset_diff(n(rel, "redirects", [x.refresh or "", x.script_target or ""]),
+            add(rel, "redirects", multiset_diff(n(rel, "redirects", [x.refresh or "", x.script_target or ""], ref=True),
                                                 n(rel, "redirects", [y.refresh or "", y.script_target or ""])))
         add(rel, "structure", [f"{k}: {x.counts[k]} -> {y.counts[k]}"
                                for k in sorted(set(x.counts) | set(y.counts)) if x.counts[k] != y.counts[k]])
         asset = lambda hrefs: [ASSET.sub(r"\1#", h) for h in hrefs]
-        add(rel, "links", multiset_diff(n(rel, "links", asset(x.links)), n(rel, "links", asset(y.links))))
+        add(rel, "links", multiset_diff(n(rel, "links", asset(x.links), ref=True), n(rel, "links", asset(y.links))))
         # A page's canonical link comes from the site's configuration, never
         # from a lecture, so a change is never lag.
-        add(rel, "canonical", multiset_diff(n(rel, "canonical", [x.canonical] if x.canonical else []),
+        add(rel, "canonical", multiset_diff(n(rel, "canonical", [x.canonical] if x.canonical else [], ref=True),
                                             n(rel, "canonical", [y.canonical] if y.canonical else [])))
-        add(rel, "launch-links", multiset_diff(n(rel, "launch-links", x.launch), n(rel, "launch-links", y.launch)))
-        add(rel, "source-link", multiset_diff(n(rel, "source-link", x.sources), n(rel, "source-link", y.sources)))
+        add(rel, "launch-links", multiset_diff(n(rel, "launch-links", x.launch, ref=True), n(rel, "launch-links", y.launch)))
+        add(rel, "source-link", multiset_diff(n(rel, "source-link", x.sources, ref=True), n(rel, "source-link", y.sources)))
         base = site_base(y.canonical, rel) or site_base(x.canonical, rel)
 
         def broken(root, page):
@@ -680,9 +730,9 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
         add(rel, "warnings", [f"{k}: {wa[k]} -> {wb[k]}" for k in sorted(set(wa) | set(wb)) if wa[k] != wb[k]]
             + [f"{k}: {x.counts[k]} -> {y.counts[k]}" for k in ("output traceback", "output stderr")
                if x.counts[k] != y.counts[k]])
-        add(rel, "text", changed_lines(n(rel, "text", prose(x.text)), n(rel, "text", prose(y.text))))
-        add(rel, "code", changed_lines(n(rel, "code", code_lines(x.code_blocks)), n(rel, "code", code_lines(y.code_blocks))))
-        add(rel, "outputs", changed_lines(n(rel, "outputs", output_lines(x.output_blocks)),
+        add(rel, "text", changed_lines(n(rel, "text", prose(x.text), ref=True), n(rel, "text", prose(y.text))))
+        add(rel, "code", changed_lines(n(rel, "code", code_lines(x.code_blocks), ref=True), n(rel, "code", code_lines(y.code_blocks))))
+        add(rel, "outputs", changed_lines(n(rel, "outputs", output_lines(x.output_blocks), ref=True),
                                           n(rel, "outputs", output_lines(y.output_blocks))))
         if len(x.main_imgs) != len(y.main_imgs):
             add(rel, "figures", [f"images: {len(x.main_imgs)} -> {len(y.main_imgs)}"])
@@ -723,7 +773,7 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
         if nb_base:
             break
     for rel in sorted(r for r in fa & fb if r.endswith(".ipynb") and not ignored(r)):
-        add(rel, "notebooks", changed_lines(n(rel, "notebooks", notebook_lines(ref / rel)),
+        add(rel, "notebooks", changed_lines(n(rel, "notebooks", notebook_lines(ref / rel), ref=True),
                                             n(rel, "notebooks", notebook_lines(cand / rel))))
         if nb_base:
             # A file the candidate's notebook names at the site's own address
@@ -742,13 +792,13 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
             add(rel, "pdf", [f"pages: {pa} -> {pb}"], never_blocks=True)
         # The outline in order: a section lost, added, typed twice or moved.
         add(rel, "pdf", [l[0] + "section: " + l[1:] for l in
-                         changed_lines(n(rel, "pdf", [t for _, t, _ in sa]), n(rel, "pdf", [t for _, t, _ in sb]))])
+                         changed_lines(n(rel, "pdf", [t for _, t, _ in sa], ref=True), n(rel, "pdf", [t for _, t, _ in sb]))])
         ref_sections = {k: lines for k, _, lines in sa}
         for k, title, lines in sb:
             if k in ref_sections:
                 slug = titles.get(k.split("#")[0]) or k.split("#")[0]
                 page = f"{rel}#{slug}"
-                add(page, "pdf", section_changes(n(page, "pdf", ref_sections[k]), n(page, "pdf", lines),
+                add(page, "pdf", section_changes(n(page, "pdf", ref_sections[k], ref=True), n(page, "pdf", lines),
                                                  outputs.get(slug, ()), prose_of.get(slug, "")))
     return diffs
 

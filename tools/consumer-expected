@@ -57,9 +57,14 @@ Front matter and ``%`` comments reach no check. Its entries:
   section number's line, an equation's number, tag or link, and a figure's,
   table's, exercise's or sphinx-proof statement's caption: never a number
   in prose or code, "Section 12.2 of [EDTC]" included) and in references to
-  a moved chapter's equations. The numbering is computed as Jupyter Book 1
-  numbers a toc whose every part is ``numbered: true``; another shape gets
-  no numbering entries, with a warning;
+  a moved chapter's equations. Each maps the series' number to the site's
+  (site-compare's ``renumber``), so a page left with its old number, or a
+  reference to the wrong chapter, still blocks in its text and notebook
+  (not in a caption a code cell's output prints, which is only reported,
+  nor on a lagging lecture's page, whose text its lag entry covers). The
+  numbering is computed as Jupyter Book 1 numbers a toc whose every part
+  is ``numbered: true``; another shape gets no numbering entries, with a
+  warning;
 * **the general index:** the index terms one copy has and the other
   doesn't (a lecture's title is often one), and their initial letters.
 
@@ -494,24 +499,29 @@ def entries(key: str, root: Path = ROOT, warn=lambda message: None):
         return out
     old = {s: i + 1 for i, s in enumerate(series_files)}
     new = {s: i + 1 for i, s in enumerate(site_files)}
-    moved = sorted({n for s in site_files if s in old and old[s] != new[s] for n in (old[s], new[s])})
-    if moved:
-        nums = "|".join(map(str, moved))
+    renumbered = {old[s]: new[s] for s in site_files if s in old and old[s] != new[s]}
+    if renumbered:
+        nums = "|".join(map(str, sorted(set(renumbered) | set(renumbered.values()))))
         out.append({
             "reason": "A reference to an equation of a chapter whose number moved with the contents carries "
-                      "that chapter's number, on whichever page it is.",
+                      "that chapter's number, on whichever page it is, so it must name the chapter's new number.",
             "checks": ["text", "notebooks"],
             # The page's text line "(45.3)", or the notebook's link "[(45.3)](...)".
             "normalise": f"(?:(?<=^\\()|(?<=\\[\\())(?:{nums})(?=\\.\\d+\\)(?:$|\\]))",
+            # site-compare maps the reference's old number to the new one, so a
+            # reference to the wrong chapter still differs.
+            "renumber": dict(sorted(renumbered.items())),
         })
     for slug in site_files:
         if slug in old and old[slug] != new[slug]:
             out.append({
                 "reason": f"{slug} is chapter {new[slug]} of the site and {old[slug]} of the series' own "
-                          "contents, so the number of its sections, equations and figures moved with it.",
+                          "contents, so the number of its sections, equations and figures moved with it, and "
+                          "must show as the new one.",
                 "checks": ["text", "notebooks"],
                 "pages": pages(slug),
                 "normalise": numbering(old[slug], new[slug]),
+                "renumber": {old[slug]: new[slug]},
             })
     return out
 
