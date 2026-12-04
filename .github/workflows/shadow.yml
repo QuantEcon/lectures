@@ -1,0 +1,529 @@
+name: shadow
+
+# A shadow build (QuantEcon/project-monorepo#80): build a series' site from the
+# pool as its cutover would publish it, stage it, and compare it with the
+# series' own release, with nothing going live. Its reports are the evidence
+# for each series' cutover. A person runs it from main, naming the site and a
+# release's tag; with no tag it takes the series' newest release that carries
+# a manifest. A later change adds the nightly detect that dispatches it for
+# each new release, and a comment on each series' standing issue.
+#
+# THE REFERENCE is the release, or, given a `run` (the owner's choice of
+# 2026-12-04), two: the series' own build of its branch, a run of its
+# cache.yml whose build-cache artefact holds the HTML its next release would
+# publish, built in its own environment and with no lag when it built the
+# pin, judges the pages; the release judges the notebooks and the PDF, which
+# the build does not make (every file under _notebooks/ and _pdf/, and the
+# toolbar's and the broken links to them). Each part's lag runs from its own
+# reference's commit to the pin, and tools/shadow merge gives one report in
+# which each difference says which reference judged it. A cutover still
+# cites the comparison with the series' final release, made at its freeze.
+#
+# WHICH SERIES: SHADOWED below, the five that own lectures: programming,
+# intro, intermediate, advanced and jax. dp is not shadowed: it republishes
+# other series' lectures (class: consumer) and cuts over on 8 December 2026
+# without one. tools/shadow refuses a site that is not in SHADOWED, a consumer,
+# and a series marked `cutover:` in sync/manifest.yml (the pool is then its
+# source, so there is nothing to shadow); a test keeps the site choices equal
+# to SHADOWED and to the series that are neither.
+#
+# THE JOBS:
+#   release  refuses a run off main, then (tools/shadow release) a site or a
+#            tag it never shadows, and a release whose manifest is missing,
+#            names another tag, or is not the series' own: a release the
+#            monorepo publishes after a cutover names QuantEcon/lectures. It
+#            records the release's commit (the manifest's), the series' pin
+#            (sync/state.yml), the monorepo's commit and whether the site is a
+#            GPU site (its site.yml's runner); then (tools/shadow lag) the lag
+#            set, the lectures that changed in the series between the
+#            release's commit and the pin, as the owner's acceptance
+#            criterion 2 defines lag; the series' other changes there, which
+#            can never be lag; and the pool-behind set, the series' canonical
+#            pool lectures promoted at an older commit than the pin whose
+#            source has changed since. It fetches only the series' trees.
+#   build    site-build.yml, as publish.yml calls it: the site's HTML, notebooks
+#            and PDF, strict, kept as html-<site>, with the execution report
+#            and the environment's pip-freeze.txt (execution-status-<site>).
+#            Run on main, it restores and saves the site's execution cache as
+#            a push to main does. No secret is passed to it.
+#   stage    deploys html-<site>, less its PDF, to the site's preview project,
+#            qe-preview-<site>, under the dispatch alias dispatch-shadow, with
+#            QuantEcon/actions' preview-cloudflare: so
+#            https://dispatch-shadow.qe-preview-<site>.pages.dev shows the
+#            newest shadow, and the run's own deployment address keeps showing
+#            this one. The Cloudflare token and account ID are in the deploy
+#            step alone. A failed deploy does not stop the comparison.
+#   compare  downloads the release's archive and checksum, verifies and
+#            unpacks it (tools/shadow extract: no path or link leaves its
+#            folder), and runs tools/site-compare against html-<site>, with
+#            the shared expected list, the site's own if it has one, the lag
+#            set, and --gpu for a GPU site. Given a run, it also downloads the
+#            build's artefact, checks it against the SHA-256 GitHub gives for
+#            it, unpacks its html/ alone, compares the pages with it, and
+#            merges the two reports. Defects are a result, not a failure: exit
+#            1 is recorded and the job succeeds; exit 2 or 3 (a usage error,
+#            or the comparison itself failing) fails it. Then the environment
+#            delta (tools/shadow env, reported and never blocking), the run's
+#            summary (tools/shadow summary), and the artefact shadow-<site>
+#            (90 days): report.json and report.md, env-delta.md, summary.md
+#            and shadow-meta.json, the run's record (and, given a run, each
+#            comparison's own report under build/ and release/).
+#   result   one line in the summary for an outcome other than a comparison:
+#            refused, the build failed, not staged, or the comparison failed.
+#
+# WHAT IT NEVER DOES: write to a series' repository or a live site, call
+# publish.yml or any release path, or use the quantecon-lectures App, the
+# lectures-app environment or a personal token. Its only writes are a
+# Cloudflare preview deployment, the run's artefacts, and the site's
+# execution cache on main.
+#
+# PERMISSIONS: none at the top; each job asks for what it uses. release reads
+# the repository (GITHUB_TOKEN reads the series' public releases and trees);
+# the build call grants what publish.yml grants, since GitHub checks every
+# called job's permissions when the run starts, before any `if:` (site-build's
+# two preview jobs ask for pull-requests: write and are skipped on this
+# event); stage reads the run's artefacts; compare reads the repository and
+# the artefacts; result has none. Inputs reach a script only through `env:`,
+# and the tag and the run are checked (a plain name's pattern, digits) before
+# either reaches GitHub's API or a command line.
+#
+# THE BUILD'S ARTEFACT is downloaded with this run's GITHUB_TOKEN. GitHub
+# serves a run's artefact only to an authenticated caller (anonymously:
+# 401), and whether a token scoped to this repository may read another
+# public repository's artefacts is known only from a real run: if it may
+# not, the download fails with that error, a run with no `run` still
+# compares everything with the release, and the least that would serve is a
+# token with Actions: read on the one series, minted in this job.
+#
+# CONCURRENCY: one shadow per site at a time, never cancelled in progress;
+# GitHub keeps one waiting run per group, so a later dispatch cancels a
+# waiting one. The build takes site-build's group for a call,
+# site-build-refs/heads/main-publish-<site>, which publish.yml's build of the
+# same site also takes: no shadowed site is one publish.yml offers (a test
+# keeps the two lists apart), until a later change gives the shadow's build a
+# group of its own.
+
+# A run against the series' build says so, so its title is never a
+# release-only run's.
+run-name: shadow ${{ inputs.site }} ${{ inputs.tag || 'newest' }}${{ inputs.run && format(' build {0}', inputs.run) || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'The series to shadow'
+        required: true
+        type: choice
+        options: [programming, intro, intermediate, advanced, jax]
+      tag:
+        description: "The release to compare with, by its tag (empty: the series' newest release with a manifest)"
+        required: false
+        type: string
+        default: ''
+      run:
+        description: "A run of the series' cache.yml whose build the pages are compared with, by its ID (empty: the release)"
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: shadow-${{ inputs.site }}
+  cancel-in-progress: false
+
+# bash, as `shell: bash` runs it, -eo pipefail.
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The series shadowed, by their keys in sync/manifest.yml and sites/.
+  SHADOWED: programming intro intermediate advanced jax
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      site: ${{ steps.release.outputs.site }}
+      repository: ${{ steps.release.outputs.repository }}
+      tag: ${{ steps.release.outputs.tag }}
+      gpu: ${{ steps.release.outputs.gpu }}
+      tarball: ${{ steps.release.outputs.tarball }}
+      checksum: ${{ steps.release.outputs.checksum }}
+      build-artifact: ${{ steps.release.outputs.build_artifact }}
+      build-digest: ${{ steps.release.outputs.build_digest }}
+      lag: ${{ steps.lag.outputs.lag }}
+      build-lag: ${{ steps.lag.outputs.build_lag }}
+      meta: ${{ steps.lag.outputs.meta }}
+    steps:
+      - name: Refuse a run off main
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::a shadow runs from main alone, and this run is on $GITHUB_REF"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      # Checks the site, the tag and the run before any reaches the API or a
+      # command line, and refuses what is never shadowed (above).
+      - name: Read the release, or refuse it
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE: ${{ inputs.site }}
+          TAG: ${{ inputs.tag }}
+          RUN: ${{ inputs.run }}
+        run: uv run --script tools/shadow release --site="$SITE" --tag="$TAG" --run="$RUN" --shadowed="$SHADOWED" --meta="$RUNNER_TEMP/shadow-meta.json"
+
+      - name: Find the lag
+        id: lag
+        run: uv run --script tools/shadow lag --meta="$RUNNER_TEMP/shadow-meta.json"
+
+  # The input, as publish.yml passes it: a required choice, never empty
+  # (site-build builds every site for a call that names none), and checked
+  # by the release job, which must succeed first.
+  build:
+    needs: release
+    uses: ./.github/workflows/site-build.yml
+    with:
+      sites: ${{ inputs.site }}
+    # As publish.yml's call: a called workflow's jobs get no more than this,
+    # and GitHub checks each one's own permissions against it when the run
+    # starts. The preview jobs, which ask for pull-requests: write, run only
+    # on a pull request; the build job, which runs the lectures' code, has
+    # its own contents: read and packages: read.
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+      pull-requests: write
+
+  stage:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # actions: read finds the site's HTML among the run's artefacts. There is
+    # no checkout: wrangler deploys from an empty workspace but the site.
+    permissions:
+      actions: read
+    outputs:
+      deployed: ${{ steps.deploy.outputs.deployed }}
+      deploy-url: ${{ steps.deploy.outputs.deploy-url }}
+      deployment-url: ${{ steps.deploy.outputs.deployment-url }}
+    steps:
+      # The build keeps html-<key> only when every step before it succeeded.
+      - name: Find the site's HTML
+        id: html
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ inputs.site }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=html-$KEY" --jq '.total_count')
+          if [ "$n" -gt 0 ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$KEY is not staged: its build kept no HTML."
+          fi
+
+      # The wrangler preview-cloudflare pins needs Node 22.12 or later.
+      - name: Set up Node
+        if: ${{ steps.html.outputs.found == 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download the site's HTML
+        if: ${{ steps.html.outputs.found == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: html-${{ inputs.site }}
+          path: _build/html
+
+      # site-build.yml's preview step, the same script (a test keeps the two
+      # identical): Cloudflare Pages takes no file over 25 MiB, so the PDF is
+      # left out, and a 404 page answers an address the copy lacks.
+      - name: Leave the PDF out
+        if: ${{ steps.html.outputs.found == 'true' }}
+        run: |
+          rm -rf _build/html/_pdf
+          if [ ! -e _build/html/404.html ]; then
+            cat > _build/html/404.html <<'HTML'
+          <!DOCTYPE html>
+          <html lang="en"><head><meta charset="utf-8"><title>Not in this preview</title></head>
+          <body><h1>Not in this preview</h1>
+          <p>This pull request's preview has no page or file at this address. A preview leaves out the site's PDF, so the "Book (PDF)" link ends here: the PDF is in the build's <code>html-&lt;site&gt;</code> artefact. See CONTRIBUTING.md in QuantEcon/lectures.</p>
+          </body></html>
+          HTML
+          fi
+          big=$(find _build/html -type f -size +25M | sed 's#^_build/html/##' | paste -sd ' ' -)
+          if [ -n "$big" ]; then
+            echo "::error::Cloudflare Pages takes no file over 25 MiB, and the preview holds: $big"
+            exit 1
+          fi
+          echo "The preview holds $(find _build/html -type f | wc -l) files, $(du -sh _build/html | cut -f1)."
+
+      # dispatch-alias deploys on this event (it must start with dispatch-,
+      # which keeps it clear of every pull request's pr-<number>), with no
+      # comment; lectures-dir '' turns change detection off.
+      - name: Stage the site
+        id: deploy
+        if: ${{ steps.html.outputs.found == 'true' }}
+        uses: quantecon/actions/preview-cloudflare@v0
+        with:
+          cloudflare-api-token: ${{ secrets.CLOUDFLARE_PAGES_TOKEN }}
+          cloudflare-account-id: ${{ secrets.CLOUDFLARE_QE_ACCOUNT_ID }}
+          project-name: qe-preview-${{ inputs.site }}
+          build-dir: _build/html
+          lectures-dir: ''
+          dispatch-alias: dispatch-shadow
+
+      # The action's own advice for a dispatched deploy: without this, a run
+      # that deployed nothing would pass.
+      - name: Check the site was staged
+        if: ${{ steps.html.outputs.found == 'true' }}
+        env:
+          DEPLOYED: ${{ steps.deploy.outputs.deployed }}
+          DEPLOY_URL: ${{ steps.deploy.outputs.deploy-url }}
+          DEPLOYMENT_URL: ${{ steps.deploy.outputs.deployment-url }}
+        run: |
+          if [ "$DEPLOYED" != true ]; then
+            echo "::error::preview-cloudflare deployed nothing (deployed: ${DEPLOYED:-empty}); its log says why"
+            exit 1
+          fi
+          echo "Staged at $DEPLOY_URL; this run's deployment: ${DEPLOYMENT_URL:-not named}"
+
+  compare:
+    needs: [release, build, stage]
+    # After a good build, whatever the staging did.
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      html: ${{ steps.html.outputs.found }}
+      rc: ${{ steps.compare.outputs.rc }}
+    steps:
+      - name: Find the site's HTML
+        id: html
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ needs.release.outputs.site }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=html-$KEY" --jq '.total_count')
+          if [ "$n" -gt 0 ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "::error::$KEY's build kept no HTML, so there is nothing to compare"
+            exit 1
+          fi
+
+      # The expected lists and the tools, at the commit the site was built from.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Download the site's HTML
+        uses: actions/download-artifact@v4
+        with:
+          name: html-${{ needs.release.outputs.site }}
+          path: ${{ runner.temp }}/candidate
+
+      - name: Download the build's execution report and environment
+        uses: actions/download-artifact@v4
+        with:
+          name: execution-status-${{ needs.release.outputs.site }}
+          path: ${{ runner.temp }}/execution-status
+
+      - name: Write the run's record
+        env:
+          META: ${{ needs.release.outputs.meta }}
+        run: printf '%s\n' "$META" > "$RUNNER_TEMP/shadow-meta.json"
+
+      # Each name was checked by tools/shadow release (no glob character, no
+      # slash), so --pattern matches that one asset.
+      - name: Download the release's archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ needs.release.outputs.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+          TARBALL: ${{ needs.release.outputs.tarball }}
+          CHECKSUM: ${{ needs.release.outputs.checksum }}
+        run: gh release download "$TAG" --repo "$REPOSITORY" --pattern "$TARBALL" --pattern "$CHECKSUM" --dir "$RUNNER_TEMP/release"
+
+      - name: Verify and unpack the release
+        env:
+          TARBALL: ${{ needs.release.outputs.tarball }}
+          CHECKSUM: ${{ needs.release.outputs.checksum }}
+        run: uv run --script tools/shadow extract --checksum="$RUNNER_TEMP/release/$CHECKSUM" "$RUNNER_TEMP/release/$TARBALL" "$RUNNER_TEMP/release-html"
+
+      # The artefact's ID is digits, checked by tools/shadow release.
+      - name: Download the series' build
+        if: ${{ needs.release.outputs.build-artifact != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ needs.release.outputs.repository }}
+          ARTIFACT: ${{ needs.release.outputs.build-artifact }}
+        run: |
+          if ! gh api "repos/$REPOSITORY/actions/artifacts/$ARTIFACT/zip" > "$RUNNER_TEMP/build.zip"; then
+            echo "::error::this run's token could not download $REPOSITORY's artefact $ARTIFACT (above): reading another repository's run artefacts needs a token with Actions: read on it. Run again with no run to compare everything with the release."
+            exit 1
+          fi
+
+      - name: Verify and unpack the series' build
+        if: ${{ needs.release.outputs.build-artifact != '' }}
+        env:
+          DIGEST: ${{ needs.release.outputs.build-digest }}
+        run: uv run --script tools/shadow extract-build --digest="$DIGEST" "$RUNNER_TEMP/build.zip" "$RUNNER_TEMP/build-html"
+
+      # Exit 1, defects found, is the comparison's result: recorded, and the
+      # job succeeds. Exit 2 (a usage error) or 3 (the comparison failed) is
+      # no result, and fails it. Given a run, the pages are compared with
+      # the series' build, the notebooks and the PDF with the release, and
+      # the two reports merged (THE REFERENCE, above).
+      - name: Compare the site with the series
+        id: compare
+        env:
+          SITE: ${{ needs.release.outputs.site }}
+          LAG: ${{ needs.release.outputs.lag }}
+          BUILD_LAG: ${{ needs.release.outputs.build-lag }}
+          GPU: ${{ needs.release.outputs.gpu }}
+          BUILD_ARTIFACT: ${{ needs.release.outputs.build-artifact }}
+        run: |
+          common=(--site "$SITE" --expected sites/compare-expected.yml)
+          if [ -f "sites/$SITE/compare-expected.yml" ]; then
+            common+=(--expected "sites/$SITE/compare-expected.yml")
+          fi
+          if [ "$GPU" = true ]; then
+            common+=(--gpu)
+          fi
+          compare() {
+            set +e
+            uv run --script tools/site-compare "$1" "$RUNNER_TEMP/candidate" "${common[@]}" --lag="$2" --out "$3"
+            rc=$?
+            set -e
+            echo "rc=$rc" >> "$GITHUB_OUTPUT"
+            case "$rc" in
+              0) echo "tools/site-compare: no defect against $1." ;;
+              1) echo "tools/site-compare: defects against $1, which is a result (the report lists them), not a failure." ;;
+              *)
+                echo "::error::tools/site-compare exited $rc against $1: the comparison itself failed (2 a usage error, 3 an error in the comparison), which is not a finding"
+                exit "$rc"
+                ;;
+            esac
+          }
+          out="$RUNNER_TEMP/shadow-$SITE"
+          if [ -n "$BUILD_ARTIFACT" ]; then
+            compare "$RUNNER_TEMP/build-html" "$BUILD_LAG" "$out/build"
+            compare "$RUNNER_TEMP/release-html" "$LAG" "$out/release"
+            uv run --script tools/shadow merge --build="$out/build/report.json" --release="$out/release/report.json" --out="$out"
+          else
+            compare "$RUNNER_TEMP/release-html" "$LAG" "$out"
+          fi
+
+      # Reported, never blocking: a failure leaves a note in its place.
+      - name: Write the environment delta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE: ${{ needs.release.outputs.site }}
+        run: |
+          out="$RUNNER_TEMP/shadow-$SITE"
+          if ! uv run --script tools/shadow env --meta="$RUNNER_TEMP/shadow-meta.json" \
+              --freeze="$RUNNER_TEMP/execution-status/pip-freeze.txt" \
+              --status="$RUNNER_TEMP/execution-status/execution_status.json" --out="$out/env-delta.md"; then
+            echo "::warning::the environment delta could not be written (above); it is reported, never blocking"
+            printf '%s\n\n%s\n' '### The environment' "The delta could not be written: the compare job's log says why." > "$out/env-delta.md"
+          fi
+
+      - name: Write the run's summary
+        env:
+          SITE: ${{ needs.release.outputs.site }}
+          STAGED: ${{ needs.stage.outputs.deployed }}
+          DEPLOY_URL: ${{ needs.stage.outputs.deploy-url }}
+          DEPLOYMENT_URL: ${{ needs.stage.outputs.deployment-url }}
+        run: |
+          out="$RUNNER_TEMP/shadow-$SITE"
+          uv run --script tools/shadow summary --meta="$RUNNER_TEMP/shadow-meta.json" --report="$out/report.json" \
+            --env-delta="$out/env-delta.md" --staged="$STAGED" --deploy-url="$DEPLOY_URL" \
+            --deployment-url="$DEPLOYMENT_URL" --out="$out/summary.md" --write-meta="$out/shadow-meta.json"
+          cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # report.json and report.md (merged, given a run, with each
+      # comparison's own under build/ and release/), env-delta.md,
+      # summary.md and shadow-meta.json.
+      - name: Keep the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-${{ needs.release.outputs.site }}
+          path: ${{ runner.temp }}/shadow-${{ needs.release.outputs.site }}/
+          retention-days: 90
+          if-no-files-found: error
+
+  result:
+    needs: [release, build, stage, compare]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # A comparison writes its own summary (above); any other outcome gets a
+      # line here. The tag is the one the release job checked, if it got that
+      # far; a tag it refused is never printed.
+      - name: Say how the run ended
+        env:
+          SITE: ${{ inputs.site }}
+          TAG: ${{ needs.release.outputs.tag }}
+          RELEASE: ${{ needs.release.result }}
+          BUILD: ${{ needs.build.result }}
+          STAGE: ${{ needs.stage.result }}
+          DEPLOYED: ${{ needs.stage.outputs.deployed }}
+          COMPARE: ${{ needs.compare.result }}
+          HTML: ${{ needs.compare.outputs.html }}
+          RC: ${{ needs.compare.outputs.rc }}
+        run: |
+          lines=()
+          if [ "$RELEASE" != success ]; then
+            lines+=("Not shadowed: the release job refused the run or could not read the release ($RELEASE); its log says why.")
+          elif [ "$BUILD" != success ]; then
+            lines+=("The build failed ($BUILD), so nothing was staged or compared; site-build's job for the site says why.")
+          else
+            if [ "$STAGE" != success ]; then
+              lines+=("Staging failed ($STAGE); the comparison does not wait for it.")
+            elif [ "$DEPLOYED" != true ]; then
+              lines+=("Not staged: the build kept no HTML.")
+            fi
+            if [ "$HTML" = false ]; then
+              lines+=("No HTML was kept by the build, so nothing was compared.")
+            elif [ "$COMPARE" != success ]; then
+              lines+=("The comparison failed ($COMPARE${RC:+, tools/site-compare exit $RC}), which is no finding; the compare job's log says why.")
+            fi
+          fi
+          if [ "${#lines[@]}" -eq 0 ]; then
+            echo "Compared: the summary above has the report."
+            exit 0
+          fi
+          {
+            echo "### The shadow of \`$SITE\`${TAG:+ at \`$TAG\`}"
+            echo ""
+            printf -- '- %s\n' "${lines[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "${lines[@]}"
