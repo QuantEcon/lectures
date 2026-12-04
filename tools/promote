@@ -40,6 +40,36 @@ NOT watched by the drift-check. No series is excluded by default, and CI
 excludes none now that ``jax`` is promoted. ``--exclude`` drops series for one
 run.
 
+Cut-over series (QuantEcon/project-monorepo#104). At its cutover a series'
+stanza stays in ``sync/manifest.yml``, marked ``cutover: {date, pin}``: the
+pool is then its source of truth, ``tools/sync`` never re-pins it, and no
+tool needs its mirror. The considered series are the manifest's, less the
+marked ones, less ``--exclude``. A marked series is not an excluded one:
+nothing of it is carried forward as a series "this run leaves out", and
+``--toc`` or ``--exclude`` naming it is a usage error. ``load_manifest``
+still returns every series, marked ones included (pool-check and
+assets-report read series keys and classes from it); ``load_marks`` returns
+the marks. Before anything is planned, every run checks that the records
+agree with the marks (``mark_problems``): a marked series holds no ledger
+row (``sources``, ``divergent``, ``superseded``, a ``promoted_at`` pin, an
+asset's ``sources`` or ``canonical``), is no ``sync/toc.yml`` key and is named
+by no ``sync/canonical.yml`` line, and every ``switched_at.series`` is
+marked. It also checks that each mirror it reads is at its pin
+(``mirror/<key>/.pin``, written by ``tools/sync``), so nothing is promoted
+from a mirror that lags its pin.
+
+``--switch SERIES`` is the tooling step of a cutover. For a consumer series
+(``dp``) it writes the mark (the one line, at the end of the series' stanza,
+every comment kept), removes every ``superseded`` row and ``promoted_at``
+pin that names the series and its ``sync/toc.yml`` watch, and changes no
+lecture. Run again, it changes nothing while the series' pin is the
+mark's; if the pin moved after the switch (a sync before the cutover pull
+request merged), it records the new pin as ``accepted: {pin, date}`` and
+never changes the mark's ``pin``, which is the page-history boundary's
+series side (``tools/sync --boundary``). Dates are UTC. The switch for a
+series that owns lectures (a source series) is refused until a later
+release of this tool.
+
 Asset references are normalised into the pool ``_static`` conventions
 (``_static/<slug>/`` for per-lecture assets, ``_static/_shared/`` for assets
 used by two or more lectures) via an ORDERED LIST OF LITERAL STRING
@@ -61,6 +91,7 @@ Usage
     tools/promote --toc dp         # promote every lecture in dp's _toc.yml
     tools/promote --refresh        # re-promote entries whose canonical pin moved
     tools/promote --retire SLUG [SLUG...]   # take lectures out of the pool
+    tools/promote --switch dp      # mark a consumer series cut over
 
 Retirement. A lecture renamed or removed upstream leaves the pool by being
 RETIRED: its ledger entry and pool file go, and so do the assets no other
@@ -71,10 +102,11 @@ in one run: more than that retires none and fails, since a toc emptied by
 mistake must not empty the pool). Anything else is retired by name with
 ``--retire``. ``--refresh`` never retires: it skips an entry whose canonical
 copy is gone, so the rest still refresh. Retirement only ever acts on an
-entry whose canonical series is in ``sync/manifest.yml``: a series the pool
-has taken over (cut over) is out of the manifest, so nothing of it is retired
-by these tools. Git history and the run's summary are the record of a
-retirement; the ledger keeps none.
+entry canonical in a series this run considers. A series that has cut over
+keeps its stanza, marked ``cutover:``, and holds no ledger row; a lecture
+the pool owns (``canonical: pool``) is not retired by these tools. Git
+history and the run's summary are the record of a retirement; the ledger
+keeps none.
 
 A file lectures share. The pool keeps ONE copy of an asset, used by every
 pool lecture that refers to it, while the series those lectures come from
@@ -127,27 +159,36 @@ Flags
                        series still holds and lists, and for an entry whose canonical series
                        is not in the manifest or is excluded from the run.
                        All or nothing: one refusal retires none.
+    --switch SERIES    mark a consumer series cut over: write its
+                       ``cutover:`` mark, and remove its superseded rows,
+                       its promoted_at pins and its toc watch. Changes no
+                       lecture. Idempotent; a pin that moved after the
+                       switch is recorded as ``accepted``. Refused for a
+                       series that owns lectures, for now.
     --exclude SERIES [SERIES...]
                        series excluded from source/dedup consideration for
-                       this run (none is excluded by default).
+                       this run (none is excluded by default; never a
+                       cut-over series, which no run considers).
     --dry-run          print the full plan (sources, closures, rewrites,
                        collisions, skips) without writing anything.
     -h/--help          show help and exit.
 
 This script NEVER commits anything and NEVER touches ``mirror/`` — it only
-reads the mirror and writes the pool plus ``sync/ledger.yml``.
+reads the mirror and writes the pool plus ``sync/ledger.yml`` (and, under
+``--switch``, ``sync/manifest.yml``'s mark and ``sync/toc.yml``).
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import os
 import posixpath
 import re
 import shutil
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 try:
@@ -172,6 +213,7 @@ MANIFEST_PATH = SYNC_DIR / "manifest.yml"
 STATE_PATH = SYNC_DIR / "state.yml"
 LEDGER_PATH = SYNC_DIR / "ledger.yml"
 CANONICAL_MAP_PATH = SYNC_DIR / "canonical.yml"
+TOC_STATE_PATH = SYNC_DIR / "toc.yml"
 MIRROR_DIR = REPO_ROOT / "mirror"
 POOL_DIR = REPO_ROOT / "lectures"
 
@@ -181,6 +223,25 @@ POOL_DIR = REPO_ROOT / "lectures"
 SOURCE_CLASS = "source"
 CONSUMER_CLASS = "consumer"
 SERIES_CLASSES = (SOURCE_CLASS, CONSUMER_CLASS)
+
+# A cut-over series' mark on its manifest stanza (``--switch`` writes it), and
+# the canonical value of a lecture the pool owns, which no series may take.
+CUTOVER_FIELD = "cutover"
+POOL = "pool"
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+# The commit a mirror was reconstructed at (``tools/sync`` writes it).
+MIRROR_PIN = ".pin"
+
+# sync/toc.yml's header, as ``tools/drift-check --accept-toc`` writes it; the
+# switch rewrites the file without the series' watch, and keeps it (a test
+# holds the two tools' headers equal).
+TOC_HEADER = (
+    "# generated by tools/drift-check --accept-toc — do not hand-edit\n"
+    "# The watched _toc.yml baselines: digest of lectures/_toc.yml and the pin\n"
+    "# it was accepted at. A series is watched once it appears here; re-accept\n"
+    "# once what follows it (its site's sites/<key>/_toc.yml, or the pool's\n"
+    "# selection by `tools/promote --toc`) follows the new toc.\n"
+)
 
 # Per-series boilerplate: site pages, not pool content (each lives in sites/<key>/).
 # `about` is a series' page about itself: what it covers, its level, its credits;
@@ -454,13 +515,52 @@ def load_yaml(path: Path, loader=yaml.SafeLoader):
     return data
 
 
-def load_manifest():
-    """Return ``(order, consumers)``: the series keys in manifest order (=
-    dedup priority order) and the set of series declared ``class: consumer``.
+def parse_mark(key, mark):
+    """A series' ``cutover:`` mark, checked and normalised: ``{date, pin}``,
+    and ``accepted: {pin, date}`` once a re-run of the switch has accepted a
+    later pin. A malformed mark is an error, never ignored: it decides what
+    every tool reads. ``tools/sync``'s ``parse_mark`` applies the same
+    rules."""
 
-    A stanza without ``class:`` is canonical-eligible. An unknown class is an
-    error, never a silent default — it decides what may become canonical.
-    """
+    def bad(why):
+        raise SystemExit(
+            f"error: series '{key}' in {MANIFEST_PATH} has a malformed `{CUTOVER_FIELD}:` mark: {why}.\n"
+            f"       `tools/promote --switch {key}` writes it as "
+            f"`{CUTOVER_FIELD}: {{date: 'YYYY-MM-DD', pin: <the 40-hex commit>}}`."
+        )
+
+    def day(value, name):
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value.isoformat()  # written unquoted, YAML reads a date
+        try:
+            if isinstance(value, str) and len(value) == 10:
+                return date.fromisoformat(value).isoformat()
+        except ValueError:
+            pass
+        bad(f"`{name}` must be a date, YYYY-MM-DD")
+
+    def pin(value, name):
+        if not (isinstance(value, str) and SHA_RE.fullmatch(value)):
+            bad(f"`{name}` must be a full commit SHA (40 lowercase hex digits)")
+        return value
+
+    if not isinstance(mark, dict):
+        bad("expected a mapping")
+    unknown = sorted(str(k) for k in mark if k not in ("date", "pin", "accepted"))
+    if unknown:
+        bad(f"unknown field(s): {', '.join(unknown)}")
+    out = {"date": day(mark.get("date"), "date"), "pin": pin(mark.get("pin"), "pin")}
+    if "accepted" in mark:
+        accepted = mark["accepted"]
+        if not isinstance(accepted, dict) or sorted(map(str, accepted)) != ["date", "pin"]:
+            bad("`accepted` must be {pin, date}")
+        out["accepted"] = {"pin": pin(accepted["pin"], "accepted.pin"), "date": day(accepted["date"], "accepted.date")}
+    return out
+
+
+def manifest_series():
+    """The manifest's ``series:`` mapping, checked: present, non-empty, no
+    reserved key, and every mark well formed."""
     data = load_yaml(MANIFEST_PATH)
     if data is None:
         raise SystemExit(
@@ -470,6 +570,46 @@ def load_manifest():
     series_block = data.get("series") or {}
     if not isinstance(series_block, dict) or not series_block:
         raise SystemExit(f"error: {MANIFEST_PATH} has no `series:` mapping.")
+    if POOL in series_block:
+        raise SystemExit(
+            f"error: {MANIFEST_PATH} has a series named '{POOL}', a reserved name (the canonical "
+            "value of a lecture the pool owns): rename the series."
+        )
+    for key, cfg in series_block.items():
+        if isinstance(cfg, dict) and CUTOVER_FIELD in cfg:
+            parse_mark(key, cfg[CUTOVER_FIELD])
+    return series_block
+
+
+def load_marks():
+    """Return ``{key: mark}`` for every series marked ``cutover:``, in
+    manifest order (see ``parse_mark``). Every tool that must leave a
+    cut-over series alone reads this; ``load_manifest`` keeps returning
+    marked series with the rest."""
+    return {
+        key: parse_mark(key, cfg[CUTOVER_FIELD])
+        for key, cfg in manifest_series().items()
+        if isinstance(cfg, dict) and CUTOVER_FIELD in cfg
+    }
+
+
+def effective_pin(mark) -> str:
+    """The pin a cut-over series is frozen at: the one a re-run accepted,
+    else the mark's own."""
+    return (mark.get("accepted") or {}).get("pin") or mark["pin"]
+
+
+def load_manifest():
+    """Return ``(order, consumers)``: the series keys in manifest order (=
+    dedup priority order) and the set of series declared ``class: consumer``.
+
+    Every series is returned, cut-over (marked) ones included: callers that
+    read series keys and classes (pool-check's site and ``{doc}`` rules,
+    assets-report's order) need them; ``load_marks`` says which are marked.
+    A stanza without ``class:`` is canonical-eligible. An unknown class is an
+    error, never a silent default — it decides what may become canonical.
+    """
+    series_block = manifest_series()
     consumers = set()
     for key, cfg in series_block.items():
         cls = (cfg or {}).get("class", SOURCE_CLASS)
@@ -1352,23 +1492,35 @@ def inbound_links(slug: str, ledger_lectures):
     return found
 
 
-def retire_refusal(slug, ledger_lectures, order, considered, consumers):
+def retire_refusal(slug, ledger_lectures, order, considered, consumers, marks=()):
     """Why ``--retire`` will not retire ``slug``, or None when it may.
 
-    Retirement is for a lecture its home series no longer publishes. It never
-    acts on an entry whose canonical series is outside ``sync/manifest.yml``:
-    a series the pool has taken over is out of the manifest, and nothing of a
-    pool-owned series is removed by this tool.
+    Retirement is for a lecture its home series no longer publishes, so it
+    acts only on an entry canonical in a series this run considers. A series
+    that cuts over keeps its stanza in ``sync/manifest.yml``, marked
+    ``cutover:``, and its lectures become the pool's (``canonical: pool``):
+    nothing the pool owns is removed by this tool, and an entry whose
+    canonical series is not in the manifest at all names a series no longer
+    synced.
     """
     entry = ledger_lectures.get(f"lectures/{slug}.md")
     if entry is None:
         return f"lectures/{slug}.md is not in the ledger"
     canonical = entry.get("canonical")
+    if canonical == POOL:
+        switched = entry.get("switched_at") or {}
+        return (
+            "it is canonical in the pool"
+            + (f" (switched from {switched.get('series')} on {switched.get('date')})" if switched.get("series") else "")
+            + ": its series cut over, and retirement never acts on a lecture the pool owns"
+        )
+    if canonical in marks:
+        return f"its canonical series '{canonical}' is cut over (`cutover:` in sync/manifest.yml)"
     if canonical not in order:
         return (
             f"its canonical series '{canonical}' is not in sync/manifest.yml "
-            "— a series the pool has taken over, or one no longer synced; "
-            "retirement never acts on it"
+            "— a series no longer synced (a series that cuts over keeps its "
+            "stanza, marked `cutover:`); retirement never acts on it"
         )
     if canonical not in considered:
         return f"its canonical series '{canonical}' is excluded from this run"
@@ -1473,6 +1625,310 @@ def refresh_targets(ledger_lectures, state, considered, consumers, order=None):
 
 
 # --------------------------------------------------------------------------- #
+# Cut-over series: the records agree with the marks; mirrors at their pins     #
+# --------------------------------------------------------------------------- #
+def mark_problems(marks, ledger_lectures, ledger_assets, toc_state, canonical_map):
+    """Every record that disagrees with the cut-over marks, as
+    ``(series, subject, problem)``: ``series`` is the one ``tools/promote
+    --switch`` brings into step. A marked series holds no ledger row (an
+    entry's ``canonical``, ``sources``, ``divergent``, ``superseded`` or
+    ``promoted_at``, an asset's ``canonical`` or ``sources``), is no
+    ``sync/toc.yml`` key and is named by no ``sync/canonical.yml`` line; and
+    the series every ``switched_at`` names is marked. The drift-check reports
+    each as a violation, with this text."""
+    found = []
+    for key in sorted(ledger_lectures):
+        entry = ledger_lectures[key]
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("canonical") in marks:
+            found.append((entry["canonical"], key, f"is canonical in {entry['canonical']}, which is cut over"))
+        for field in ("sources", "divergent", "superseded"):
+            for item in entry.get(field) or []:
+                if isinstance(item, dict) and item.get("series") in marks:
+                    found.append((item["series"], key, f"records {item['series']}'s copy under `{field}`, and {item['series']} is cut over"))
+        for series in entry.get("promoted_at") or {}:
+            if series in marks:
+                found.append((series, key, f"has a `promoted_at` pin for {series}, which is cut over"))
+    for rel in sorted(ledger_assets):
+        meta = ledger_assets[rel]
+        if not isinstance(meta, dict):
+            continue
+        if meta.get("canonical") in marks:
+            found.append((meta["canonical"], f"lectures/{rel}", f"is canonical in {meta['canonical']}, which is cut over"))
+        for item in meta.get("sources") or []:
+            if isinstance(item, dict) and item.get("series") in marks:
+                found.append((item["series"], f"lectures/{rel}", f"records {item['series']}'s copy under `sources`, and {item['series']} is cut over"))
+    for key, meta in [(k, ledger_lectures[k]) for k in sorted(ledger_lectures)] + [(f"lectures/{k}", ledger_assets[k]) for k in sorted(ledger_assets)]:
+        switched = (meta.get("switched_at") or {}) if isinstance(meta, dict) else {}
+        series = switched.get("series") if isinstance(switched, dict) else None
+        if series is not None and series not in marks:
+            found.append((series, key, f"was switched from {series} (`switched_at`), which is not marked `{CUTOVER_FIELD}:` in sync/manifest.yml"))
+    for series in sorted(toc_state or {}):
+        if series in marks:
+            found.append((series, TOC_STATE_PATH.relative_to(REPO_ROOT).as_posix(), f"watches {series}'s toc, and {series} is cut over"))
+    for slug, series in sorted(canonical_map.items()):
+        if series in marks:
+            found.append((series, CANONICAL_MAP_PATH.relative_to(REPO_ROOT).as_posix(), f"names {series} for {slug}, and {series} is cut over"))
+    return found
+
+
+def mark_remedy(series, marks) -> str:
+    """What brings the records into step with ``series``' mark."""
+    if series in marks:
+        return f"run `tools/promote --switch {series}`"
+    return f"restore {series}'s `{CUTOVER_FIELD}:` line in sync/manifest.yml (git history has it)"
+
+
+def mirror_pin_problems(series_list, state):
+    """``(series, why)`` for each mirror not at its pin: ``mirror/<key>/.pin``
+    (``tools/sync`` writes it after a checkout succeeds) must equal the pin in
+    sync/state.yml, or promotion would stamp a new pin on old text."""
+    found = []
+    for series in series_list:
+        try:
+            at = (MIRROR_DIR / series / MIRROR_PIN).read_text(encoding="utf-8").strip()
+        except OSError:
+            at = ""
+        pin = ((state.get(series) or {}).get("sha") or "").strip()
+        if at != pin:
+            found.append((
+                series,
+                f"mirror/{series} is at {at[:7]}, its pin is {pin[:7]}" if at
+                else f"mirror/{series} records no pin (mirror/{series}/{MIRROR_PIN} is missing), its pin is {pin[:7]}",
+            ))
+    return found
+
+
+def utc_today() -> str:
+    """Today's date in UTC: the date the mark records."""
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def mark_text(mark) -> str:
+    """The one line ``cutover: {...}`` the switch writes. A value YAML would
+    not read back as the same string is quoted."""
+
+    def scalar(value):
+        try:
+            plain = yaml.safe_load(f"x: {value}") == {"x": value}
+        except yaml.YAMLError:
+            plain = False
+        return value if plain else f"'{value}'"
+
+    inner = f"date: '{mark['date']}', pin: {scalar(mark['pin'])}"
+    if mark.get("accepted"):
+        inner += f", accepted: {{pin: {scalar(mark['accepted']['pin'])}, date: '{mark['accepted']['date']}'}}"
+    return f"{CUTOVER_FIELD}: {{{inner}}}"
+
+
+def flow_end(line: str, start: int):
+    """The index just past the ``}`` that closes the flow mapping opened at
+    ``line[start]``, or None (quotes are honoured)."""
+    depth, quote = 0, None
+    for i in range(start, len(line)):
+        c = line[i]
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return None
+
+
+def with_mark(text: str, series: str, mark) -> str:
+    """``sync/manifest.yml``'s text with ``series``' mark set to ``mark``:
+    the one line replaced where it stands, or added after the stanza's last
+    line, every other line (comments included) kept as it is. Raises
+    PromoteError when the stanza is not in the plain layout this edits (a
+    block-style ``series:`` mapping, the key on a line of its own, a mark on
+    one line), or when the edited file would read back as anything but the
+    old one with this mark."""
+    lines = text.splitlines(keepends=True)
+
+    def indent(line):
+        return len(line) - len(line.lstrip(" "))
+
+    def content(line):
+        stripped = line.strip()
+        return bool(stripped) and not stripped.startswith("#")
+
+    top = next((i for i, line in enumerate(lines) if re.match(r"^series:\s*(#.*)?$", line.rstrip("\n"))), None)
+    if top is None:
+        raise PromoteError("no block-style `series:` mapping at the top level")
+    level = next((indent(line) for line in lines[top + 1:] if content(line)), 0)
+    if level == 0:
+        raise PromoteError("the `series:` mapping has no indented stanzas")
+    key_re = re.compile(rf"^ {{{level}}}{re.escape(series)}:\s*(#.*)?$")
+    start = None
+    for i in range(top + 1, len(lines)):
+        if content(lines[i]) and indent(lines[i]) < level:
+            break
+        if key_re.match(lines[i].rstrip("\n")):
+            start = i
+            break
+    if start is None:
+        raise PromoteError(f"no line `{series}:` on its own at the stanzas' indentation")
+    end = start + 1  # one past the stanza's last line
+    for i in range(start + 1, len(lines)):
+        if lines[i].strip() and indent(lines[i]) <= level:
+            break
+        end = i + 1
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    fields = [i for i in range(start + 1, end) if content(lines[i])]
+    if not fields:
+        raise PromoteError(f"the stanza `{series}:` has no fields")
+    field_indent = indent(lines[fields[0]])
+    new_line = " " * field_indent + mark_text(mark)
+    marked = [i for i in fields if lines[i][field_indent:].startswith(f"{CUTOVER_FIELD}:")]
+    out = list(lines)
+    if len(marked) > 1:
+        raise PromoteError(f"`{series}` has {len(marked)} `{CUTOVER_FIELD}:` lines")
+    if marked:
+        i = marked[0]
+        line = lines[i].rstrip("\n")
+        opening = line.find("{")
+        close = flow_end(line, opening) if opening >= 0 else None
+        rest = line[close:] if close else None
+        if close is None or (rest.strip() and not rest.strip().startswith("#")):
+            raise PromoteError(f"`{series}`'s `{CUTOVER_FIELD}:` is not a one-line mapping")
+        if i + 1 < end and lines[i + 1].strip() and indent(lines[i + 1]) > field_indent:
+            raise PromoteError(f"`{series}`'s `{CUTOVER_FIELD}:` continues on the next line")
+        out[i] = new_line + rest + ("\n" if lines[i].endswith("\n") else "")
+    else:
+        if not out[end - 1].endswith("\n"):
+            out[end - 1] += "\n"
+        out.insert(end, new_line + "\n")
+    new_text = "".join(out)
+    old_data = yaml.safe_load(text)
+    expected = copy.deepcopy(old_data)
+    expected["series"][series][CUTOVER_FIELD] = mark
+    try:
+        if yaml.safe_load(new_text) != expected:
+            raise PromoteError("the edited file does not read back as the old one with the mark")
+    except yaml.YAMLError as exc:
+        raise PromoteError(f"the edited file does not parse: {exc}")
+    return new_text
+
+
+def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_run) -> int:
+    """``--switch SERIES`` for a consumer series: the mark, the rows, the
+    pins and the toc watch, and no lecture. Returns the exit status.
+
+    Idempotent. With the mark already there (a re-run, or a mark a person
+    wrote), it still removes whatever rows remain, and then: if the
+    series' pin in sync/state.yml is the mark's (its ``accepted`` pin if it
+    has one), the mark stays as it is; if the pin moved after the switch, the
+    new pin is recorded as ``accepted: {pin, date}`` and the mark's ``pin``
+    never changes (a consumer owns no lecture, so nothing needs porting); if
+    it is back at the mark's own ``pin``, ``accepted`` goes."""
+    pin = ((state.get(series) or {}).get("sha") or "").strip()
+    if not pin:
+        sys.stderr.write(f"error: no pinned SHA for '{series}' in {STATE_PATH.name}: the mark records it; run `tools/sync --update {series}` first.\n")
+        return 1
+    # A consumer's copies are recorded only as superseded, with a pin; any
+    # other row naming it is not one this switch knows how to drop.
+    foreign = []
+    for key in sorted(ledger_lectures):
+        entry = ledger_lectures[key]
+        if entry.get("canonical") == series:
+            foreign.append(f"{key}: `canonical`")
+        for field in ("sources", "divergent"):
+            if any(isinstance(i, dict) and i.get("series") == series for i in entry.get(field) or []):
+                foreign.append(f"{key}: `{field}`")
+    for rel in sorted(ledger_assets):
+        meta = ledger_assets[rel]
+        if meta.get("canonical") == series or any(isinstance(i, dict) and i.get("series") == series for i in meta.get("sources") or []):
+            foreign.append(f"lectures/{rel}: the asset's record")
+    if foreign:
+        sys.stderr.write(
+            f"error: {series} is a consumer, whose copies the ledger records only as `superseded`, but it names "
+            f"{series} elsewhere: " + "; ".join(foreign) + ". Nothing was written: restore sync/ledger.yml from git.\n"
+        )
+        return 1
+
+    new_lectures, rows, pins = {}, 0, 0
+    for key, entry in ledger_lectures.items():
+        entry = dict(entry)
+        superseded = entry.get("superseded") or []
+        kept = [i for i in superseded if not (isinstance(i, dict) and i.get("series") == series)]
+        if len(kept) != len(superseded):
+            rows += len(superseded) - len(kept)
+            if kept:
+                entry["superseded"] = kept
+            else:
+                del entry["superseded"]
+        promoted_at = entry.get("promoted_at") or {}
+        if series in promoted_at:
+            pins += 1
+            entry["promoted_at"] = {s: p for s, p in promoted_at.items() if s != series}
+        new_lectures[key] = entry
+    watched = series in (toc_state or {})
+
+    today = utc_today()
+    mark = marks.get(series)
+    if mark is None:
+        new_mark = {"date": today, "pin": pin}
+        said = f"cut over at {pin[:7]} ({today})"
+    elif pin == effective_pin(mark):
+        new_mark = mark
+        said = f"already cut over at {mark['pin'][:7]} ({mark['date']}), at its pin"
+    elif pin == mark["pin"]:
+        new_mark = {"date": mark["date"], "pin": mark["pin"]}
+        said = f"cut over at {mark['pin'][:7]} ({mark['date']}); its pin is back at the mark's, so the accepted pin is dropped"
+    else:
+        new_mark = {"date": mark["date"], "pin": mark["pin"], "accepted": {"pin": pin, "date": today}}
+        said = (
+            f"cut over at {mark['pin'][:7]} ({mark['date']}); its pin moved to {pin[:7]} after the switch, "
+            f"accepted on {today} ({series} owns no lecture, so nothing needs porting; the mark's pin, the "
+            "page-history boundary, is unchanged)"
+        )
+    manifest_text = None
+    if new_mark != mark:
+        text = MANIFEST_PATH.read_text(encoding="utf-8")
+        try:
+            manifest_text = with_mark(text, series, new_mark)
+        except PromoteError as exc:
+            sys.stderr.write(
+                f"error: cannot write {series}'s mark into sync/manifest.yml: {exc}. Nothing was written. "
+                f"Add the line yourself, at the end of {series}'s stanza:\n"
+                f"         {mark_text(new_mark)}\n"
+                f"       then run `tools/promote --switch {series}` again.\n"
+            )
+            return 1
+
+    done = []
+    if rows or pins:
+        done.append(f"{rows} superseded {'copy' if rows == 1 else 'copies'} and {pins} {'pin' if pins == 1 else 'pins'} removed")
+    if watched:
+        done.append("toc watch removed")
+    done.append(said)
+    line = f"{series}: " + ", ".join(done) + "; no lecture changed"
+    if dry_run:
+        print(f"{line} (dry run: nothing written)")
+        return 0
+    if rows or pins:
+        body = dump_ledger(new_lectures, ledger_assets)
+        if LEDGER_PATH.read_bytes() != body.encode("utf-8"):
+            atomic_write(LEDGER_PATH, body.encode("utf-8"))
+    if watched:
+        rest = {k: v for k, v in toc_state.items() if k != series}
+        atomic_write(TOC_STATE_PATH, (TOC_HEADER + yaml.safe_dump(rest, sort_keys=True, default_flow_style=False)).encode("utf-8"))
+    # The mark goes last: once it is there, everything else is done.
+    if manifest_text is not None:
+        atomic_write(MANIFEST_PATH, manifest_text.encode("utf-8"))
+    print(line)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # CLI                                                                          #
 # --------------------------------------------------------------------------- #
 def build_parser():
@@ -1512,6 +1968,13 @@ def build_parser():
         "ledger, with the assets no other pool lecture uses.",
     )
     parser.add_argument(
+        "--switch",
+        metavar="SERIES",
+        help="mark a consumer series cut over: its `cutover:` mark, and its "
+        "superseded rows, promoted_at pins and toc watch removed; no lecture "
+        "changes.",
+    )
+    parser.add_argument(
         "--exclude",
         nargs="+",
         metavar="SERIES",
@@ -1533,13 +1996,14 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    modes = [bool(args.slugs), bool(args.toc), args.refresh]
-    if args.retire and (args.toc or args.refresh or not args.slugs):
+    modes = [bool(args.slugs), bool(args.toc), args.refresh, bool(args.switch)]
+    if args.retire and (args.toc or args.refresh or args.switch or not args.slugs):
         parser.error("--retire takes the SLUGs to retire, and neither --toc nor --refresh")
     if sum(modes) != 1:
-        parser.error("choose exactly one of: SLUG..., --toc SERIES, --refresh")
+        parser.error("choose exactly one of: SLUG..., --toc SERIES, --refresh, --switch SERIES")
 
     order, consumers = load_manifest()
+    marks = load_marks()
     excluded = set(args.exclude)
     unknown = [s for s in args.exclude if s not in order]
     if unknown:
@@ -1549,8 +2013,32 @@ def main(argv=None):
             + "\nvalid keys: "
             + ", ".join(order)
         )
+    cut = [s for s in args.exclude if s in marks]
+    if cut:
+        parser.error(
+            f"--exclude names {', '.join(cut)}, cut over (`{CUTOVER_FIELD}:` in sync/manifest.yml): "
+            "no run considers a cut-over series, so there is nothing to exclude."
+        )
+    if args.switch:
+        if args.switch not in order:
+            parser.error(f"unknown series '{args.switch}' (valid: {', '.join(order)})")
+        if args.switch in excluded:
+            parser.error(f"--switch {args.switch} cannot also exclude {args.switch}.")
+        if args.switch not in consumers:
+            sys.stderr.write(
+                f"error: {args.switch} owns lectures (it is not `class: consumer` in sync/manifest.yml), and "
+                "the switch for a series that owns lectures lands in a later release of this tool (the third "
+                "pull request of QuantEcon/project-monorepo#104). Nothing was written.\n"
+            )
+            return 1
 
-    considered = [s for s in order if s not in excluded]
+    # The series this run reads. A cut-over (marked) series is not one of
+    # them, and it is not an EXCLUDED one either: ``live`` is the manifest
+    # less the marked series, so the paths that carry forward what an
+    # excluded series holds (``left_out``, a copy this run leaves out, the
+    # canonical map's unchecked series) never apply to it.
+    live = [s for s in order if s not in marks]
+    considered = [s for s in live if s not in excluded]
     eligible = [s for s in considered if s not in consumers]
     if not eligible:
         parser.error(
@@ -1558,13 +2046,20 @@ def main(argv=None):
         )
     if args.toc and args.toc not in order:
         parser.error(f"unknown series '{args.toc}' (valid: {', '.join(order)})")
+    if args.toc and args.toc in marks:
+        parser.error(
+            f"series '{args.toc}' is cut over (`{CUTOVER_FIELD}:` in sync/manifest.yml): the pool is its "
+            "source of truth, and its toc is no longer read."
+        )
     if args.toc and args.toc in excluded:
         parser.error(f"series '{args.toc}' is excluded from consideration.")
     canonical_map = load_canonical_map(order, consumers)
 
     # Dedup hashes across every considered series, so all their mirrors must
     # exist — a missing mirror would silently change canonical decisions.
-    missing = [s for s in considered if not mirror_lectures(s).is_dir()]
+    # The switch also reads the series it switches, on a re-run too.
+    read = considered + ([args.switch] if args.switch and args.switch not in considered else [])
+    missing = [s for s in read if not mirror_lectures(s).is_dir()]
     if missing:
         sys.stderr.write(
             "error: mirror missing for: "
@@ -1574,7 +2069,7 @@ def main(argv=None):
             + "` first (dedup must see every non-excluded series).\n"
         )
         return 1
-    for slug in map_slugs_held_nowhere(canonical_map, order, consumers):
+    for slug in map_slugs_held_nowhere(canonical_map, live, consumers):
         print(
             f"[{slug}] WARN: {CANONICAL_MAP_PATH.name} names {slug}, but no "
             f"canonical-eligible series mirror holds {slug}.md — a typo, or a "
@@ -1582,15 +2077,47 @@ def main(argv=None):
         )
 
     state = load_state()
-    for s in considered:
+    for s in read:
         if not ((state.get(s) or {}).get("sha") or ""):
             sys.stderr.write(
                 f"error: no pinned SHA for '{s}' in {STATE_PATH.name} — "
                 "promotion records pins; run `tools/sync --update` first.\n"
             )
             return 1
+    # Each mirror must be the one its pin names: a refresh on a mirror behind
+    # its pin would stamp the new pin on the old text.
+    lagging = mirror_pin_problems(read, state)
+    if lagging:
+        for _, why in lagging:
+            sys.stderr.write(f"error: {why}.\n")
+        again = (
+            "`tools/promote --refresh` again (CI adds `--exclude $PROMOTE_EXCLUDE`, from "
+            ".github/workflows/drift-check.yml)" if args.refresh else "this command again"
+        )
+        sys.stderr.write(
+            f"       Run `tools/sync {' '.join(s for s, _ in lagging)}`, then {again}: nothing is "
+            "promoted from a mirror that is not at its pin.\n"
+        )
+        return 1
 
     ledger_lectures, ledger_assets = load_ledger()
+
+    # The records must agree with the marks before anything is planned. The
+    # switch is what brings a series' records into step, so problems with
+    # the series it switches are its own to settle.
+    toc_state = load_yaml(TOC_STATE_PATH) or {}
+    problems = [p for p in mark_problems(marks, ledger_lectures, ledger_assets, toc_state, canonical_map) if p[0] != args.switch]
+    if problems:
+        sys.stderr.write("error: the records disagree with the cut-over marks in sync/manifest.yml:\n")
+        for _, subject, problem in problems:
+            sys.stderr.write(f"       {subject} {problem}\n")
+        for series in dict.fromkeys(p[0] for p in problems):
+            sys.stderr.write(f"       For {series}, {mark_remedy(series, marks)}.\n")
+        sys.stderr.write("       Nothing was written.\n")
+        return 1
+
+    if args.switch:
+        return switch(args.switch, marks, state, ledger_lectures, ledger_assets, toc_state, args.dry_run)
 
     # ------------------------------------------------------------------ #
     # Target selection                                                    #
@@ -1601,7 +2128,7 @@ def main(argv=None):
     if args.retire:
         slugs, refusals = [], []
         for slug in dict.fromkeys(slug_of(s) for s in args.slugs):
-            why = retire_refusal(slug, ledger_lectures, order, considered, consumers)
+            why = retire_refusal(slug, ledger_lectures, order, considered, consumers, marks)
             if why:
                 refusals.append((slug, why))
                 continue
@@ -1652,7 +2179,7 @@ def main(argv=None):
                 try:
                     version = asset_version(
                         dest, copies, record, state,
-                        [x for x in order if x not in considered], set(copies) - plain,
+                        [x for x in live if x not in considered], set(copies) - plain,
                     )
                 except PromoteError:
                     continue  # refused, with its reason, when a user is planned
@@ -1695,9 +2222,9 @@ def main(argv=None):
                 or holds(args.toc, slug)
             ):
                 continue
-            holders = [s for s in order if s != args.toc and holds(s, slug)]
+            holders = [s for s in live if s != args.toc and holds(s, slug)]
             unseen = [
-                s for s in order
+                s for s in live
                 if s not in considered and not mirror_lectures(s).is_dir()
             ]
             if holders or unseen:
@@ -1779,7 +2306,7 @@ def main(argv=None):
     # are recorded and never abort the rest of the batch).                #
     # ------------------------------------------------------------------ #
     consumer_series = consumers  # the loop below reuses the name `consumers`
-    not_considered = [s for s in order if s not in considered]
+    not_considered = [s for s in live if s not in considered]  # excluded, never cut over
     texts = {}
 
     def prepare(plan):
@@ -1788,7 +2315,7 @@ def main(argv=None):
         try:
             text = resolve_sources(
                 plan, considered, consumer_series, canonical_map,
-                ledger_lectures.get(f"lectures/{plan.slug}.md"), order,
+                ledger_lectures.get(f"lectures/{plan.slug}.md"), live,
             )
             collect_refs(plan, text)
             plan.own_refs = list(plan.refs)
