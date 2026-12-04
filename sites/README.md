@@ -13,6 +13,7 @@ A setting the site must change, not add, is an addition too: the series' line st
 | `_config.yml` | The series' `_config.yml`, verbatim, plus the additions below |
 | `_toc.yml` | The series' `_toc.yml`, verbatim (dp: one addition, below) |
 | `site.yml` | The fields the build workflow reads (below) |
+| `compare-expected.yml` | Optional, dp's today: the site's own expected differences for [`tools/site-compare`](../tools/site-compare), beside the shared `sites/compare-expected.yml`. A monorepo file with no copy in the series, so the drift check's sites check never compares it |
 | `<name>.md` | The site's own pages, verbatim from the series: `intro`, `status`, and whichever of `troubleshooting`, `zreferences`, `about` and jax's `about_jax` the series has. They are not pool lectures (`tools/promote`'s `SITE_PAGES`) |
 | `_static/` | The site's own files, verbatim from the series: the branding its `_config.yml` names (`logo`, `html_favicon`, `dark_logo`), and the files its pages use (`troubleshooting.md`'s `_static/lecture_specific/troubleshooting/launch.png`). Branding never enters the pool |
 
