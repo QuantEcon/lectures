@@ -548,6 +548,21 @@ def test_cutover_pin_finding(make_repo):
     assert res.returncode == 0, res.stdout + res.stderr
 
 
+def test_drift_check_refuses_a_mirror_with_no_pin_on_either_side(make_repo):
+    # A mirror that records no pin, for a series with no pin in
+    # sync/state.yml: two missing pins are two problems, not one pin.
+    repo = make_repo(["intro"])
+    repo.lecture("intro", "lake", lecture_text("Lake"))
+    assert repo.promote("lake").returncode == 0
+    (repo.root / "mirror" / "intro" / ".pin").unlink()
+    (repo.root / "sync" / "state.yml").write_text("{}\n", encoding="utf-8")
+
+    res = repo.drift_check()
+
+    assert res.returncode == 2
+    assert "sync/state.yml has no pin for intro (`tools/sync --update intro` pins it)" in res.stderr
+
+
 def test_accept_toc_refuses_a_marked_series(make_repo):
     repo = consumer_repo(make_repo)
     assert repo.promote("--switch", "dp").returncode == 0

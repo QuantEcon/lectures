@@ -1683,7 +1683,9 @@ def mark_remedy(series, marks) -> str:
 def mirror_pin_problems(series_list, state):
     """``(series, why)`` for each mirror not at its pin: ``mirror/<key>/.pin``
     (``tools/sync`` writes it after a checkout succeeds) must equal the pin in
-    sync/state.yml, or promotion would stamp a new pin on old text."""
+    sync/state.yml, or promotion would stamp a new pin on old text. A mirror
+    that records no pin, and a series with no pin in sync/state.yml, are
+    each a problem of their own: two missing pins are not one pin."""
     found = []
     for series in series_list:
         try:
@@ -1691,12 +1693,12 @@ def mirror_pin_problems(series_list, state):
         except OSError:
             at = ""
         pin = ((state.get(series) or {}).get("sha") or "").strip()
-        if at != pin:
-            found.append((
-                series,
-                f"mirror/{series} is at {at[:7]}, its pin is {pin[:7]}" if at
-                else f"mirror/{series} records no pin (mirror/{series}/{MIRROR_PIN} is missing), its pin is {pin[:7]}",
-            ))
+        if not pin:
+            found.append((series, f"sync/state.yml has no pin for {series} (`tools/sync --update {series}` pins it)"))
+        elif not at:
+            found.append((series, f"mirror/{series} records no pin (mirror/{series}/{MIRROR_PIN} is missing), its pin is {pin[:7]}"))
+        elif at != pin:
+            found.append((series, f"mirror/{series} is at {at[:7]}, its pin is {pin[:7]}"))
     return found
 
 

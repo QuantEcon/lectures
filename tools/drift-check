@@ -971,14 +971,19 @@ def check_marks(marks, state, ledger_lectures, ledger_assets, toc_state, finding
 
 
 def mirror_pin_problems(series_list, state):
-    """The mirrors not at their pins, as ``(series, why)``."""
+    """The mirrors not at their pins, as ``(series, why)``. A mirror that
+    records no pin, and a series with no pin in sync/state.yml, are each a
+    problem of their own: two missing pins are not one pin."""
     found = []
     for series in series_list:
         at = (read_bytes(MIRROR_DIR / series / MIRROR_PIN) or b"").decode("utf-8", "replace").strip()
         pin = (((state or {}).get(series) or {}).get("sha") or "").strip()
-        if at != pin:
-            found.append((series, f"mirror/{series} is at {at[:7]}, its pin is {pin[:7]}" if at
-                           else f"mirror/{series} records no pin ({MIRROR_PIN} is missing), its pin is {pin[:7]}"))
+        if not pin:
+            found.append((series, f"sync/state.yml has no pin for {series} (`tools/sync --update {series}` pins it)"))
+        elif not at:
+            found.append((series, f"mirror/{series} records no pin ({MIRROR_PIN} is missing), its pin is {pin[:7]}"))
+        elif at != pin:
+            found.append((series, f"mirror/{series} is at {at[:7]}, its pin is {pin[:7]}"))
     return found
 
 
