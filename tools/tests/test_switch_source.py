@@ -15,6 +15,7 @@ mirror at its pin, is promote's own check. A re-run after the pin moved
 accepts the pin only if no switched lecture's text changed since, or with
 ``--accept-pin``, and says what it did not compare."""
 
+import copy
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -44,11 +45,14 @@ REFRESH_NOTE = (
 
 PIN_NOTE = (
     "       The pin: run `tools/promote --refresh` (CI adds `--exclude $PROMOTE_EXCLUDE`, from "
-    ".github/workflows/drift-check.yml) locally first, then `tools/promote --switch programming` again. If it changes "
-    "nothing under lectures/ (`git status -- lectures/` is empty), it wrote only `promoted_at` pins, which the switch "
-    "removes, so the cutover pull request is the same; if it changes a file there, that is a change the pool had not "
-    "taken: land it by its own pull request first, as the nightly refresh's would be, then switch again on that "
-    "main.\n"
+    ".github/workflows/drift-check.yml) locally first, then `tools/promote --switch programming` again. If `git status "
+    "-- lectures/` is then empty, the pool is as it was, and the refresh changed only sync/ledger.yml, bringing its "
+    "records up to today's pins: `promoted_at` pins, and the record of any copy that caught up (the drift-check's "
+    "`asset-caught-up` or `converged`). The switch removes programming's; another series' that lagged too stay, so "
+    "the cutover pull request's sync/ledger.yml can carry those lines beside the switch's own: they are true, and "
+    "change nothing in the pool. If it changed a file under lectures/, that is a change the pool had not taken "
+    "(programming's, or another series' whose refresh is pending): land it by its own pull request first, as the "
+    "nightly refresh's would be, then switch again on that main.\n"
 )
 
 
@@ -417,9 +421,10 @@ def test_a_pin_move_that_changes_no_lecture_needs_a_local_refresh(make_repo):
     # A checklist commit after the series' last release moves its pin and
     # changes no lecture: the drift-check finds nothing, so no refresh runs,
     # and the entries' promoted_at pins lag. The design's rule refuses each;
-    # the local refresh writes only promoted_at pins, which the switch then
-    # removes, so the cutover's diff is the one it would have been had the
-    # pool been taken at the new pin.
+    # with no other series' pin lagging, the local refresh writes only
+    # programming's promoted_at pins, which the switch then removes, so the
+    # cutover's diff is the one it would have been had the pool been taken
+    # at the new pin (another series' lagging pin: the next test).
     repo = promoted(estate(make_repo))
     old = repo.pin("programming")
     repo.move_pin("programming")
@@ -457,6 +462,63 @@ def test_a_pin_move_that_changes_no_lecture_needs_a_local_refresh(make_repo):
     assert (repo.root / "sync" / "manifest.yml").read_bytes() == (taken.root / "sync" / "manifest.yml").read_bytes()
     toc = [yaml.safe_load((r.root / "sync" / "toc.yml").read_text(encoding="utf-8")) for r in (repo, taken)]
     assert {k: v["sha"] for k, v in toc[0].items()} == {k: v["sha"] for k, v in toc[1].items()}
+
+
+def test_the_local_refresh_brings_other_series_lagging_pins_up_to_date_too(make_repo):
+    # Review P1: the local refresh is estate-wide. With intermediate's and
+    # jax's pins moved too, nothing changed (the drift-check is clean), it
+    # brings their pins up to date as well: on their own lectures, and on
+    # their rows of programming's (pandas_panel's intermediate, autodiff's
+    # jax). The switch removes programming's pins, not theirs. So the
+    # cutover's sync/ledger.yml differs from what the content check alone
+    # gives (the same estate with only programming's pins up to date, which
+    # the switch removes) by exactly those pins: every other file under
+    # sync/ and lectures/ is byte-identical, and so is what the switch says.
+    repo = promoted(estate(make_repo))
+    old = {s: repo.pin(s) for s in ("intermediate", "jax")}
+    for series in ("programming", "intermediate", "jax"):
+        repo.move_pin(series)
+    pin = repo.pin("programming")
+    assert repo.drift_check().returncode == 0
+    content = copy.copy(repo)  # the content check alone, from the same bytes
+    content.root = repo.root.parent / "content-check"
+    shutil.copytree(repo.root, content.root)
+
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1 and res.stderr.endswith(PIN_NOTE)
+    before = files(repo)
+    assert repo.promote("--refresh").returncode == 0
+    after = files(repo)
+    assert sorted(k for k in after if after[k] != before.get(k)) == ["sync/ledger.yml"]  # lectures/ unchanged
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+
+    ledger = content.ledger()
+    for entry in ledger.values():
+        if "programming" in (entry.get("promoted_at") or {}):
+            entry["promoted_at"]["programming"] = pin
+    content.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    alone = content.promote("--switch", "programming")
+    assert alone.returncode == 0, alone.stderr
+    assert alone.stdout == res.stdout
+
+    ours, theirs = files(repo), files(content)
+    assert sorted(k for k in set(ours) | set(theirs) if ours.get(k) != theirs.get(k)) == ["sync/ledger.yml"]
+    moved = []
+    ours, theirs = repo.ledger(), content.ledger()
+    for key in sorted(set(ours) | set(theirs)):
+        a, b = ours.get(key) or {}, theirs.get(key) or {}
+        for series in sorted(set(a.get("promoted_at") or {}) | set(b.get("promoted_at") or {})):
+            if (a.get("promoted_at") or {}).get(series) != (b.get("promoted_at") or {}).get(series):
+                moved.append((key, series, b["promoted_at"][series], a["promoted_at"][series]))
+        assert {k: v for k, v in a.items() if k != "promoted_at"} == {k: v for k, v in b.items() if k != "promoted_at"}
+    assert moved == [
+        ("lectures/autodiff.md", "jax", old["jax"], repo.pin("jax")),
+        ("lectures/kesten.md", "jax", old["jax"], repo.pin("jax")),
+        ("lectures/mccall_model.md", "intermediate", old["intermediate"], repo.pin("intermediate")),
+        ("lectures/pandas_panel.md", "intermediate", old["intermediate"], repo.pin("intermediate")),
+    ]
+    assert repo.drift_check().returncode == 0
 
 
 def pool_files_of(snapshot):
