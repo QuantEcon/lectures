@@ -45,14 +45,18 @@ REFRESH_NOTE = (
 
 PIN_NOTE = (
     "       The pin: run `tools/promote --refresh` (CI adds `--exclude $PROMOTE_EXCLUDE`, from "
-    ".github/workflows/drift-check.yml) locally first, then `tools/promote --switch programming` again. If `git status "
-    "-- lectures/` is then empty, the pool is as it was, and the refresh changed only sync/ledger.yml, bringing its "
+    ".github/workflows/drift-check.yml) locally first, then `tools/promote --switch programming` again. If `git diff "
+    "origin/main -- lectures/` is then empty, the pool is as it was, and the refresh changed only sync/ledger.yml, bringing its "
     "records up to today's pins: `promoted_at` pins, and the record of any copy that caught up (the drift-check's "
-    "`asset-caught-up` or `converged`). The switch removes programming's; another series' that lagged too stay, so "
+    "`asset-caught-up` or `converged`), and it dropped the row of a copy another series removed upstream "
+    "(`source-removed`). The switch removes programming's; another series' that lagged too stay, so "
     "the cutover pull request's sync/ledger.yml can carry those lines beside the switch's own: they are true, and "
     "change nothing in the pool. If it changed a file under lectures/, that is a change the pool had not taken "
     "(programming's, or another series' whose refresh is pending): land it by its own pull request first, as the "
-    "nightly refresh's would be, then switch again on that main.\n"
+    "nightly refresh's would be, then switch again on that main. If the refresh itself refuses, on a lecture whose "
+    "copies differ across series (the drift-check's `diverged`), the pin cannot be met until that is reconciled in "
+    "the other series' repository, since the switch refuses a sync/canonical.yml line naming programming: the cutover "
+    "waits for it.\n"
 )
 
 
