@@ -4,6 +4,10 @@
 its toc, whose canonical copy is gone and whose name no series holds;
 ``--retire SLUG`` retires by name; ``--refresh`` never retires."""
 
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+
 from conftest import lecture_text
 
 
@@ -314,3 +318,26 @@ def test_retire_refuses_a_lecture_another_source_series_still_publishes(make_rep
 
     assert repo.promote("lqcontrol").returncode == 0
     assert repo.entry("lqcontrol")["canonical"] == "advanced"
+
+
+def test_a_pool_lecture_is_never_retired_on_listings_nobody_read():
+    # retire_refusal fails closed: a pool lecture is retired once no site's
+    # toc lists it, which only the listings it is given can show.
+    loader = importlib.machinery.SourceFileLoader(
+        "promote_retire", str(Path(__file__).resolve().parent.parent / "promote")
+    )
+    spec = importlib.util.spec_from_loader("promote_retire", loader)
+    promote = importlib.util.module_from_spec(spec)
+    loader.exec_module(promote)
+    ledger = {"lectures/mccall.md": {"canonical": "pool", "switched_at": {"series": "intermediate", "date": "2026-12-10"}}}
+    args = ("mccall", ledger, ["intro"], ["intro"], set())
+
+    assert promote.retire_refusal(*args) == (
+        "it is canonical in the pool (switched from intermediate on 2026-12-10), and the sites' tocs that may still "
+        "list it were not read"
+    )
+    assert promote.retire_refusal(*args, sites={}) is None
+    assert promote.retire_refusal(*args, sites={"intro": {"lake"}}) is None
+    assert "sites/intermediate/_toc.yml still lists it" in promote.retire_refusal(
+        *args, sites={"intermediate": {"mccall"}}
+    )

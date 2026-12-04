@@ -1509,14 +1509,17 @@ def retire_refusal(slug, ledger_lectures, order, considered, consumers, marks=()
     series is not in the manifest at all names a series no longer synced. A
     lecture the pool owns (``canonical: pool``, its series cut over, or
     written in the pool since) is published by the sites whose toc lists it
-    (``sites``: ``{key: {slugs}}``), so it is retired once none does.
+    (``sites``: ``{key: {slugs}}``), so it is retired once none does; without
+    ``sites`` it is refused, since no listing was read to show that none does.
     """
     entry = ledger_lectures.get(f"lectures/{slug}.md")
     if entry is None:
         return f"lectures/{slug}.md is not in the ledger"
     canonical = entry.get("canonical")
     if canonical == POOL:
-        listing = [f"sites/{key}/_toc.yml" for key, slugs in sorted((sites or {}).items()) if slug in slugs]
+        if sites is None:
+            return f"it is {in_the_pool(entry)}, and the sites' tocs that may still list it were not read"
+        listing = [f"sites/{key}/_toc.yml" for key, slugs in sorted(sites.items()) if slug in slugs]
         if listing:
             return (
                 f"it is {in_the_pool(entry)}, and {', '.join(listing)} still "
