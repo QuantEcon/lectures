@@ -1843,6 +1843,34 @@ def with_mark(text: str, series: str, mark) -> str:
     return new_text
 
 
+def mistyped_mark(series, mark, pin, held, removes, restore) -> str:
+    """The refusal of a mark that names neither the series' pin nor its
+    accepted pin while the series' records are still there (``held``, which
+    the switch ``removes``): most likely written by hand with a typo, which a
+    re-run would make the page-history boundary for good. ``restore`` ends
+    the third remedy, for a mark that is right and whose records a pull
+    request from before the cutover brought back."""
+    return (
+        f"error: {series}'s `{CUTOVER_FIELD}:` mark in sync/manifest.yml names pin {mark['pin']}"
+        + (f" (accepted {mark['accepted']['pin']})" if mark.get("accepted") else "")
+        + f", but {series}'s pin in sync/state.yml is {pin}, and {series}'s records are still there "
+        f"({' and '.join(held)}), which the switch {removes} before it writes a mark: most likely the mark was "
+        "written by hand and the switch has not run for it, and then it should name the pin the series is at. "
+        "A mistyped pin would be made permanent, so nothing was written.\n"
+        f"       If the mark's pin is mistyped, correct the line to `pin: {pin}`. If it names the commit "
+        f"{series} is to cut over at, take the line out, bring {series}'s pin there (`tools/sync --update "
+        f"{series}` pins its branch's head; `tools/sync` never re-pins a marked series), then run `tools/sync "
+        f"{series}` and `tools/promote --switch {series}`, which writes the mark itself.\n"
+        "       If instead this mark has been on main since its switch and only the records came back (a pull "
+        "request from before the cutover, merged after it), the mark is right and neither of those applies, "
+        "since each would move the page-history boundary. Check that first, because for a mistyped mark what "
+        f"follows would make the typo the boundary for good: `tools/sync --boundary {series}` prints the commit "
+        "that added the mark, which must be one already on main (if it finds none, or names a commit of the "
+        "change in hand, the mark is new, and the cases above apply), and `git log -p -- sync/ledger.yml "
+        "sync/toc.yml` shows the records the switch removed and their return. " + restore
+    )
+
+
 def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_run) -> int:
     """``--switch SERIES`` for a consumer series: the mark, the rows, the
     pins and the toc watch, and no lecture. Returns the exit status.
@@ -1924,30 +1952,15 @@ def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_
             held.append(f"{rows} superseded {'copy' if rows == 1 else 'copies'} and {pins} {'pin' if pins == 1 else 'pins'} in sync/ledger.yml")
         if watched:
             held.append("its toc watch in sync/toc.yml")
-        sys.stderr.write(
-            f"error: {series}'s `{CUTOVER_FIELD}:` mark in sync/manifest.yml names pin {mark['pin']}"
-            + (f" (accepted {mark['accepted']['pin']})" if mark.get("accepted") else "")
-            + f", but {series}'s pin in sync/state.yml is {pin}, and {series}'s records are still there "
-            f"({' and '.join(held)}), which the switch removes before it writes a mark: most likely the mark was "
-            "written by hand and the switch has not run for it, and then it should name the pin the series is at. "
-            "A mistyped pin would be made permanent, so nothing was written.\n"
-            f"       If the mark's pin is mistyped, correct the line to `pin: {pin}`. If it names the commit "
-            f"{series} is to cut over at, take the line out, bring {series}'s pin there (`tools/sync --update "
-            f"{series}` pins its branch's head; `tools/sync` never re-pins a marked series), then run `tools/sync "
-            f"{series}` and `tools/promote --switch {series}`, which writes the mark itself.\n"
-            "       If instead this mark has been on main since its switch and only the records came back (a pull "
-            "request from before the cutover, merged after it), the mark is right and neither of those applies, "
-            "since each would move the page-history boundary. Check that first, because for a mistyped mark what "
-            f"follows would make the typo the boundary for good: `tools/sync --boundary {series}` prints the commit "
-            "that added the mark, which must be one already on main (if it finds none, or names a commit of the "
-            "change in hand, the mark is new, and the cases above apply), and `git log -p -- sync/ledger.yml "
-            "sync/toc.yml` shows the records the switch removed and their return. Then remove the restored records "
+        sys.stderr.write(mistyped_mark(
+            series, mark, pin, held, "removes",
+            "Then remove the restored records "
             f"by hand: `tools/drift-check` lists each as a `cutover-record` violation ({series}'s `superseded` "
             f"entries, its `promoted_at` pins and its watch in sync/toc.yml). Do not check out sync/ledger.yml from "
             "the cutover commit, which would also undo every ledger change since, the stale pull request's own among them. Then run "
             f"`tools/promote --switch {series}` again, which records {pin} as `accepted` and leaves the mark's pin, "
-            "the boundary, alone.\n"
-        )
+            "the boundary, alone.\n",
+        ))
         return 1
     if mark is None:
         new_mark = {"date": today, "pin": pin}
@@ -2228,18 +2241,24 @@ def same_as_pool(series: str, slug: str, entry) -> bool:
     if switched.get("digest") and hashlib.sha256(data).hexdigest() == switched["digest"]:
         return True
     try:
-        text = data.decode("utf-8")
+        text = replay_rewrites(data.decode("utf-8"), entry.get("rewrites"))
         pool = read_text_exact(POOL_DIR / f"{slug}.md")
     except (OSError, UnicodeDecodeError):
         return False
-    for r in entry.get("rewrites") or []:
-        if isinstance(r, dict) and isinstance(r.get("from"), str) and isinstance(r.get("to"), str):
-            text = text.replace(r["from"], r["to"])
     if text == pool:
         return True
     if switched.get("pool") and hashlib.sha256(text.encode("utf-8")).hexdigest() == switched["pool"]:
         return True
     return normalised_text(series, slug) == pool
+
+
+def replay_rewrites(text: str, rewrites) -> str:
+    """A ledger entry's ``rewrites`` replayed as promote applied them: each
+    pair one non-rescanning ``str.replace`` pass, in order (LEDGER_HEADER)."""
+    for r in rewrites or []:
+        if isinstance(r, dict) and isinstance(r.get("from"), str) and isinstance(r.get("to"), str):
+            text = text.replace(r["from"], r["to"])
+    return text
 
 
 # --------------------------------------------------------------------------- #
