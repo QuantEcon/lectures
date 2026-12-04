@@ -1,0 +1,28 @@
+# The differences intro's comparison expects beyond the shared list
+# (sites/compare-expected.yml; tools/site-compare,
+# QuantEcon/project-monorepo#26). Each entry gives its reason; a list
+# changes only by a reviewed pull request (the owner, 2026-12-03). No build
+# reads it (tools/affected-sites).
+#
+# Calibrated on 2026-12-04 against intro's own build of its main at its pin
+# 5c6c77f (QuantEcon/lecture-python-intro cache.yml run 46344552097) and
+# its release publish-2026oct09, compared with the monorepo's build of intro
+# at QuantEcon/lectures 7db0fd8 (shadow.yml run 47298928898).
+
+- reason: >-
+    long_run_growth saves its first figure in a code cell to the file its
+    {figure} directive shows. The promote tool moved that file to the
+    pool's layout and rewrote the path with it, in the code as in the
+    directive (sync/ledger.yml's rewrites for the lecture:
+    ./_static/lecture_specific/long_run_growth/tooze_ch1_graph.png to
+    _static/long_run_growth/tooze_ch1_graph.png), so the savefig line names
+    the pool's folder, on the page, in the notebook and in the PDF. The
+    shared list's layout entry covers links and notebooks but not code, and
+    the path also loses its leading ./, which it does not set aside. Only
+    that folder is set aside here: the line must still be there and name
+    the same file.
+  checks: [code, notebooks, pdf]
+  pages: [long_run_growth.html, _notebooks/long_run_growth.ipynb, "_pdf/*#long_run_growth"]
+  # On the page and in the notebook the path as written (the notebook's
+  # already less _static/ by the shared entry); in the PDF, its letters.
+  normalise: '(?:\./)?(?:_static/(?:lecture_specific/)?|~)(?=long_run_growth/tooze_ch1_graph\.png)|static(?:lecturespecific)?(?=longrungrowthtoozechgraphpng)'

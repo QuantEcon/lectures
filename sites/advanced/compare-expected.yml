@@ -1,0 +1,79 @@
+# The differences advanced's comparison expects beyond the shared list
+# (sites/compare-expected.yml; tools/site-compare,
+# QuantEcon/project-monorepo#26). Each entry gives its reason; a list
+# changes only by a reviewed pull request (the owner, 2026-12-03). No build
+# reads it (tools/affected-sites).
+#
+# Calibrated on 2026-12-04 against advanced's own build of its main at
+# 30be555 (QuantEcon/lecture-python-advanced.myst cache.yml run
+# 46345417177; its lectures as at the pin 7b914d9) and its release
+# publish-2026nov22, compared with the monorepo's build of advanced at
+# QuantEcon/lectures 7db0fd8 (shadow.yml run 47298933116).
+
+- reason: >-
+    chang_credible's one stderr output in advanced's own build is
+    polytope's notice that it failed to import cvxopt.glpk and will use
+    scipy.optimize.linprog: the series' environment.yml has no cvxopt. The
+    site builds in the base environment, which installs cvxopt
+    (_base/update/environment.yml; cvxopt 1.3.3 in the shadow build's
+    pip-freeze.txt), so polytope prints nothing there and solves its linear
+    programmes with GLPK instead (its outputs are only reported), and the
+    page has one output block fewer. dp's list has the same entry for its
+    copy of the lecture. Only that output lost is expected; a new warning
+    still blocks.
+  checks: [warnings, structure]
+  pages: [chang_credible.html]
+  lines: '^(?:output stderr: 1 -> 0|cell_output: 6 -> 5)$'
+
+- reason: >-
+    arma and stationary_densities link a PDF of their own with a raw HTML
+    anchor, at its root-absolute address in the series
+    (/_static/lecture_specific/<slug>/). The promote tool moved each file to
+    the pool's layout and rewrote the link with it, relative, as
+    _static/<slug>/ (sync/ledger.yml's rewrites for the two lectures), so
+    the monorepo's link has no leading slash besides the folder the shared
+    list sets aside. Both pages sit at the site's root, so the link reaches
+    the same file, byte for byte in the shadow run of 2026-12-04, and the
+    targets check still blocks one the candidate's build cannot resolve.
+    Only the slash and the folder are set aside: the file name must still
+    match.
+  checks: [launch-links]
+  pages: [arma.html, stationary_densities.html]
+  # After the shared entry the series' link reads /~<slug>/…; written to
+  # match the full path as well, whichever entry runs first.
+  normalise: '^/?(?:~|_static/(?:lecture_specific/)?)(?=(?:arma/time_series_book|stationary_densities/ECTA6180)\.pdf$)'
+
+- reason: >-
+    entropy's four figures sit beside the lecture in the series, named by
+    file name alone (MyGraph5.png). The promote tool moved them to the
+    pool's layout, _static/entropy/ (sync/ledger.yml's rewrites for the
+    lecture), and the notebook builder writes a figure under _static/ as
+    the site's address (tojupyter_image_urlpath). So the monorepo's
+    notebook names each figure at
+    https://python-advanced.quantecon.org/_static/entropy/<file>, which its
+    build has and the targets check confirms, where the series' names it
+    by file name alone, which resolves to a _notebooks/<file> no build has.
+    Only the address before the file name is set aside: the file name must
+    still match.
+  checks: [notebooks]
+  pages: [_notebooks/entropy.ipynb]
+  # Before each figure's file name, at the start of its alt text or its
+  # link: the site's address and folder in the monorepo's notebook (its
+  # _static/ already ~ by the shared entry), nothing in the series'.
+  normalise: '(?<=[(\[])(?:https://python-advanced\.quantecon\.org/(?:~|_static/)entropy/)?(?=(?:MyGraph5\.png|entropy_glogg\.png|entropy_1_over_15\.jpg|entropy_1_over_95\.png)[)\]])'
+
+- reason: >-
+    arma prints the same three ComplexWarnings ("Casting complex values to
+    real discards the imaginary part") in both builds' HTML, on
+    stderr, where the warnings check finds no difference. In the PDF each
+    line starts with the environment's path, longer in the series'
+    (/home/runner/miniconda3/…) than in the monorepo's container
+    (/opt/conda/…), so the PDF breaks them at different words: the series'
+    leaves "imaginary part" on a line of its own, the monorepo's leaves
+    "part". The PDF check sets aside a line found in the lecture's outputs,
+    but not one of under eight letters, nor one its prose also has, as
+    arma's does ("the imaginary part" of a complex number). Only those
+    fragments are expected; the rest of the section still blocks.
+  checks: [pdf]
+  pages: ["_pdf/*#arma"]
+  lines: '^(?:(?:imaginarypart)+|part)$'

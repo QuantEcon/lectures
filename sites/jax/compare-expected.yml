@@ -1,0 +1,28 @@
+# The differences jax's comparison expects beyond the shared list
+# (sites/compare-expected.yml; tools/site-compare,
+# QuantEcon/project-monorepo#26). Each entry gives its reason; a list
+# changes only by a reviewed pull request (the owner, 2026-12-03). No build
+# reads it (tools/affected-sites).
+#
+# Calibrated on 2026-12-04 against jax's own build of its main at its pin
+# 3431f12 (QuantEcon/lecture-jax cache.yml run 46345619730) and its release
+# publish-2026nov11, compared with the monorepo's build of jax at
+# QuantEcon/lectures 7db0fd8 (shadow.yml run 47298937733).
+
+- reason: >-
+    schelling_python's five city maps sit in a folder of their own in the
+    series, _static/fig/, rather than _static/lecture_specific/. The
+    promote tool moved them into the lecture's folder,
+    _static/schelling_python/fig/ (sync/ledger.yml's rewrites for the
+    lecture), so the monorepo's notebook names each map there, where the
+    series' names it in _static/fig/; the shared list's layout entry sets
+    aside _static/ but not the lecture's folder under it. The maps are the
+    same files, byte for byte in the shadow run of 2026-12-04, and the
+    targets check still blocks one the candidate's build cannot resolve.
+    Only the lecture's folder is set aside: the file name must still match.
+  checks: [notebooks]
+  pages: [_notebooks/schelling_python.ipynb]
+  # After the shared entry, the series' maps read ~fig/… and the monorepo's
+  # ~schelling_python/fig/…; written to match the full path as well,
+  # whichever entry runs first.
+  normalise: '(?:~|_static/)(?:schelling_python/)?(?=fig/(?:columbus|memphis|washington_dc|houston|miami)\.webp)'
