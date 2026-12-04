@@ -16,9 +16,12 @@ only if no switched lecture's text changed since, or with ``--accept-pin``,
 and says what it did not compare."""
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import shutil
 from datetime import datetime, timezone
 
+import pytest
 import yaml
 
 from conftest import lecture_text
@@ -852,9 +855,79 @@ def test_records_back_beside_switched_lectures_are_refused(make_repo):
     (repo.root / "sync" / "manifest.yml").write_bytes(manifest)  # the mark lost
     res = repo.promote("--switch", "programming")
     assert res.returncode == 1
-    assert ("error: 4 lectures were switched from programming (`switched_at`), but programming has no `cutover:` "
-            "mark in sync/manifest.yml: restore programming's `cutover:` line in sync/manifest.yml (git history has "
-            "it), then run this again") in res.stderr
+    assert res.stderr == INTERRUPTED
+
+
+NO_MARK_REMEDY = (
+    "the switch writes programming's mark last, so a switch interrupted before it leaves these records without one: "
+    "restore sync/ with `git checkout -- sync/` and run `tools/promote --switch programming` again (if this state "
+    "was committed, revert the commit that brought it instead of the checkout)"
+)
+INTERRUPTED = (
+    "error: 4 lectures were switched from programming (`switched_at`), but programming has no `cutover:` mark in "
+    f"sync/manifest.yml: {NO_MARK_REMEDY}. This run writes no mark beside them, since a new mark could move the "
+    "page-history boundary. Nothing was written.\n"
+)
+
+
+def load_promote(repo):
+    """The scratch repository's tools/promote, imported: its paths are that
+    repository's."""
+    loader = importlib.machinery.SourceFileLoader("qe_promote_interrupted", str(repo.root / "tools" / "promote"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_a_switch_interrupted_before_its_mark(make_repo, capsys):
+    # The switch writes the ledger, then the toc, then the mark: once the mark
+    # is there everything else is done. Interrupted before the mark, it leaves
+    # switched records with no mark, which the re-run, the refresh and the
+    # drift-check refuse with one remedy, true for this state: no git history
+    # holds a mark to restore, and `git checkout -- sync/` and the switch again
+    # complete it.
+    repo = promoted(estate(make_repo))
+    before = files(repo)
+    promote = load_promote(repo)
+    real, written = promote.atomic_write, []
+
+    class Interrupted(Exception):
+        pass
+
+    def atomic_write(path, data):
+        if path == promote.MANIFEST_PATH:
+            raise Interrupted
+        written.append(path.relative_to(promote.REPO_ROOT).as_posix())
+        real(path, data)
+
+    promote.atomic_write = atomic_write
+    with pytest.raises(Interrupted):
+        promote.main(["--switch", "programming"])
+    capsys.readouterr()
+
+    assert written == ["sync/ledger.yml", "sync/toc.yml"]  # the mark last
+    half = files(repo)
+    assert half["sync/manifest.yml"] == before["sync/manifest.yml"]
+    assert repo.entry("numba")["canonical"] == "pool"
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr == INTERRUPTED
+    res = repo.promote("--refresh")
+    assert res.returncode == 1 and f"For programming, {NO_MARK_REMEDY}.\n" in res.stderr
+    res = repo.drift_check()
+    assert res.returncode == 2
+    assert ("lectures/numba.md was switched from programming (`switched_at`), which is not marked `cutover:` in "
+            f"sync/manifest.yml: {NO_MARK_REMEDY}") in res.stdout
+    assert files(repo) == half
+
+    # `git checkout -- sync/`, and the switch again.
+    for rel in written:
+        (repo.root / rel).write_bytes(before[rel])
+    assert files(repo) == before
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert repo.drift_check().returncode == 0
 
 
 def test_accept_pin_goes_with_a_re_run(make_repo):

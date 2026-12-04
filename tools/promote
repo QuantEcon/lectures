@@ -1717,10 +1717,18 @@ def mark_problems(marks, ledger_lectures, ledger_assets, toc_state, canonical_ma
 
 
 def mark_remedy(series, marks) -> str:
-    """What brings the records into step with ``series``' mark."""
+    """What brings the records into step with ``series``' mark. A series
+    with no mark is named only by a switched lecture's ``switched_at`` (its
+    other records are allowed until it is marked), and the switch writes the
+    mark last: a switch interrupted before then leaves exactly that, with no
+    mark anywhere in git history to restore."""
     if series in marks:
         return f"run `tools/promote --switch {series}`"
-    return f"restore {series}'s `{CUTOVER_FIELD}:` line in sync/manifest.yml (git history has it)"
+    return (
+        f"the switch writes {series}'s mark last, so a switch interrupted before it leaves these records without "
+        f"one: restore sync/ with `git checkout -- sync/` and run `tools/promote --switch {series}` again (if this "
+        "state was committed, revert the commit that brought it instead of the checkout)"
+    )
 
 
 def mirror_pin_problems(series_list, state):
@@ -2393,8 +2401,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         sys.stderr.write(
             f"error: {plural(len(switched_before), 'lecture')} {'was' if len(switched_before) == 1 else 'were'} "
             f"switched from {series} (`switched_at`), but {series} has no `{CUTOVER_FIELD}:` mark in "
-            f"sync/manifest.yml: {mark_remedy(series, marks)}, then run this again. A new mark would move the "
-            "page-history boundary. Nothing was written.\n"
+            f"sync/manifest.yml: {mark_remedy(series, marks)}. This run writes no mark beside them, since a new "
+            "mark could move the page-history boundary. Nothing was written.\n"
         )
         return 1
     if mark is not None and (owned or rows or pins or files or watched):

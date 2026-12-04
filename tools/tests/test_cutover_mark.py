@@ -294,7 +294,9 @@ def test_promote_refuses_while_mark_and_ledger_disagree(make_repo):
     res = repo.promote("--refresh")
     assert res.returncode == 1
     assert "lectures/lake.md was switched from intro (`switched_at`), which is not marked `cutover:` in sync/manifest.yml" in res.stderr
-    assert "For intro, restore intro's `cutover:` line in sync/manifest.yml (git history has it)." in res.stderr
+    assert ("For intro, the switch writes intro's mark last, so a switch interrupted before it leaves these records "
+            "without one: restore sync/ with `git checkout -- sync/` and run `tools/promote --switch intro` again (if "
+            "this state was committed, revert the commit that brought it instead of the checkout).") in res.stderr
 
 
 def test_toc_retirement_never_asks_a_marked_series(make_repo):
