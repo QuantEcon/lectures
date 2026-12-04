@@ -10,10 +10,10 @@ refuses, writing nothing and listing every reason, unless no canonical-map
 line or interim entry names the series (R2), the pool holds its copies at
 its pin, by content (R3), each shared file has another source at the pool's
 version (R4), it feeds no bibliography (R5), and its toc is the one
-recorded, every lecture it lists in the pool (R6); R1, every mirror at its
-pin, is promote's own check. A re-run after the pin moved accepts the pin
-only if no switched lecture's text changed since, or with ``--accept-pin``,
-and says what it did not compare."""
+recorded, every lecture it lists in the pool as its own (R6); R1, every
+mirror at its pin, is promote's own check. A re-run after the pin moved
+accepts the pin only if no switched lecture's text changed since, or with
+``--accept-pin``, and says what it did not compare."""
 
 import hashlib
 import importlib.machinery
@@ -724,6 +724,31 @@ def test_switch_drops_a_divergent_copy_and_the_interim_mark(make_repo):
     assert "the map entry settles nothing and can be removed" in res.stdout
 
 
+def test_switch_says_a_divergent_copy_had_changed(make_repo):
+    # programming lists its own kesten, which the canonical map settles for
+    # jax: its copy is recorded as divergent, which R6 takes as programming's
+    # own (the switch drops it, listed). A divergent copy that changed since
+    # it was recorded says so, as a watched copy's row does: nothing reports
+    # it once the row is gone.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "kesten", lecture_text("A different Kesten"))
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names", "kesten"])
+    repo.write_canonical_map({"kesten": "jax"})
+    assert repo.promote("--toc", "programming").returncode == 0
+    assert repo.drift_check("--accept-toc", "programming").returncode == 0
+    assert [i["series"] for i in repo.entry("kesten")["divergent"]] == ["programming"]
+    repo.lecture("programming", "kesten", lecture_text("A different Kesten, edited again"))
+    repo.move_pin("programming")
+    assert repo.promote("--refresh").returncode == 0  # the pin rule: programming's lectures at the new pin
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert ("[kesten] programming's own version of kesten is dropped (divergent): it differs from jax's, which the "
+            "pool holds, so where programming's site lists kesten it will publish jax's text; kesten stays canonical "
+            "in jax (programming's copy had changed since it was recorded)\n") in res.stdout
+
+
 def test_switch_refuses_a_bibliography_source(make_repo):
     # R5 (K4): the merged bibliography is still generated from the files of
     # the series sync/bib.yml lists; a home for a cut-over series' own comes
@@ -857,6 +882,127 @@ def test_switch_refuses_a_watched_toc_gone_upstream(make_repo):
     assert files(repo) == before
 
 
+def name_shared(slug, holder):
+    """R6's refusal line for a lecture programming lists whose pool entry is
+    ``holder``'s and records no copy of programming's."""
+    return (
+        f"       [lectures/{slug}.md] is listed in programming's lectures/_toc.yml, and the pool's {slug} is canonical "
+        f"in {holder} with no copy of programming's recorded. Once programming is cut over nothing reads its toc: "
+        f"if programming's {slug} is a different lecture (the drift-check's `name-shared`), it would be lost "
+        f"unseen, and its site would publish {holder}'s {slug} under the name. Reconcile it in programming first, "
+        "as the drift-check's issue says (rename one copy with a redirect, or merge the two into one lecture); "
+        f"then, or now if it is the same lecture, record programming's copy: {TOC_COMMAND}\n"
+    )
+
+
+def test_switch_refuses_a_listed_name_the_pool_holds_as_another_series_lecture(make_repo):
+    # R6 (review D1): in the pool by name is not enough. programming writes
+    # its own lake, a different lecture from intro's (canonical intro in the
+    # pool), and lists it. `--toc programming` refuses it as a same-name
+    # collision; the toc is recorded all the same (re-accepting clears
+    # `toc-changed` and promotes nothing), leaving `name-shared` open. The
+    # switch would close it unseen: programming's lake lost, its site
+    # publishing intro's under the name. Refused, nothing written.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "lake", lecture_text("Programming's own lake, a different lecture"))
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names", "lake"])
+    repo.move_pin("programming")
+    res = repo.promote("--toc", "programming")
+    assert res.returncode == 1 and "[lake] FAILED: lake.md differs across series" in res.stderr
+    assert repo.drift_check("--accept-toc", "programming").returncode == 0
+    drift = repo.drift_check().stdout
+    assert ("[name-shared] lectures/lake.md: programming and intro both publish a lecture named lake, and they are "
+            "different lectures") in drift
+    assert "[toc-" not in drift
+    refusal = "error: programming cannot be switched yet, so nothing was written:\n" + name_shared("lake", "intro")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == refusal
+    assert files(repo) == before
+
+    # Reconciled upstream (the two merged into intro's lecture): the same
+    # lecture under the name, which the drift-check no longer reports, but
+    # programming's copy is not recorded until `--toc` records it, and the
+    # switch takes only what the pool records as programming's.
+    repo.lecture("programming", "lake", lecture_text("Lake", refs=[COMMON]))
+    old = repo.pin("programming")
+    repo.move_pin("programming", 3)
+    assert repo.drift_check().returncode == 0
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        + earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, repo.pin("programming"))
+        + name_shared("lake", "intro") + PIN_NOTE
+    )
+    assert repo.promote("--toc", "programming").returncode == 0
+    assert [i["series"] for i in repo.entry("lake")["sources"]] == ["intro", "programming"]
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert ("[lake] programming's copy of lake is no longer recorded (sources); lake stays canonical in intro\n"
+            in res.stdout)
+    assert repo.entry("lake")["canonical"] == "intro"
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+
+def test_switch_reads_the_toc_of_a_series_it_does_not_watch(make_repo):
+    # R6 for a series with no toc watch (no sync/toc.yml entry): there is no
+    # recorded toc to compare, but each lecture its toc lists is still
+    # checked, so one the pool lacks is refused, and so is a name the pool
+    # holds as another series' lecture.
+    repo = promoted(estate(make_repo))
+    toc_state = repo.root / "sync" / "toc.yml"
+    recorded = yaml.safe_load(toc_state.read_text(encoding="utf-8"))
+    del recorded["programming"]
+    toc_state.write_text(yaml.safe_dump(recorded, sort_keys=False), encoding="utf-8")
+    repo.lecture("programming", "brand_new", lecture_text("Brand new"))
+    repo.lecture("programming", "lake", lecture_text("Programming's own lake, a different lecture"))
+    repo.toc("programming", ["numba", "pandas_panel", "autodiff", "names", "brand_new", "lake"])
+    old = repo.pin("programming")
+    repo.move_pin("programming")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        + earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, repo.pin("programming"))
+        + "       [lectures/brand_new.md] is listed in programming's lectures/_toc.yml and is not in the pool (the "
+        "drift-check's `toc-unpromoted`): once programming is cut over nothing reads its toc, so it would never "
+        f"reach the pool. Promote it first: {TOC_COMMAND}\n"
+        + name_shared("lake", "intro") + PIN_NOTE
+    )
+    assert files(repo) == before
+
+
+def test_a_malformed_entry_is_r3s_alone(make_repo):
+    # An entry canonical in programming that records no copy of programming's
+    # is R3's malformed ledger; R6 takes an entry canonical in the series as
+    # its own, so it does not report the lecture again as another's.
+    repo = promoted(estate(make_repo))
+    ledger = repo.ledger()
+    ledger["lectures/numba.md"]["sources"] = []
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [lectures/numba.md] records no copy of programming's under `sources`: the ledger is malformed; "
+        "restore it from git\n"
+    )
+    assert files(repo) == before
+
+
 # --------------------------------------------------------------------------- #
 # The re-run                                                                  #
 # --------------------------------------------------------------------------- #
@@ -865,8 +1011,8 @@ def not_compared(pin, moved):
     return (
         "programming: only the switched lectures' text was compared. Not compared: their files (figures, data, "
         f"includes), and any lecture programming added since the switch. Read `git diff {pin[:12]} {moved[:12]} -- "
-        "lectures/` in programming's repository and port what the pool needs by pull request; the two-week watch "
-        "(QuantEcon/project-monorepo#82) sees what changes after this pin"
+        "lectures/` in programming's repository and port what the pool needs by pull request; a later change in "
+        "programming is for the two-week watch (QuantEcon/project-monorepo#82) to catch"
     )
 
 
