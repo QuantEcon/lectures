@@ -496,6 +496,12 @@ def test_switch_refuses_a_shared_file_no_other_series_holds_at_the_pools_version
     assert files(repo) == before
 
     # A series this run leaves out is never taken: its copy was not read.
+    stale = assets(repo)[SHARED_GPU]["sources"]
+    assert [(i["series"], sorted(i)) for i in stale] == [
+        ("programming", ["path", "series"]),
+        ("intermediate", ["digest", "path", "series", "stale_since"]),
+        ("jax", ["digest", "path", "series", "stale_since"]),
+    ]
     repo.mirror_file("jax", "_admonition/gpu.md", GPU_V2)
     repo.move_pin("jax")
     res = repo.promote("--switch", "programming", "--exclude", "jax")
@@ -503,6 +509,9 @@ def test_switch_refuses_a_shared_file_no_other_series_holds_at_the_pools_version
     assert "(intermediate's copy is not the pool's version; jax's copy is not read in this run)" in res.stderr
     assert repo.promote("--switch", "programming").returncode == 0
     assert assets(repo)[SHARED_GPU]["canonical"] == "jax"
+    # jax's row was recorded as behind; it holds the pool's version now, so
+    # it is recorded as current, and intermediate's stays as it was.
+    assert assets(repo)[SHARED_GPU]["sources"] == [stale[1], {"series": "jax", "path": "_admonition/gpu.md"}]
 
 
 def test_switch_lists_what_it_leaves_guarded(make_repo):
@@ -795,6 +804,30 @@ def test_pin_moves_between_switch_and_merge(make_repo):
     assert res.returncode == 0, res.stderr
     marks = yaml.safe_load((repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
     assert marks["programming"]["cutover"] == {"date": when, "pin": pin}
+
+
+def test_the_re_run_refuses_a_switched_lecture_gone_from_the_series(make_repo):
+    # A switched lecture the series removed or renamed in the window is a
+    # change the pool does not have either: listed with a changed one.
+    repo = promoted(estate(make_repo))
+    assert repo.promote("--switch", "programming").returncode == 0
+    pin = repo.pin("programming")
+    (repo.root / "mirror" / "programming" / "lectures" / "autodiff.md").unlink()
+    repo.lecture("programming", "numba", gpu_lecture("Numba, revised in the window"))
+    repo.move_pin("programming")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert ("and 2 switched lectures changed in programming since: the pool does not have those changes. Nothing "
+            "was written.\n"
+            f"       [lectures/autodiff.md] programming's copy is gone since the switch at {pin[:7]}\n"
+            f"       [lectures/numba.md] programming's copy changed since the switch at {pin[:7]}\n") in res.stderr
+    assert files(repo) == before
+    res = repo.promote("--switch", "programming", "--accept-pin")
+    assert res.returncode == 0, res.stderr
+    assert "which --accept-pin says were ported into the pool or dropped: autodiff, numba;" in res.stdout
 
 
 def test_the_re_run_says_what_it_did_not_compare(make_repo):
