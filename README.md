@@ -26,7 +26,7 @@ Until each series is deliberately cut over, the live sites below remain authorit
 | `programming` | https://python-programming.quantecon.org | QuantEcon/lecture-python-programming |
 | `intermediate` | https://python.quantecon.org | QuantEcon/lecture-python.myst |
 | `advanced` | https://python-advanced.quantecon.org | QuantEcon/lecture-python-advanced.myst |
-| `dp` | https://quantecon.github.io/lecture-dp/ (planned: https://dynamic-programming.quantecon.org) | QuantEcon/lecture-dp |
+| `dp` | https://quantecon.github.io/lecture-dp/ (a custom address to be discussed: QuantEcon/lecture-dp#2) | QuantEcon/lecture-dp |
 | `jax` | https://jax.quantecon.org | QuantEcon/lecture-jax |
 
 ## The four posture rules

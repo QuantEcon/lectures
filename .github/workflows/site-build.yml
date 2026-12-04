@@ -38,12 +38,13 @@ name: site-build
 # build.
 #
 # THE ENVIRONMENT is site.yml's optional `environment` (sites/README.md):
-#   series (the default; dp): ghcr.io/quantecon/quantecon-build:latest, the
-#     lean image dp's own workflows build in, with nothing installed but
-#     site.yml's extra_packages. dp stays here until its first shadow
-#     comparison, so that comparison measures the move of the build alone
+#   series (the default; no site since dp's cutover build):
+#     ghcr.io/quantecon/quantecon-build:latest, the lean image dp's own
+#     workflows build in, with nothing installed but site.yml's
+#     extra_packages. dp stayed here until its first shadow comparison,
+#     so that comparison measured the move of the build alone
 #     (QuantEcon/project-monorepo ideas/one-environment-for-every-site.md).
-#   base (every site but dp; the GPU sites on the GPU leg, below): in a
+#   base (every site; the GPU sites on the GPU leg, below): in a
 #     container, ghcr.io/quantecon/quantecon:latest, the full image, whose
 #     anaconda=2026.07 is what every series' environment.yml names, with
 #     _base/update/environment.yml, the one package list every site is to
@@ -84,8 +85,8 @@ name: site-build
 #      _base/update/environment.yml instead (on the GPU leg, creates the base
 #      first and adds jax for CUDA after: above), and builds the font cache;
 #   3. installs site.yml's extra_packages, if it has any, with pip into the
-#      environment jb runs in. dp's is jax, the CPU wheel: the
-#      image has none, and mccall_risk imports it without installing it.
+#      environment jb runs in (no site sets any since dp's cutover build;
+#      dp's was jax, the CPU wheel, in the lean image).
 #      Then it records the environment as installed (pip freeze), which the
 #      execution report's artefact keeps;
 #   4. restores the site's execution cache (below);
