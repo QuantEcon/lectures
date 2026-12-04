@@ -574,6 +574,29 @@ def test_switch_lists_the_file_rows_it_drops(make_repo):
     assert repo.drift_check().returncode == 0
 
 
+def test_a_dropped_file_row_on_a_file_the_pool_takes(make_repo):
+    # A file canonical in another series that only programming's lectures use
+    # (a record written by hand here) becomes the pool's at the switch: the
+    # row programming drops says so, rather than "stays canonical in intro".
+    repo = promoted(estate(make_repo))
+    repo.mirror_file("intro", OWN, b"names' own figure")
+    ledger = repo.ledger()
+    ledger["assets"][POOL_OWN] = {
+        "canonical": "intro", "digest": sha256(b"names' own figure"),
+        "sources": [{"series": "intro", "path": OWN}, {"series": "programming", "path": OWN}],
+    }
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert f"[{POOL_OWN}] switched: canonical intro -> pool, only pool lectures use it\n" in res.stdout
+    assert (f"[{POOL_OWN}] programming's copy (lectures/{OWN}) is no longer recorded; the file is now the "
+            "pool's\n") in res.stdout
+    assert assets(repo)[POOL_OWN]["canonical"] == "pool"
+    assert names_series(repo, "programming") == []
+
+
 def test_switch_drops_a_divergent_copy_and_the_interim_mark(make_repo):
     repo = promoted(estate(make_repo))
     repo.lecture("programming", "kesten", lecture_text("A different Kesten"))
