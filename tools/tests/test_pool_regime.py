@@ -428,6 +428,32 @@ def test_a_guarded_lecture_never_takes_a_pool_owned_path(make_repo):
     assert repo.ledger_path.read_bytes() == before
 
 
+
+def test_a_file_the_pool_adds_is_the_pools_before_its_record_says_so(make_repo):
+    # A pull request gives the pool lecture mccall a figure in _shared/; the
+    # refresh records it (`added_at`) only when it next writes the ledger.
+    # Until then it is the pool's all the same: a lecture from a series that
+    # brings the same bytes under a path that maps to it is refused, never
+    # recorded as that series' file and later overwritten by its edits.
+    repo = two_series(make_repo)
+    repo.hand_switch("intermediate")
+    repo.pool(SHARED_KALMAN).parent.mkdir(parents=True)
+    repo.pool(SHARED_KALMAN).write_bytes(b"kalman fig")
+    append(repo, "mccall", f"![kalman]({SHARED_KALMAN})")
+    assert SHARED_KALMAN not in assets(repo)
+    before = repo.ledger_path.read_bytes()
+    repo.mirror_file("intro", KALMAN, b"kalman fig")
+    repo.lecture("intro", "filter", lecture_text("Filter", refs=[KALMAN]))
+
+    res = repo.promote("filter")
+
+    assert res.returncode == 1
+    assert ("[filter] FAILED: asset _static/lecture_specific/kalman/k.png maps to _static/_shared/kalman/k.png, a file "
+            "the pool owns (used by mccall): a lecture from a series never shares or replaces a file the pool owns "
+            "— rename it upstream") in res.stderr
+    assert repo.ledger_path.read_bytes() == before
+    assert repo.pool(SHARED_KALMAN).read_bytes() == b"kalman fig"
+
 # --------------------------------------------------------------------------- #
 # Records follow the pool                                                      #
 # --------------------------------------------------------------------------- #

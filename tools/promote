@@ -2735,11 +2735,20 @@ def main(argv=None):
     # keeps one version of it (``asset_version``). A file the pool owns
     # (``canonical: pool``) is invisible here: a lecture from a series that
     # brings the same bytes gets its own copy, at its own pool path, and
-    # never joins the pool's file (QuantEcon/lectures#16).
+    # never joins the pool's file (QuantEcon/lectures#16). A file a pull
+    # request added to the pool, that only pool lectures use, is the pool's
+    # before any record says so: its record (``added_at``) is written only
+    # with the ledger, at the end of the run, and the pool lectures' own
+    # ``assets`` already list it (``follow_pool_lectures``).
     src_to_pool = {}  # (src_rel, digest) -> pool path already in the ledger
     recorded_at = {}  # (series, src_rel) -> pool path already in the ledger
     by_bytes = {}  # digest -> pool paths recorded with those bytes
     pool_owned = {pool_path for pool_path, meta in ledger_assets.items() if is_pool(meta)}
+    guarded_uses = {d for e in ledger_lectures.values() if not is_pool(e) for d in e.get("assets") or []}
+    pool_owned |= {
+        d for e in ledger_lectures.values() if is_pool(e)
+        for d in e.get("assets") or [] if d not in ledger_assets and d not in guarded_uses
+    }
     for pool_path, meta in ledger_assets.items():
         if pool_path in pool_owned:
             continue
