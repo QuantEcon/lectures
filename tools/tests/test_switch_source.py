@@ -1236,6 +1236,68 @@ def test_a_hand_written_mark_completes_the_switch(make_repo):
     assert repo.drift_check().returncode == 0
 
 
+def test_a_hand_written_mark_beside_lagging_pins_says_to_take_its_line_out(make_repo):
+    # Review P2: programming's pin moves with nothing changed, and its mark
+    # is written by hand at that pin (README's path for a stanza the switch
+    # cannot edit). The pin rule refuses and asks for a local refresh, which
+    # refuses beside the mark and sends the operator back to the switch. So
+    # the note says to run the refresh with the line out and put it back;
+    # followed, the switch completes the mark.
+    hand = (", with programming's `cutover:` line taken out of sync/manifest.yml and put back as it was afterwards "
+            "(the refresh refuses to run beside the mark while programming's records remain)")
+    stanza = "  programming:\n    repo: test/programming\n"
+
+    def hand_marked(repo):
+        path = repo.root / "sync" / "manifest.yml"
+        plain = path.read_text(encoding="utf-8")
+        marked = plain.replace(stanza, stanza + f"    cutover: {{date: '2026-12-10', pin: {repo.pin('programming')}}}\n")
+        path.write_text(marked, encoding="utf-8")
+        return path, plain, marked
+
+    repo = promoted(estate(make_repo))
+    old = repo.pin("programming")
+    repo.move_pin("programming")
+    pin = repo.pin("programming")
+    path, plain, marked = hand_marked(repo)
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        + earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, pin)
+        + PIN_NOTE.replace(" locally first,", " locally first" + hand + ",", 1)
+    )
+    assert files(repo) == before
+    res = repo.promote("--refresh")  # beside the mark the refresh refuses: why the line comes out
+    assert res.returncode == 1 and "`tools/promote --switch programming`" in res.stderr
+    assert files(repo) == before
+
+    path.write_text(plain, encoding="utf-8")
+    assert repo.promote("--refresh").returncode == 0
+    assert pool_files(repo) == pool_files_of(before)
+    path.write_text(marked, encoding="utf-8")
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert f"cut over at {pin} (2026-12-10), the mark written by hand; no file in lectures/ changed" in res.stdout
+    assert path.read_text(encoding="utf-8") == marked
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+    # A change the pool has not taken, beside a hand-written mark: the
+    # refresh note's local refresh says the same.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "numba", gpu_lecture("Numba, edited"))
+    repo.move_pin("programming")
+    hand_marked(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr.endswith(
+        "       " + REFRESH_NOTE.replace("after `tools/sync`)", "after `tools/sync`" + hand + ")", 1) + "\n"
+    )
+
+
 def test_records_back_beside_switched_lectures_are_refused(make_repo):
     # A pull request from before the cutover, merged after it, brings
     # programming's records back: switching them again would make whatever

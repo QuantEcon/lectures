@@ -2750,10 +2750,19 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         sys.stderr.write(f"error: {series} cannot be switched yet, so nothing was written:\n")
         for subject, why in reasons:
             sys.stderr.write(f"       [{subject}] {why}\n")
+        # A mark written by hand (which the switch completes) stops a local
+        # refresh: the refresh refuses a marked series whose records remain
+        # and sends the operator to the switch. So the refresh a note asks
+        # for runs with the mark's line out, and the line goes back after.
+        hand = (
+            f", with {series}'s `{CUTOVER_FIELD}:` line taken out of sync/manifest.yml and put back as it was "
+            f"afterwards (the refresh refuses to run beside the mark while {series}'s records remain)"
+            if mark is not None else ""
+        )
         if refresh_first:
             sys.stderr.write(
                 f"       The refresh: merge the refresh pull request the drift-check opens (or run {REFRESH_COMMAND} "
-                f"after `tools/sync`), then run `tools/promote --switch {series}` again on that main.\n"
+                f"after `tools/sync`{hand}), then run `tools/promote --switch {series}` again on that main.\n"
             )
         elif pin_first:
             # No text changed, so the drift-check finds nothing and opens no
@@ -2762,10 +2771,10 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             # date, which the switch keeps: the cutover's ledger can carry
             # those lines, and nothing else changes with them.
             sys.stderr.write(
-                f"       The pin: run {REFRESH_COMMAND} locally first, then `tools/promote --switch {series}` again. "
-                "If `git status -- lectures/` is then empty, the pool is as it was, and the refresh changed only "
-                "sync/ledger.yml, bringing its records up to today's pins: `promoted_at` pins, and the record of any "
-                "copy that caught up (the drift-check's `asset-caught-up` or `converged`). The switch removes "
+                f"       The pin: run {REFRESH_COMMAND} locally first{hand}, then `tools/promote --switch {series}` "
+                "again. If `git status -- lectures/` is then empty, the pool is as it was, and the refresh changed "
+                "only sync/ledger.yml, bringing its records up to today's pins: `promoted_at` pins, and the record "
+                "of any copy that caught up (the drift-check's `asset-caught-up` or `converged`). The switch removes "
                 f"{series}'s; another series' that lagged too stay, so the cutover pull request's sync/ledger.yml can "
                 "carry those lines beside the switch's own: they are true, and change nothing in the pool. If it "
                 f"changed a file under lectures/, that is a change the pool had not taken ({series}'s, or another "
