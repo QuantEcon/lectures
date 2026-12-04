@@ -377,6 +377,34 @@ def test_new_lecture_beside_a_pool_owned_file(make_repo):
     assert repo.pool_check().returncode == 0
 
 
+def test_a_watched_copy_series_never_joins_a_pool_owned_file(make_repo):
+    # programming's pandas_panel, with intermediate's identical copy watched,
+    # and its own figure: the pool's after programming's cutover, with
+    # intermediate's copy of it watched too. The pool redraws the figure; a
+    # new lecture from intermediate under the same path gets its own copy,
+    # and is never counted with, moved with or checked against the pool's.
+    VENN = "_static/lecture_specific/pandas_panel/venn_diag.png"
+    repo = make_repo(["programming", "intermediate"])
+    for s in repo.order:
+        repo.mirror_file(s, VENN, b"venn v1")
+        repo.lecture(s, "pandas_panel", lecture_text("Pandas panel", refs=[VENN]))
+    assert repo.promote("pandas_panel").returncode == 0
+    repo.hand_switch("programming")
+    record = assets(repo)["_static/pandas_panel/venn_diag.png"]
+    assert record["canonical"] == "pool" and [i["series"] for i in record["sources"]] == ["intermediate"]
+    repo.pool("_static/pandas_panel/venn_diag.png").write_bytes(b"venn, redrawn in the pool")
+    repo.lecture("intermediate", "pandas_more", lecture_text("More pandas", refs=[VENN]))
+
+    res = repo.promote("pandas_more")
+
+    assert res.returncode == 0, res.stderr
+    assert repo.entry("pandas_more")["assets"] == ["_static/_shared/pandas_panel/venn_diag.png"]
+    assert repo.pool("_static/_shared/pandas_panel/venn_diag.png").read_bytes() == b"venn v1"
+    assert repo.pool("_static/pandas_panel/venn_diag.png").read_bytes() == b"venn, redrawn in the pool"
+    assert assets(repo)["_static/pandas_panel/venn_diag.png"] == record
+    assert repo.drift_check().returncode == 0
+
+
 def test_a_guarded_lecture_never_takes_a_pool_owned_path(make_repo):
     # C1-8 (a): a shared figure is the pool's once both its lectures are; a
     # lecture from a series whose copy maps to that path is refused.

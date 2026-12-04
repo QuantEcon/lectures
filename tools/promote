@@ -2961,9 +2961,7 @@ def main(argv=None):
             if slug in {x for x, _ in skips}:
                 return "skipped in this run"
             canonical = kept_entries[slug].get("canonical")
-            if canonical == POOL:
-                return "it is canonical in the pool, and promote never re-promotes a lecture the pool owns"
-            if canonical not in order:
+            if canonical not in order:  # a pool lecture's too: `pool` is never a series
                 return f"its canonical series '{canonical}' is not in sync/manifest.yml"
             if canonical not in considered:
                 return f"its canonical series '{canonical}' is excluded from this run"
