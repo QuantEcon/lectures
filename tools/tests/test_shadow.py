@@ -1296,3 +1296,33 @@ def test_a_conda_build_string_is_read_and_an_unread_entry_is_listed(tool):
     }
     md = tool.env_markdown(rows, {"release": {"tag": "t", "commit": "8" * 40}}, ["environment.yml"], 3)
     assert "| `scikit-learn 1.5 py312_0` (environment.yml) | none | a form this does not read: compare it by hand |" in md
+
+
+# --------------------------------------------------------------------------- #
+# The review's surviving mutants (#149)                                       #
+# --------------------------------------------------------------------------- #
+def test_a_manifest_too_large_to_be_one_is_refused(tool, scratch, tmp_path, monkeypatch):
+    gh = a_release(tool)
+    body = json.dumps(manifest("test/programming", "publish-2026oct12")).encode()
+    gh.manifests[70] = body[:-1] + b" " * (tool.MANIFEST_LIMIT - len(body) + 1) + b"}"   # valid JSON, one byte over
+    monkeypatch.setattr(tool, "gh_api", gh)
+    rc, meta = run_release(tool, tmp_path, "--site", "programming", "--tag", "publish-2026oct12")
+    assert rc == 1 and not meta.exists()
+
+    gh.manifests[70] = body[:-1] + b" " * (tool.MANIFEST_LIMIT - len(body)) + b"}"       # exactly at the limit
+    rc, _ = run_release(tool, tmp_path, "--site", "programming", "--tag", "publish-2026oct12")
+    assert rc == 0
+
+
+def test_an_answer_for_another_tag_is_refused(tool, scratch, tmp_path, monkeypatch):
+    """GitHub's answer for releases/tags/<tag> must be that tag's release."""
+    other = release("test/programming", "publish-2026sep29", "2026-09-29T02:06:58Z", 7)
+
+    def gh(path, accept=None):
+        if path.endswith("/releases/tags/publish-2026oct12"):
+            return json.dumps(other).encode()
+        return json.dumps(manifest("test/programming", "publish-2026sep29")).encode()
+
+    monkeypatch.setattr(tool, "gh_api", gh)
+    rc, meta = run_release(tool, tmp_path, "--site", "programming", "--tag", "publish-2026oct12")
+    assert rc == 1 and not meta.exists()

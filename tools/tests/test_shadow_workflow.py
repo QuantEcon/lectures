@@ -253,6 +253,7 @@ def test_the_stage_deploys_to_the_dispatch_alias_and_checks_it_did():
     alias = deploy["with"]["dispatch-alias"]
 
     assert deploy["uses"] == "quantecon/actions/preview-cloudflare@v0"
+    assert alias == "dispatch-shadow"   # the address the READMEs and the summary name
     assert alias.startswith("dispatch-") and WORDS.match(alias) and len(alias) <= 28
     assert deploy["with"]["lectures-dir"] == "" and deploy["with"]["build-dir"] == "_build/html"
     assert check["env"]["DEPLOYED"] == "${{ steps.deploy.outputs.deployed }}"
