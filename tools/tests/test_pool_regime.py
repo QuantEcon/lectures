@@ -180,6 +180,41 @@ def test_toc_meets_a_switched_name(make_repo):
     assert repo.pool("mccall.md").read_bytes() == edited
 
 
+
+def test_toc_knows_the_same_lecture_by_its_rewrites_or_its_normalised_text(make_repo):
+    # The design's rule for `--toc` of a series that owns lectures, with
+    # neither of the switched copy's digests to go by: jax's copy is the same
+    # lecture as the pool's once the entry's recorded rewrites are applied
+    # (mccall: a pool fix jax made too; its figure, shared with lake, is in
+    # _shared/, where normalising jax's reference would not put it), or once
+    # its asset references are normalised to pool paths (kesten: jax spells
+    # the figure's path from the root, which no recorded rewrite matches).
+    MCCALL = "_static/lecture_specific/mccall/fig.png"
+    KESTEN = "_static/lecture_specific/kesten/k.png"
+    repo = make_repo(["intermediate", "jax"])
+    for s in repo.order:
+        repo.mirror_file(s, MCCALL, b"mccall fig")
+        repo.mirror_file(s, KESTEN, b"kesten fig")
+    repo.lecture("intermediate", "mccall", lecture_text("McCall", refs=[MCCALL]))
+    repo.lecture("intermediate", "lake", lecture_text("Lake", refs=[MCCALL]))
+    repo.lecture("intermediate", "kesten", lecture_text("Kesten", refs=[KESTEN]))
+    assert repo.promote("mccall", "lake", "kesten").returncode == 0
+    assert repo.entry("mccall")["assets"] == ["_static/_shared/mccall/fig.png"]
+    repo.hand_switch("intermediate")
+    append(repo, "mccall", "A fix made in the pool.")
+    repo.lecture("jax", "mccall", lecture_text("McCall", refs=[MCCALL]) + "\nA fix made in the pool.\n")
+    repo.lecture("jax", "kesten", lecture_text("Kesten", refs=["/" + KESTEN]))
+    pool = {slug: repo.pool(f"{slug}.md").read_bytes() for slug in ("mccall", "kesten")}
+    repo.toc("jax", ["mccall", "kesten"])
+
+    res = repo.promote("--toc", "jax")
+
+    assert res.returncode == 0, res.stderr
+    for slug in ("mccall", "kesten"):
+        assert (f"[{slug}] SKIP: canonical in the pool (switched from intermediate on 2026-12-10), and jax's copy is "
+                "the same lecture") in res.stdout
+        assert repo.pool(f"{slug}.md").read_bytes() == pool[slug]
+
 # --------------------------------------------------------------------------- #
 # Shared files with a pool user                                                #
 # --------------------------------------------------------------------------- #
@@ -326,6 +361,34 @@ def test_asset_regime_follows_its_users(make_repo):
     repo.move_pin("intro", 3)
     assert repo.drift_check().returncode == 0
 
+
+
+def test_a_file_the_pool_takes_keeps_only_its_watched_copies(make_repo):
+    # The refresh, not the switch, makes the file the pool's: of the series'
+    # copies its record lists, it keeps only those of series that hold a
+    # watched copy of a lecture that uses it (jax, through mccall), not the
+    # copy of the series whose lecture let it go (intro).
+    repo = make_repo(["intro", "intermediate", "jax"])
+    for s in repo.order:
+        repo.mirror_file(s, COMMON, b"figure v1")
+    repo.lecture("intro", "lake", lecture_text("Lake", refs=[COMMON]))
+    for s in ("intermediate", "jax"):
+        repo.lecture(s, "mccall", lecture_text("McCall", refs=[COMMON]))
+    assert repo.promote("lake", "mccall").returncode == 0
+    assert [i["series"] for i in assets(repo)[SHARED_COMMON]["sources"]] == ["intro", "intermediate", "jax"]
+    repo.hand_switch("intermediate")
+    assert [i["series"] for i in repo.entry("mccall")["sources"]] == ["jax"]
+    assert assets(repo)[SHARED_COMMON]["canonical"] == "intro"  # lake still uses it
+    repo.lecture("intro", "lake", lecture_text("Lake, figure dropped"))
+    repo.move_pin("intro")
+
+    res = repo.promote("--refresh")
+
+    assert res.returncode == 0, res.stderr
+    record = assets(repo)[SHARED_COMMON]
+    assert record["canonical"] == "pool" and record["switched_at"]["series"] == "intro"
+    assert [i["series"] for i in record["sources"]] == ["jax"]
+    assert repo.drift_check().returncode == 0
 
 def test_a_guarded_record_with_only_pool_users_is_a_refresh_finding(make_repo):
     # C1-8 (b), in a ledger written before the regime followed its users: a
@@ -504,7 +567,10 @@ def new_pool_lecture(make_repo):
 def test_unrecorded_pool_lecture(make_repo):
     # N6: a lecture in the pool with no ledger entry, that no cut-over
     # series' site lists, is in no record: on main no check saw it.
+    # A site of a series that has not cut over (intro) lists what that
+    # series publishes, and records nothing in the pool.
     repo = new_pool_lecture(make_repo)
+    site_toc(repo, "intro", ["lake", "search"])
 
     dc = repo.drift_check()
 
@@ -532,6 +598,41 @@ def test_add_a_pool_lecture(make_repo):
     res = repo.promote("search")
     assert res.returncode == 1 and "canonical in the pool (added on " in res.stderr
 
+
+
+def test_a_lecture_written_in_the_pool_takes_a_copy_of_a_file_it_shares(make_repo):
+    # pool-check's asset-owner remedy for a lecture the pool owns holds for
+    # one with no ledger entry yet: promote never moves a file it uses.
+    repo = new_pool_lecture(make_repo)
+    repo.pool("search.md").write_text(lecture_text("Job search", refs=["_static/mccall/fig.png"]), encoding="utf-8")
+
+    pc = repo.pool_check()
+
+    assert pc.returncode == 1
+    assert ("[asset-owner] lectures/search.md uses _static/mccall/fig.png, which belongs to lectures/mccall.md: "
+            "search is a pool lecture, so copy the file to _static/search/ and point lectures/search.md at the "
+            "copy") in pc.stdout
+
+
+def test_the_bibliography_and_the_shared_index_are_no_pool_lectures_assets(make_repo):
+    # bib-merge owns the merged bibliography and assets-report the _shared
+    # index: a pool lecture that refers to either does not use it as an asset.
+    repo = two_series(make_repo)
+    repo.hand_switch("intermediate")
+    repo.pool("_static/quant-econ.bib").write_text("@article{a, title={A}}\n", encoding="utf-8")
+    repo.pool("_static/_shared").mkdir(parents=True)
+    repo.pool("_static/_shared/README.md").write_text("# Shared files\n", encoding="utf-8")
+    append(repo, "mccall", "```{bibliography} _static/quant-econ.bib\n```")
+    append(repo, "mccall", "See {download}`the shared files <_static/_shared/README.md>`.")
+    before = repo.ledger_path.read_bytes()
+
+    assert repo.drift_check().returncode == 0
+    res = repo.promote("--refresh")
+
+    assert res.returncode == 0, res.stderr
+    assert "nothing to refresh" in res.stdout
+    assert repo.ledger_path.read_bytes() == before
+    assert repo.entry("mccall")["assets"] == ["_static/mccall/fig.png"]
 
 def test_a_site_toc_is_read_only_when_a_pool_lecture_needs_it(make_repo):
     # Promote reads a site's toc to record or retire a pool lecture, and for
