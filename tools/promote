@@ -2329,9 +2329,11 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     * (R3) the pool holds the series' copies at its pin, by content: each
       entry canonical in it has its recorded copy (the copy's digest is the
       one recorded) and the pool file is that copy with its rewrites
-      replayed; each file the series holds the pool's version of is still at
-      that version; and the pool file of each file canonical in it, or that
-      becomes the pool's, is its recorded version (no hand edit absorbed);
+      replayed, and was promoted at the pin (``promoted_at[S]``, the
+      design's rule: what its text names is resolved there); each file the
+      series holds the pool's version of is still at that version; and the
+      pool file of each file canonical in it, or that becomes the pool's, is
+      its recorded version (no hand edit absorbed);
     * (R4) each file canonical in it that a lecture from another series
       still uses is held at the pool's version by another series it is
       recorded in: its canonical moves to the first such, in manifest order;
@@ -2450,6 +2452,7 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     # ------------------------------------------------------------------ #
     reasons = []  # (subject, why): every precondition that fails
     refresh_first = False  # a reason the refresh settles
+    pin_first = False  # a lecture promoted at an earlier pin, its text unchanged
 
     # R2: a collision the canonical map settles in favour of the series.
     for slug, named in sorted(canonical_map.items()):
@@ -2514,6 +2517,20 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                     "(the drift-check's `pool-edited`), and the switch would make the edit the pool's text "
                     f"unseen: revert it, or make the change in {series} and let the refresh bring it",
                 ))
+            elif (entry.get("promoted_at") or {}).get(series) != pin:
+                # The design's rule (R3: `promoted_at[S]` is the pin), beside
+                # the content check: the text is the copy the pool took, but
+                # what it names was resolved at an earlier pin, and a file the
+                # series added since (named in a code string, a link or a
+                # URL, which need not resolve when promoted) is not in the pool.
+                taken = ((entry.get("promoted_at") or {}).get(series) or "")[:7] or "no recorded pin"
+                reasons.append((
+                    key,
+                    f"was promoted from {series} at {taken}, not at its pin {pin[:7]}: its text is the copy the "
+                    "pool took, but the files it names were resolved at the earlier pin; the refresh resolves "
+                    "them at the pin",
+                ))
+                pin_first = True
         new = {
             "canonical": POOL,
             "switched_at": {
@@ -2707,6 +2724,16 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             sys.stderr.write(
                 f"       The refresh: merge the refresh pull request the drift-check opens (or run {REFRESH_COMMAND} "
                 f"after `tools/sync`), then run `tools/promote --switch {series}` again on that main.\n"
+            )
+        elif pin_first:
+            # No text changed, so the drift-check finds nothing and opens no
+            # refresh pull request: the refresh is run here.
+            sys.stderr.write(
+                f"       The pin: run {REFRESH_COMMAND} locally first, then `tools/promote --switch {series}` again. "
+                "If it changes nothing under lectures/ (`git status -- lectures/` is empty), it wrote only "
+                "`promoted_at` pins, which the switch removes, so the cutover pull request is the same; if it "
+                "changes a file there, that is a change the pool had not taken: land it by its own pull request "
+                "first, as the nightly refresh's would be, then switch again on that main.\n"
             )
         return 1
 

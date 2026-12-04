@@ -42,6 +42,26 @@ REFRESH_NOTE = (
 )
 
 
+PIN_NOTE = (
+    "       The pin: run `tools/promote --refresh` (CI adds `--exclude $PROMOTE_EXCLUDE`, from "
+    ".github/workflows/drift-check.yml) locally first, then `tools/promote --switch programming` again. If it changes "
+    "nothing under lectures/ (`git status -- lectures/` is empty), it wrote only `promoted_at` pins, which the switch "
+    "removes, so the cutover pull request is the same; if it changes a file there, that is a change the pool had not "
+    "taken: land it by its own pull request first, as the nightly refresh's would be, then switch again on that "
+    "main.\n"
+)
+
+
+def earlier_pin(slugs, old, pin):
+    """The pin rule's refusal line for each of ``slugs``."""
+    return "".join(
+        f"       [lectures/{slug}.md] was promoted from programming at {old[:7]}, not at its pin {pin[:7]}: its text "
+        "is the copy the pool took, but the files it names were resolved at the earlier pin; the refresh resolves "
+        "them at the pin\n"
+        for slug in slugs
+    )
+
+
 def today():
     return datetime.now(timezone.utc).date().isoformat()
 
@@ -333,11 +353,14 @@ def test_switch_refuses_an_entry_behind_its_pin(make_repo):
     res = repo.promote("--switch", "programming")
 
     assert res.returncode == 1
+    pin = repo.pin("programming")
     assert res.stderr == (
         "error: programming cannot be switched yet, so nothing was written:\n"
-        f"       [lectures/numba.md] programming's copy at its pin {repo.pin('programming')[:7]} is not the one the "
+        + earlier_pin(["autodiff", "names"], old, pin)
+        + f"       [lectures/numba.md] programming's copy at its pin {pin[:7]} is not the one the "
         f"pool took (at {old[:7]}): the pool must take it first, by the refresh\n"
-        f"       [lectures/{POOL_OWN}] programming's copy, lectures/{OWN}, changed upstream and the pool has not "
+        + earlier_pin(["pandas_panel"], old, pin)
+        + f"       [lectures/{POOL_OWN}] programming's copy, lectures/{OWN}, changed upstream and the pool has not "
         "taken the change yet: the pool must take it first, by the refresh\n"
         f"       {REFRESH_NOTE}\n"
     )
@@ -390,22 +413,103 @@ def test_a_file_record_no_lecture_uses_becomes_the_pools(make_repo):
     assert names_series(repo, "programming") == []
 
 
-def test_a_pin_move_that_changes_no_lecture_does_not_block_the_switch(make_repo):
+def test_a_pin_move_that_changes_no_lecture_needs_a_local_refresh(make_repo):
     # A checklist commit after the series' last release moves its pin and
     # changes no lecture: the drift-check finds nothing, so no refresh runs,
-    # and the entries' promoted_at pins lag. The switch checks content.
+    # and the entries' promoted_at pins lag. The design's rule refuses each;
+    # the local refresh writes only promoted_at pins, which the switch then
+    # removes, so the cutover's diff is the one it would have been had the
+    # pool been taken at the new pin.
     repo = promoted(estate(make_repo))
     old = repo.pin("programming")
     repo.move_pin("programming")
+    pin = repo.pin("programming")
     assert repo.drift_check().returncode == 0
     assert repo.entry("numba")["promoted_at"]["programming"] == old
+    before = files(repo)
 
     res = repo.promote("--switch", "programming")
 
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        + earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, pin) + PIN_NOTE
+    )
+    assert files(repo) == before
+
+    ledger = repo.ledger()
+    assert repo.promote("--refresh").returncode == 0
+    assert pool_files(repo) == pool_files_of(before)  # `git status -- lectures/` is empty
+    for key in ("lectures/autodiff.md", "lectures/names.md", "lectures/numba.md", "lectures/pandas_panel.md"):
+        ledger[key]["promoted_at"]["programming"] = pin
+    assert repo.ledger() == ledger  # only promoted_at pins
+    res = repo.promote("--switch", "programming")
     assert res.returncode == 0, res.stderr
-    pin = repo.pin("programming")
     assert repo.entry("numba")["switched_at"]["pin"] == pin
-    assert f"cutover: {{date: '{today()}', pin: {pin}}}" in (repo.root / "sync" / "manifest.yml").read_text(encoding="utf-8")
+
+    taken = make_repo_at_the_new_pin(make_repo)
+    assert taken.promote("--switch", "programming").returncode == 0
+    assert repo.ledger() == taken.ledger()
+    assert pool_files(repo) == pool_files(taken)
+    for rel in ("sync/manifest.yml", "sync/state.yml"):
+        assert yaml.safe_load((repo.root / rel).read_text(encoding="utf-8")).keys() == yaml.safe_load(
+            (taken.root / rel).read_text(encoding="utf-8")).keys()
+    assert (repo.root / "sync" / "manifest.yml").read_bytes() == (taken.root / "sync" / "manifest.yml").read_bytes()
+    toc = [yaml.safe_load((r.root / "sync" / "toc.yml").read_text(encoding="utf-8")) for r in (repo, taken)]
+    assert {k: v["sha"] for k, v in toc[0].items()} == {k: v["sha"] for k, v in toc[1].items()}
+
+
+def pool_files_of(snapshot):
+    return {k: v for k, v in snapshot.items() if k.startswith("lectures/")}
+
+
+def make_repo_at_the_new_pin(make_repo):
+    """The estate with programming pinned at the moved pin from the start:
+    the pool taken there."""
+    repo = estate(make_repo)
+    repo.move_pin("programming")
+    return promoted(repo)
+
+
+def test_switch_refuses_a_file_a_lecture_names_that_the_pool_never_took(make_repo):
+    # Review S3, the case the content check alone passes: names' unchanged
+    # text reads a data file in a code string that programming does not hold
+    # yet (a heuristic reference, which need not resolve when promoted).
+    # programming adds the file in a commit that changes no lecture, and the
+    # pin moves. The drift-check finds nothing, so no refresh pull request
+    # opens; the switch would freeze the pool without the file. The rule
+    # refuses, and the local refresh brings the file and the rewrite.
+    data = "_static/lecture_specific/names/data.csv"
+    repo = estate(make_repo)
+    code = f'```{{code-cell}} python3\ndf = pd.read_csv("{data}")\n```'
+    repo.lecture("programming", "names", lecture_text("Names", body=code, refs=[OWN, COMMON]))
+    promoted(repo)
+    old = repo.pin("programming")
+    assert "_static/names/data.csv" not in assets(repo)
+    repo.mirror_file("programming", data, b"a,b\n1,2\n")
+    repo.move_pin("programming")
+    pin = repo.pin("programming")
+    assert repo.drift_check().returncode == 0
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        + earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, pin) + PIN_NOTE
+    )
+    assert files(repo) == before
+
+    assert repo.promote("--refresh").returncode == 0
+    changed = sorted(k for k in pool_files(repo) if pool_files(repo)[k] != before.get(k))
+    assert changed == ["lectures/_static/names/data.csv", "lectures/names.md"]  # a change the pool had not taken
+    assert repo.pool("_static/names/data.csv").read_bytes() == b"a,b\n1,2\n"
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert "[_static/names/data.csv] switched: canonical programming -> pool, only pool lectures use it" in res.stdout
+    assert assets(repo)["_static/names/data.csv"]["canonical"] == "pool"
+    assert repo.drift_check().returncode == 0
 
 
 def test_switch_refuses_a_hand_edited_pool_file(make_repo):
@@ -528,6 +632,7 @@ def test_switch_lists_what_it_leaves_guarded(make_repo):
     repo.lecture("programming", "solow", lecture_text("Solow, edited in programming"))
     repo.move_pin("programming")
     assert "[diverged] lectures/solow.md" in repo.drift_check().stdout
+    assert repo.promote("--refresh").returncode == 0  # the pin rule: programming's lectures at the new pin
 
     res = repo.promote("--switch", "programming")
 
@@ -665,10 +770,11 @@ def test_switch_refuses_a_toc_it_has_not_recorded(make_repo):
     # issue says: promote what follows it, then record it.
     repo = promoted(estate(make_repo))
     recorded = yaml.safe_load((repo.root / "sync" / "toc.yml").read_text(encoding="utf-8"))["programming"]["sha"]
+    old = repo.pin("programming")
     new_lecture_in_the_toc(repo)
     pin = repo.pin("programming")
+    header = "error: programming cannot be switched yet, so nothing was written:\n"
     refusal = (
-        "error: programming cannot be switched yet, so nothing was written:\n"
         f"       [sync/toc.yml] records programming's lectures/_toc.yml at {recorded[:7]}, and its toc at its pin "
         f"{pin[:7]} differs (the drift-check's `toc-changed`): once programming is cut over nothing reads its toc, "
         "so a lecture it newly lists would never reach the pool. Bring what follows the toc into step first: "
@@ -681,7 +787,8 @@ def test_switch_refuses_a_toc_it_has_not_recorded(make_repo):
     res = repo.promote("--switch", "programming")
 
     assert res.returncode == 1
-    assert res.stderr == refusal
+    lagging = earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, pin)
+    assert res.stderr == header + lagging + refusal + PIN_NOTE
     assert files(repo) == before
 
     # Promoted but not recorded: still refused, since the toc's change is
@@ -691,7 +798,7 @@ def test_switch_refuses_a_toc_it_has_not_recorded(make_repo):
     before = files(repo)
     res = repo.promote("--switch", "programming")
     assert res.returncode == 1
-    assert res.stderr == refusal
+    assert res.stderr == header + refusal  # --toc promoted every lecture it lists at the pin
     assert files(repo) == before
 
     # Recorded: the switch takes the new lecture with the rest.
@@ -706,7 +813,9 @@ def test_switch_refuses_a_toc_it_has_not_recorded(make_repo):
 def test_switch_refuses_a_recorded_toc_listing_a_lecture_the_pool_lacks(make_repo):
     # R6, the other half: a toc recorded before what it lists was promoted
     # (the drift-check's `toc-unpromoted`) is refused too, naming the lecture.
-    repo = new_lecture_in_the_toc(promoted(estate(make_repo)))
+    repo = promoted(estate(make_repo))
+    old = repo.pin("programming")
+    new_lecture_in_the_toc(repo)
     assert repo.drift_check("--accept-toc", "programming").returncode == 0
     assert ("[toc-unpromoted] programming: the accepted lectures/_toc.yml lists 1 lecture(s) the pool does not "
             "hold: brand_new") in repo.drift_check().stdout
@@ -717,9 +826,10 @@ def test_switch_refuses_a_recorded_toc_listing_a_lecture_the_pool_lacks(make_rep
     assert res.returncode == 1
     assert res.stderr == (
         "error: programming cannot be switched yet, so nothing was written:\n"
-        "       [lectures/brand_new.md] is listed in programming's lectures/_toc.yml and is not in the pool (the "
+        + earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, repo.pin("programming"))
+        + "       [lectures/brand_new.md] is listed in programming's lectures/_toc.yml and is not in the pool (the "
         "drift-check's `toc-unpromoted`): once programming is cut over nothing reads its toc, so it would never "
-        f"reach the pool. Promote it first: {TOC_COMMAND}\n"
+        f"reach the pool. Promote it first: {TOC_COMMAND}\n" + PIN_NOTE
     )
     assert files(repo) == before
     assert repo.promote("--toc", "programming").returncode == 0
@@ -739,11 +849,10 @@ def test_switch_refuses_a_watched_toc_gone_upstream(make_repo):
     res = repo.promote("--switch", "programming")
 
     assert res.returncode == 1
-    assert res.stderr == (
-        "error: programming cannot be switched yet, so nothing was written:\n"
+    assert res.stderr.endswith(
         "       [sync/toc.yml] watches programming's lectures/_toc.yml, which is gone at its pin "
         f"{repo.pin('programming')[:7]} (the drift-check's `toc-removed`): settle what replaced it upstream, and "
-        "what follows it here, first\n"
+        "what follows it here, first\n" + PIN_NOTE
     )
     assert files(repo) == before
 
