@@ -294,7 +294,9 @@ def test_promote_refuses_while_mark_and_ledger_disagree(make_repo):
     res = repo.promote("--refresh")
     assert res.returncode == 1
     assert "lectures/lake.md was switched from intro (`switched_at`), which is not marked `cutover:` in sync/manifest.yml" in res.stderr
-    assert "For intro, restore intro's `cutover:` line in sync/manifest.yml (git history has it)." in res.stderr
+    assert ("For intro, the switch writes intro's mark last, so a switch interrupted before it leaves these records "
+            "without one: restore sync/ with `git checkout -- sync/` and run `tools/promote --switch intro` again (if "
+            "this state was committed, revert the commit that brought it instead of the checkout).") in res.stderr
 
 
 def test_toc_retirement_never_asks_a_marked_series(make_repo):
@@ -521,19 +523,14 @@ def test_switch_refusal_names_the_remedy_for_rows_restored_after_a_moved_pin(mak
     assert names_dp(repo) == []
 
 
-def test_switch_refuses_a_source_series_for_now(make_repo):
+def test_switch_takes_one_known_series_and_no_other_mode(make_repo):
+    # The switch for a series that owns lectures is test_switch_source.py's.
     repo = consumer_repo(make_repo)
     before = files(repo)
-
-    res = repo.promote("--switch", "intermediate")
-
-    assert res.returncode == 1
-    assert ("intermediate owns lectures (it is not `class: consumer` in sync/manifest.yml), and the switch for a "
-            "series that owns lectures lands in a later release of this tool") in res.stderr
-    assert "the third pull request of QuantEcon/project-monorepo#104" in res.stderr
-    assert files(repo) == before
     assert repo.promote("--switch", "nosuch").returncode == 2
     assert repo.promote("--switch", "dp", "--refresh").returncode == 2
+    assert repo.promote("--switch", "dp", "--exclude", "dp").returncode == 2
+    assert files(repo) == before
 
 
 def test_switch_writes_nothing_to_a_stanza_it_cannot_edit(make_repo):
