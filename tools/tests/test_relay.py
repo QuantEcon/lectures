@@ -690,6 +690,67 @@ def test_at_reads_the_pool_at_a_commit(make_repo):
     assert res.returncode == 2 and "cannot read the pool at no-such-commit" in res.stderr
 
 
+def test_strict_fails_on_any_difference(make_repo):
+    """At a series' freeze the gate is an empty diff: --strict fails on an
+    explained difference too, and the files a delivery leaves alone are none."""
+    repo = relay_repo(make_repo)
+    repo.lecture("intro", "lec", lecture_text("L", "Text."))
+    repo.mirror_file("intro", "_static/lecture_specific/orphan.png", b"unused")
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+
+    res, report = diff(repo, "intro", "--strict")
+    assert res.returncode == 0, res.stdout
+    assert report["strict"] is True and classes(report) == [("unused", "lectures/_static/lecture_specific/orphan.png")]
+    assert "strict: no difference" in res.stdout
+
+    repo.move_pin("intro")
+    repo.lecture("intro", "lec", lecture_text("L", "Newer text."))
+    res, report = diff(repo, "intro")
+    assert res.returncode == 0 and ("pool-lag", "lectures/lec.md") in classes(report)
+    res, report = diff(repo, "intro", "--strict")
+    assert res.returncode == 1
+    assert "strict: 1 differences, and any fails" in res.stdout
+
+
+def test_base_at_reads_the_series_at_the_commit_a_delivery_was_made_from(make_repo):
+    """After a cutover the check compares the series' main with the relay of
+    the pool, its base the series at the commit the delivery was made from.
+    Read from main itself, a stray edit to the bibliography is reproduced and
+    never reported; read at that commit, it is."""
+    repo = relay_repo(make_repo)
+    own = "@book{alpha,\n  title={Series alpha}\n}\n"
+    repo.bib("intro", own)
+    repo.lecture("intro", "lec", lecture_text("L", "See {cite}`alpha`."))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    pool_bib(repo, "alpha")
+    series = repo.root / "series-main"
+    shutil.copytree(repo.root / "mirror" / "intro", series)
+    git(series, "init", "-q", "-b", "main")
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "-m", "the delivery")
+    delivered = git(series, "rev-parse", "HEAD").strip()
+    (series / "lectures" / "_static" / "quant-econ.bib").write_text(own + "\n@book{stray,\n  title={Stray}\n}\n",
+                                                                     encoding="utf-8")
+    git(series, *GIT_ID, "commit", "-q", "-am", "a stray edit")
+
+    res, report = diff(repo, "intro", "--against", str(series), "--base", str(series))
+    assert res.returncode == 0 and report["differences"] == [], res.stdout
+    res, report = diff(repo, "intro", "--against", str(series), "--base", str(series), "--base-at", delivered)
+    assert res.returncode == 1, res.stdout
+    assert classes(report) == [("asset", "lectures/_static/quant-econ.bib")]
+    assert report["base_commit"] == delivered and f"the base read at {delivered[:7]}" in res.stdout
+    out = repo.root / "out"
+    assert relay(repo, "transform", "intro", "--out", str(out), "--base", str(series), "--base-at", "HEAD~1").returncode == 0
+    assert (out / "lectures" / "_static" / "quant-econ.bib").read_text(encoding="utf-8") == own
+
+    res = relay(repo, "diff", "intro", "--base-at", delivered)
+    assert res.returncode == 2 and "--base-at reads the series' history, so it needs --base" in res.stderr
+    res = relay(repo, "diff", "intro", "--against", str(series), "--base", str(series), "--base-at", "no-such-rev")
+    assert res.returncode == 2 and "cannot read" in res.stderr and "at no-such-rev" in res.stderr
+
+
 def test_the_patterns_are_the_other_tools(make_repo):
     """The citation pattern is bib-merge's, the marker drift-check's."""
     RELAY = load_relay()

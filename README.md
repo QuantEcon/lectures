@@ -274,7 +274,9 @@ After a series cuts over, its own repository keeps receiving its `lectures/` fol
 | --- | --- |
 | `tools/relay transform SITE --out DIR` | Write the series-shaped tree to `DIR/lectures/`. It reads the series' own bibliography, and its copy of a lecture when two spellings of one path became one pool path, from `mirror/<key>/` at its pin (run `tools/sync <key>` first), or from `--base DIR`. |
 | `tools/relay diff SITE` | Compare the tree with `mirror/<key>/lectures/` at its pin, or with a checkout of the series (`--against DIR`). Exit 0 when every difference is explained (the pool or a watched copy lagging, a consumer's lag or link forms, a marked addition, appended bibliography entries), 1 on an unexplained one, 2 on an error. `--json FILE` writes the report. |
+| `tools/relay diff SITE --strict` | Fail on any difference, explained or not: the gate at a series' freeze, where its first delivery must change nothing. The series' files a delivery leaves alone are no difference. |
 | `tools/relay … --at COMMIT` | Read the pool, the sites and the ledger at a commit instead of the working tree. |
+| `tools/relay … --base DIR --base-at REV` | Read the series' bibliography and spellings from a checkout's history at REV instead of its working tree: after a cutover, the series' commit a delivery was made from, so the check after a delivery does not read them from the tree it checks. |
 
 ## Running the bibliography merge
 

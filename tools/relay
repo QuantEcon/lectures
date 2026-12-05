@@ -86,14 +86,21 @@ Every difference is classified:
 
 Usage
 -----
-    tools/relay transform SITE --out DIR [--at COMMIT] [--base DIR]
-    tools/relay diff SITE [--at COMMIT] [--base DIR] [--against DIR] [--json FILE]
+    tools/relay transform SITE --out DIR [--at COMMIT] [--base DIR [--base-at REV]]
+    tools/relay diff SITE [--at COMMIT] [--base DIR [--base-at REV]] [--against DIR] [--strict] [--json FILE]
 
 ``--at COMMIT`` reads the pool, the sites and the ledger at a commit of
-this repository instead of the working tree.
+this repository instead of the working tree. ``--base-at REV`` reads the
+base from the history of ``--base``, a checkout of the series, at REV:
+after a cutover, the series' commit a delivery was made from, so the check
+after it does not read its bibliography and spellings from the tree it
+checks. ``--strict`` makes ``diff`` fail on any difference, explained or
+not: the gate at a series' freeze, where the first delivery must change
+nothing. The series' files a delivery leaves alone are no difference.
 
-Exit status: 0 done (``diff``: nothing unexplained), 1 ``diff`` found an
-unexplained difference, 2 an error (a missing or lagging mirror, a site
+Exit status: 0 done (``diff``: nothing unexplained, or with ``--strict``
+no difference), 1 ``diff`` found an unexplained difference (with
+``--strict``, any difference), 2 an error (a missing or lagging mirror, a site
 that is no series, rewrites that do not invert, an output folder in use).
 It never commits anything.
 """
@@ -612,14 +619,16 @@ def classify(tree: Tree, theirs: Path, root: Path, pin=None):
 # --------------------------------------------------------------------------- #
 # Reading the pool at a commit                                                #
 # --------------------------------------------------------------------------- #
-def at_commit(commit: str, into: Path) -> str:
+def at_commit(commit: str, into: Path, repo: Path = ROOT, paths=("lectures", "sites", "sync"), what="the pool") -> str:
+    """Extract ``paths`` of ``repo`` at ``commit`` into ``into``; return the
+    commit's full SHA."""
     try:
-        sha_ = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        sha_ = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
                               check=True, capture_output=True, text=True).stdout.strip()
-        data = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", sha_, "lectures", "sites", "sync"],
+        data = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha_, *paths],
                               check=True, capture_output=True).stdout
-    except subprocess.CalledProcessError as exc:
-        raise RelayError(f"cannot read the pool at {commit}: {(exc.stderr or b'').strip()!r}") from None
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise RelayError(f"cannot read {what} at {commit}: {(getattr(exc, 'stderr', b'') or b'').strip()!r}") from None
     with tarfile.open(fileobj=io.BytesIO(data)) as tar:
         for member in tar.getmembers():
             if member.name.startswith("/") or ".." in member.name.split("/") or not (member.isfile() or member.isdir()):
@@ -653,10 +662,14 @@ def build_parser():
     d.add_argument("site")
     d.add_argument("--against", type=Path, help="a series checkout (its root) to compare with, not the mirror")
     d.add_argument("--json", type=Path)
+    d.add_argument("--strict", action="store_true", help="fail on any difference, explained or not: the gate at a "
+                   "series' freeze, where the first delivery must change nothing")
     for q in (t, d):
         q.add_argument("--at", help="read the pool at this commit, not the working tree")
         q.add_argument("--base", type=Path, help="the series tree the bibliography and spellings are read from "
                        "(its root; default mirror/<site>/)")
+        q.add_argument("--base-at", metavar="REV", help="read the base from --base's git history at REV (after a "
+                       "cutover, the series' commit the delivery was made from), not its working tree")
     return p
 
 
@@ -671,6 +684,13 @@ def run(args) -> int:
         pin = (state.get(args.site) or {}).get("sha")
         default_base = ROOT / "mirror" / args.site
         base = args.base or default_base
+        base_commit = None
+        if args.base_at:
+            if args.base is None:
+                raise RelayError("--base-at reads the series' history, so it needs --base, a checkout of the series")
+            base = Path(tmp) / "base"
+            base.mkdir()
+            base_commit = at_commit(args.base_at, base, repo=args.base, paths=("lectures",), what=f"{args.base}")
         if args.base is None or (args.command == "diff" and args.against is None):
             mark = default_base / ".pin"
             got = mark.read_text(encoding="utf-8").strip() if mark.is_file() else None
@@ -694,7 +714,8 @@ def run(args) -> int:
             raise RelayError(f"{theirs} does not exist")
         found = classify(tree, theirs, root, pin if args.against is None else None)
         series_at = f"{args.site} at {pin[:7]}" if args.against is None else f"{theirs_root}"
-        print(f"relay diff {args.site}: {where} against {series_at}")
+        print(f"relay diff {args.site}: {where} against {series_at}"
+              + (f", the base read at {base_commit[:7]}" if base_commit else ""))
         by = Counter(c for c, _, _ in found)
         for heading, classes in (("Unexplained", UNEXPLAINED), ("Explained", EXPLAINED), ("Left as it is", ("unlisted", "unused"))):
             rows = [f for f in found if f[0] in classes]
@@ -709,14 +730,18 @@ def run(args) -> int:
                    f"{unexplained} unexplained, {explained} explained"
                    + (f" ({', '.join(f'{c} {by[c]}' for c in EXPLAINED if by[c])})" if explained else "")
                    + f"; {by['unlisted'] + by['unused']} of the series' files left as they are")
+        differences = unexplained + explained
+        if args.strict:
+            summary += "; strict: " + (f"{differences} differences, and any fails" if differences else "no difference")
         print("\n" + summary)
         if args.json:
             args.json.write_text(json.dumps({
                 "site": args.site, "pool": commit or head(), "series_pin": pin if args.against is None else None,
+                "base_commit": base_commit, "strict": bool(args.strict),
                 "files": len(tree.files), "equal": equal, "unexplained": unexplained, "explained": explained,
                 "differences": [{"class": c, "path": f"lectures/{r}", "detail": d} for c, r, d in found],
             }, indent=2) + "\n", encoding="utf-8")
-        return 1 if unexplained else 0
+        return 1 if unexplained or (args.strict and differences) else 0
 
 
 def main(argv=None) -> int:
