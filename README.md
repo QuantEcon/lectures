@@ -93,6 +93,7 @@ The repository is organised around three layers.
 │   ├── site-compare  # a monorepo site build against a series' own build, every difference classified
 │   ├── consumer-expected # a consumer site's (dp's) expected differences, generated from its sources for site-compare
 │   ├── shadow        # a shadow build's reference (the release, or the series' own build), lag, archives, environment delta and summary
+│   ├── relay         # the relay's transform: a site's state in the pool as its series' lectures/ tree, and its diff with the series
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
     ├── sync.yml         # daily job that refreshes the pinned SHAs (pin-only)
@@ -262,6 +263,21 @@ Each published site is a folder in [`sites/`](sites/README.md): its series' `_co
 | `uv run --script tools/shadow release --site programming --shadowed "$SHADOWED" --tag publish-2026oct12 --run 46345650663 --meta meta.json`, then `lag`, `extract`, `extract-build`, `merge`, `env` and `summary` | What `shadow.yml` runs around the build and the comparison: `release` refuses a run that is never shadowed and records the release's commit, the series' pin and, with `--run`, the series' build; `lag` lists the lectures changed between each reference's commit and the pin (site-compare's `--lag`), the series' other changes, and the pool lectures promoted at an older commit; `extract` and `extract-build` check an archive against its checksum or GitHub's digest and unpack it with nothing outside its folder; `merge` joins the two comparisons, each difference judged once; `env` and `summary` write the environment delta and the run's summary. `release`, `lag` and `env` read GitHub (`gh api`, and git for the series' trees). |
 
 [`sites/README.md`](sites/README.md) has the `jb build` command, the build in CI and its cache, the execution report's fields, every deviation from the series' files and why, and the cross-reference rules.
+
+## The relay's transform
+
+After a series cuts over, its own repository keeps receiving its `lectures/` folder from here, for its translated editions' sync and as a backup: the relay (QuantEcon/project-monorepo#81). [`tools/relay`](tools/relay) is its transform, and the check that the transform is exact before a cutover. It reads the pool and never writes to it; delivering the tree to the series (by pull request, with a lint, a queue and notices) and the daily check's workflow come later.
+
+`tools/relay transform SITE` writes what the series' repository would hold for the site's state in the pool: the lectures its `sites/<key>/_toc.yml` lists, with each ledger entry's `rewrites` undone so every asset path is written as the series wrote it; the files they use, at the series' paths; the site's own pages and files; the contents as the site publishes them; the configuration without the site's `# site addition` lines; and the bibliography, the series' own file with the pool's entry appended for each key a delivered page cites that the file lacks (the owner's decision of 2026-12-04). A consumer site with `local_links: true` (dp) gets the text its build reads. `tools/relay diff SITE` compares that with the series at its pin and classifies every difference; before a series' cutover it should find none. A delivery only writes the files the tree holds, so a series file the tree does not hold (an orphaned figure, a file a lecture links by its GitHub address) is listed as left as it is. The tool reads the working tree as strictly as an archive at a commit: a contents entry that is no plain lecture name, a ledger path that leaves the pool, or a file that is a link stops it.
+
+| Command | What it does |
+| --- | --- |
+| `tools/relay transform SITE --out DIR` | Write the series-shaped tree to `DIR/lectures/`. It reads the series' own bibliography, and its copy of a lecture when two spellings of one path became one pool path, from `mirror/<key>/` at its pin (run `tools/sync <key>` first), or from `--base DIR`. |
+| `tools/relay diff SITE` | Compare the tree with `mirror/<key>/lectures/` at its pin, or with a checkout of the series (`--against DIR`). Exit 0 when every difference is explained (the pool or a watched copy lagging, a consumer's lag or link forms, a marked addition, appended bibliography entries), 1 on an unexplained one, 2 on an error. `--json FILE` writes the report. |
+| `tools/relay diff SITE --strict` | Fail on any difference, explained or not: the gate at a series' freeze, where its first delivery must change nothing. The series' files a delivery leaves alone are no difference. |
+| `tools/relay … --at COMMIT` | Read the pool, the sites and the ledger at a commit instead of the working tree. |
+| `tools/relay diff SITE --against DIR --delivered REV` | The check after a delivery: DIR, a checkout of the series, holds a delivery of the tree made from its commit REV, which is the base. No difference in a file the tree holds is explained, since the delivery wrote each: it is `bypassed`, a commit that did not come through the relay. |
+| `tools/relay … --base DIR --base-at REV` | Read the series' bibliography and spellings from a checkout's history at REV instead of its working tree: after a cutover, the series' commit a delivery was made from, so the check after a delivery does not read them from the tree it checks. |
 
 ## Running the bibliography merge
 
