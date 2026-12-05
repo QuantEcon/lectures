@@ -23,6 +23,11 @@ on:
       - '.github/workflows/**'
       - '.github/dependabot.yml'
       - 'sites/*/site.yml'
+      # test_stage_old_paths.py pins each site's old-path map on the real
+      # ledger and tocs, so a change that shrinks or grows one runs the suite
+      # and fails until the pinned number is updated on purpose.
+      - 'sync/ledger.yml'
+      - 'sites/*/_toc.yml'
   workflow_dispatch:
 
 permissions:
