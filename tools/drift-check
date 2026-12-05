@@ -133,9 +133,11 @@ reference (QuantEcon/project-monorepo#104, decision D3), as promote's
 ``watched_lecture`` and ``watched_file`` judge them against the row's
 baseline (its ``digest``, and the pool as it was then: the row's ``pool``,
 else the switch's): unchanged and the pool's, nothing; unchanged while the
-pool moved on (or the copy was an earlier version), ``stale-copy``, info;
-changed to the pool's text (its rewrites replayed, or its asset paths
-normalised), ``converged``, info; changed otherwise, ``diverged`` (a
+pool moved on, or changed to an earlier version of the pool's (any the
+pool's git history holds, so the workflow fetches all of it),
+``stale-copy``, info; changed to the pool's text (its rewrites replayed, or
+its asset paths normalised), ``converged``, info; changed to text the pool
+never had, ``diverged`` (a
 file's, ``asset-diverged``), drift, whose issue says to port the change to
 the pool, revert it in the series, or accept it as a variant with
 ``tools/promote --accept-copy``; gone, ``source-removed``, drift. A name
@@ -984,8 +986,8 @@ def check_watched_lectures(key: str, entry: dict, findings: list, consumers=()):
         elif state == "stale":
             findings.append(Finding(
                 "info", "stale-copy", key,
-                f"{key}: the {series} copy is not the pool's lecture as it stands (it is unchanged, or back at the "
-                f"pool's earlier text, while the pool moved on) — {series} is stale",
+                f"{key}: the {series} copy is not the pool's lecture as it stands (it is unchanged, or at an earlier "
+                f"version of the pool's lecture, while the pool moved on) — {series} is stale",
                 data={"series": series, "path": path},
             ))
         elif state == "converged":
@@ -1003,8 +1005,8 @@ def check_watched_lectures(key: str, entry: dict, findings: list, consumers=()):
                 f"{key}: the {series} copy lectures/{path} no longer matches the pool's lecture",
                 detail=(
                     f"{key} is the pool's ({since}): the pool is its source of truth, and {series}'s copy is "
-                    f"watched against it. The copy was recorded as the same lecture and has since been edited on its "
-                    f"own. Port the change to the pool by pull request, revert it in {series}, or accept it as a "
+                    f"watched against it. The copy was recorded as the same lecture and has since changed to text "
+                    f"the pool's lecture has never had: it was edited on its own. Port the change to the pool by pull request, revert it in {series}, or accept it as a "
                     f"variant with {accept} (at {series}'s own cutover a variant is dropped, and its site publishes "
                     "the pool's text)."
                 ),
@@ -1047,8 +1049,8 @@ def check_watched_files(pool_rel: str, meta: dict, findings: list, consumers=())
         elif state == "stale":
             findings.append(Finding(
                 "info", "stale-copy", pool_rel,
-                f"lectures/{pool_rel}: the {series} copy is not the pool's file as it stands (the pool moved on) — "
-                f"{series} is stale",
+                f"lectures/{pool_rel}: the {series} copy is not the pool's file as it stands (it is unchanged, or "
+                f"at an earlier version of the pool's file, while the pool moved on) — {series} is stale",
                 data={"series": series, "path": path},
             ))
         elif state == "converged":
@@ -1065,7 +1067,7 @@ def check_watched_files(pool_rel: str, meta: dict, findings: list, consumers=())
                 f"lectures/{pool_rel}: the {series} copy lectures/{path} no longer matches the pool's file",
                 detail=(
                     f"lectures/{pool_rel} is the pool's: the pool is its source of truth, and {series}'s copy is "
-                    f"watched against it. The copy has changed on its own. Port the change to the pool by pull "
+                    f"watched against it. The copy has changed to bytes the pool's file has never had. Port the change to the pool by pull "
                     f"request, revert it in {series}, or accept it as a variant with {accept}."
                 ),
                 diff=unified_diff(pool_bytes or b"", cur, f"lectures/{pool_rel}", f"{series}/lectures/{path}"),

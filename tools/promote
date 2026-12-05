@@ -251,6 +251,7 @@ import os
 import posixpath
 import re
 import shutil
+import subprocess
 import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -2320,8 +2321,41 @@ def replay_rewrites(text: str, rewrites) -> str:
 # the switch's (``switched_at.pool``, a file's record ``digest``). A row
 # ``--accept-copy`` records for a copy that is not the pool's is marked
 # ``variant: true``. The drift-check reports each state below; the switch
-# lists the copies it keeps that already differ.
+# lists the copies it keeps that already differ. A copy changed to a version
+# the pool's lecture or file has had (its git history) is behind the pool, not
+# edited on its own: a series that took a pool edit the pool has since moved
+# past is ``stale``, never ``diverged`` (the review of QuantEcon/lectures#158,
+# S2).
 WATCHED_STATES = ("current", "stale", "converged", "diverged", "removed", "differs")
+_POOL_HISTORY: dict = {}
+
+
+def pool_history(rel: str) -> frozenset:
+    """The git object names of every version the pool's file
+    ``lectures/<rel>`` has had on this checkout's branch: each commit of its
+    first-parent line that set it, a merge by its result, so a pull
+    request's own commits, which the pool never had, are not read. None
+    outside a git checkout. A shallow checkout holds only part of the
+    history, so the drift-check workflow fetches all of it
+    (``fetch-depth: 0``)."""
+    if rel not in _POOL_HISTORY:
+        try:
+            log = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "log", "--first-parent", "-m", "--format=", "--raw", "--no-abbrev",
+                 "--no-renames", "--", f"lectures/{rel}"],
+                capture_output=True, text=True,
+            ).stdout
+        except OSError:
+            log = ""
+        _POOL_HISTORY[rel] = frozenset(line.split()[3] for line in log.splitlines() if line.startswith(":"))
+    return _POOL_HISTORY[rel]
+
+
+def in_pool_history(rel: str, data: bytes) -> bool:
+    """Whether ``data`` is a version the pool's file ``lectures/<rel>`` has
+    had: its git object name (SHA-1, as GitHub's repositories name them) is
+    in ``pool_history``, so no version is read."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() in pool_history(rel)
 
 
 def watched_lecture(slug: str, row, entry):
@@ -2332,10 +2366,11 @@ def watched_lecture(slug: str, row, entry):
       as it stands (``rewrites`` replayed, or its asset paths normalised), or
       at a baseline accepted later (the row's ``pool``) that still holds;
     * ``stale``: unchanged, while the pool's lecture is past it; or changed
-      to the pool's lecture as it was at its baseline, while the pool moved on;
+      to an earlier version of the pool's lecture (as it was at its baseline,
+      or any version in ``pool_history``), while the pool moved on;
     * ``converged``: changed, and now the pool's lecture (``exact`` when the
       rewrites alone make it so);
-    * ``diverged``: changed to anything else;
+    * ``diverged``: changed to text the pool's lecture has never had;
     * ``removed``: gone upstream."""
     series = str(row.get("series"))
     try:
@@ -2371,6 +2406,15 @@ def watched_lecture(slug: str, row, entry):
         hashlib.sha256(rewritten).hexdigest() == baseline
     ):
         return "stale", False
+    # At any other version the pool's lecture has had (as it is, or with its
+    # asset paths normalised): behind it, as above.
+    if rewritten is not None:
+        try:
+            texts = (rewritten, normalised_text(series, slug).encode("utf-8"))
+        except (OSError, UnicodeDecodeError):
+            texts = (rewritten,)
+        if any(in_pool_history(f"{slug}.md", t) for t in texts):
+            return "stale", False
     return "diverged", False
 
 
@@ -2396,7 +2440,7 @@ def watched_file(dest: str, row, meta):
     if digest == pool_digest:
         return "converged", True
     baseline = accepted or meta.get("digest")
-    if baseline and pool_digest != baseline and digest == baseline:
+    if (baseline and pool_digest != baseline and digest == baseline) or in_pool_history(dest, f.read_bytes()):
         return "stale", True
     return "diverged", True
 

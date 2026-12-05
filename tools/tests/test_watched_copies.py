@@ -27,7 +27,7 @@ import sys
 import pytest
 import yaml
 
-from conftest import lecture_text
+from conftest import GIT_ID, TOOLS_DIR as TOOLS, git, lecture_text
 from test_switch_source import (
     CASES, COMMON, EDITED, GPU_V1, POOL_VENN, SHARED_GPU, VENN, assets, estate, files, gpu_lecture, names_series,
     promoted, sha256, today,
@@ -54,6 +54,15 @@ def pool_edit(repo, rel, old, new):
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
+def commit_pool(repo, message):
+    """Commit the pool as it stands: its git history then holds this
+    version of each pool file."""
+    if not (repo.root / ".git").exists():
+        git(repo.root, "init", "-q", "-b", "main")
+    git(repo.root, "add", "lectures")
+    git(repo.root, *GIT_ID, "commit", "-q", "--allow-empty", "-m", message)
+
+
 def lines_of(res, *kinds):
     return [line for line in res.stdout.splitlines() if any(f"[{k}]" in line for k in kinds)]
 
@@ -71,7 +80,8 @@ def test_watched_copy_after_a_switch(make_repo):
     dc = repo.drift_check()
     assert dc.returncode == 0, dc.stdout
     assert ("[stale-copy] lectures/pandas_panel.md: the intermediate copy is not the pool's lecture as it stands (it "
-            "is unchanged, or back at the pool's earlier text, while the pool moved on) — intermediate is stale") in dc.stdout
+            "is unchanged, or at an earlier version of the pool's lecture, while the pool moved on) — intermediate is "
+            "stale") in dc.stdout
 
     # intermediate takes the edit: converged, exactly once the rewrites are
     # replayed (its copy names the figure at its own path).
@@ -124,8 +134,9 @@ def test_watched_file_after_a_switch(make_repo):
     repo.pool(POOL_VENN).write_bytes(b"venn, redrawn in the pool")
     dc = repo.drift_check()
     assert dc.returncode == 0, dc.stdout
-    assert (f"[stale-copy] lectures/{POOL_VENN}: the intermediate copy is not the pool's file as it stands (the "
-            "pool moved on) — intermediate is stale") in dc.stdout
+    assert (f"[stale-copy] lectures/{POOL_VENN}: the intermediate copy is not the pool's file as it stands (it is "
+            "unchanged, or at an earlier version of the pool's file, while the pool moved on) — intermediate is "
+            "stale") in dc.stdout
 
     repo.mirror_file("intermediate", VENN, b"venn, redrawn in the pool")
     dc = repo.drift_check()
@@ -148,6 +159,90 @@ def test_watched_file_after_a_switch(make_repo):
     dc = repo.drift_check()
     assert dc.returncode == 1
     assert f"[source-removed] lectures/{POOL_VENN}: the intermediate copy lectures/{VENN} was removed upstream" in dc.stdout
+
+
+@pytest.mark.parametrize("history", [True, False, "no git"])
+def test_a_copy_that_took_a_pool_edit_is_stale_once_the_pool_moves_on(make_repo, history):
+    # S2 of the review of QuantEcon/lectures#158: the pool takes edit A,
+    # intermediate's copies take it too (converged, not accepted), and the
+    # pool takes edit B. Each copy is at a version the pool's lecture or file
+    # has had: behind it, `stale-copy`, information, never `diverged`. The
+    # check reads those versions from the pool's git history; with none (no
+    # checkout, or a shallow one, or no git to read it) the copy reads as
+    # diverged, which is why drift-check.yml fetches all of it.
+    repo = switched(make_repo)
+    env = {"PATH": str(repo.root / "no-git")} if history == "no git" else None
+
+    def commit(message):
+        if history:
+            commit_pool(repo, message)
+
+    commit("programming's switch")
+    pool_edit(repo, "pandas_panel.md", "# Pandas panel", "# Pandas panel, edit A")
+    repo.pool(POOL_VENN).write_bytes(b"venn, edit A")
+    commit("edit A")
+    # The figure's path spelled from the root, as some series do: the pool's
+    # text once asset paths are normalised.
+    repo.lecture("intermediate", "pandas_panel", lecture_text("Pandas panel, edit A", refs=["/" + VENN]))
+    repo.mirror_file("intermediate", VENN, b"venn, edit A")
+    dc = repo.drift_check()
+    assert dc.returncode == 0, dc.stdout
+    assert ("[converged] lectures/pandas_panel.md: the intermediate copy changed and now matches the pool's lecture "
+            "up to asset path spelling") in dc.stdout
+    assert f"[converged] lectures/{POOL_VENN}: the intermediate copy changed and now matches the pool's file" in dc.stdout
+
+    pool_edit(repo, "pandas_panel.md", "edit A", "edit B")
+    repo.pool(POOL_VENN).write_bytes(b"venn, edit B")
+    commit("edit B")
+    dc = repo.run("drift-check", env=env)
+
+    if history is True:
+        assert dc.returncode == 0, dc.stdout
+        assert ("[stale-copy] lectures/pandas_panel.md: the intermediate copy is not the pool's lecture as it stands "
+                "(it is unchanged, or at an earlier version of the pool's lecture, while the pool moved on)") in dc.stdout
+        assert (f"[stale-copy] lectures/{POOL_VENN}: the intermediate copy is not the pool's file as it stands (it "
+                "is unchanged, or at an earlier version of the pool's file, while the pool moved on)") in dc.stdout
+        assert "diverged]" not in dc.stdout
+        # Taken back to edit A's text exactly, its rewrites replayed: stale too.
+        repo.lecture("intermediate", "pandas_panel", lecture_text("Pandas panel, edit A", refs=[VENN]))
+        assert "[stale-copy] lectures/pandas_panel.md" in repo.drift_check().stdout
+        # A version the pool never had is still drift.
+        repo.mirror_file("intermediate", VENN, b"venn, edit C, intermediate's own")
+        dc = repo.drift_check()
+        assert dc.returncode == 1
+        assert f"[asset-diverged] lectures/{POOL_VENN}: the intermediate copy" in dc.stdout
+    else:
+        assert dc.returncode == 1, dc.stdout
+        assert "[diverged] lectures/pandas_panel.md: the intermediate copy" in dc.stdout
+        assert f"[asset-diverged] lectures/{POOL_VENN}: the intermediate copy" in dc.stdout
+
+
+def test_the_pools_history_is_its_branchs_not_a_pull_requests(make_repo):
+    # A pull request merged with a merge commit brings its own commits into
+    # the history; the pool had only the merge's result. A copy at a
+    # version the pull request passed through is diverged; at the merge's
+    # result, once the pool moved on, stale. And drift-check.yml fetches the
+    # whole history for its check.
+    repo = switched(make_repo)
+    commit_pool(repo, "programming's switch")
+    git(repo.root, "checkout", "-q", "-b", "pr")
+    repo.pool(POOL_VENN).write_bytes(b"venn, a draft")
+    commit_pool(repo, "a draft")
+    repo.pool(POOL_VENN).write_bytes(b"venn, reviewed")
+    commit_pool(repo, "reviewed")
+    git(repo.root, "checkout", "-q", "main")
+    git(repo.root, *GIT_ID, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+    repo.pool(POOL_VENN).write_bytes(b"venn, later")
+    commit_pool(repo, "later")
+
+    repo.mirror_file("intermediate", VENN, b"venn, a draft")
+    assert f"[asset-diverged] lectures/{POOL_VENN}" in repo.drift_check().stdout
+    repo.mirror_file("intermediate", VENN, b"venn, reviewed")
+    assert f"[stale-copy] lectures/{POOL_VENN}" in repo.drift_check().stdout
+
+    workflow = yaml.safe_load((TOOLS / ".." / ".github" / "workflows" / "drift-check.yml").read_text(encoding="utf-8"))
+    (checkout,) = [s for s in workflow["jobs"]["check"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout")]
+    assert checkout["with"]["fetch-depth"] == 0
 
 
 def test_a_cut_over_series_row_is_never_read_as_a_watched_copy(make_repo):

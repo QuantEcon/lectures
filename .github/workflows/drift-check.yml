@@ -113,6 +113,10 @@ jobs:
           # A workflow_run event carries the default branch's current commit,
           # which already includes the pins the sync just pushed.
           ref: ${{ github.event_name == 'workflow_run' && github.event.repository.default_branch || github.ref }}
+          # The whole history: the check reads every version a pool lecture or
+          # file has had, so that a watched copy at an earlier one is behind the
+          # pool (stale-copy), not edited on its own (QuantEcon/project-monorepo#104).
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
