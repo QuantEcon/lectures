@@ -1876,6 +1876,40 @@ def test_a_plot_placed_again_outside_its_output_is_not_a_static_figure(tmp_path)
     assert res.returncode == 0 and classes(report) == [("page.html", "figure-bytes", "reported")], classes(report)
 
 
+def test_a_glued_plot_whose_cell_shows_no_output_is_not_a_static_figure(tmp_path):
+    # myst-nb names an image a cell outputs after its content's SHA-256, so a
+    # plot that renders differently has another name in the other build.
+    def make(root, data):
+        name = f"_images/{hashlib.sha256(data).hexdigest()}.png"
+        add_file(build(root, pages={"page.html": raw_page(f'<figure><img src="{name}"></figure>'),
+                                    "other.html": page(figures=0)}), name, data)
+        return root
+    res, report = run(make(tmp_path / "a", PNG), make(tmp_path / "b", PNG + b"x"), tmp_path)
+    assert res.returncode == 0 and classes(report) == [("page.html", "figure-bytes", "reported")], classes(report)
+
+
+HASH = "0123456789abcdef" * 4
+
+
+@pytest.mark.parametrize("name, check, cls", [
+    (f"_images/{HASH}.png", "figure-bytes", "reported"),
+    (f"_images/{HASH}.svg", "figure-bytes", "reported"),
+    # Not a SHA-256 name, or not myst-nb's folder: a figure directive's file.
+    (f"_images/{HASH[:63]}.png", "static-figures", "defect"),
+    (f"_images/{HASH}0.png", "static-figures", "defect"),
+    (f"_images/{HASH.upper()}.png", "static-figures", "defect"),
+    (f"_images/a{HASH}.png", "static-figures", "defect"),
+    (f"_static/{HASH}.png", "static-figures", "defect"),
+])
+def test_only_an_image_named_by_its_hash_in_images_is_executed_wherever_it_is(tmp_path, name, check, cls):
+    html = raw_page(f'<figure><img src="{name}"></figure>')
+    ref, cand = two(tmp_path, html, html)
+    add_file(ref, name, PNG)
+    add_file(cand, name, PNG + b"x")
+    res, report = run(ref, cand, tmp_path)
+    assert classes(report) == [("page.html", check, cls)], classes(report)
+
+
 def test_an_image_in_the_pages_chrome_is_not_a_static_figure(tmp_path):
     html = raw_page('<header><img src="_images/fig1.png"></header><figure><img src="_images/fig0.png"></figure>')
     ref, cand = two(tmp_path, html, html)

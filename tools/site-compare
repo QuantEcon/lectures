@@ -63,10 +63,13 @@ The checks:
                  the images of a page's main content outside every cell
                  output and the page's chrome (a figure or image directive's
                  file, which no execution makes, so it is the same file in
-                 any environment), each a file of the build. An image the
-                 page also shows in a cell's output is that output, placed
-                 again (myst-nb's ``glue:figure``), and not one. A file one
-                 build lacks is the figures and targets checks'. It blocks
+                 any environment), each a file of the build. An image
+                 myst-nb wrote is executed output wherever the page places
+                 it, and not one: a file it names after its content's
+                 SHA-256 (``_images/<64 hex>.png``), or one the page also
+                 shows in a cell's output (``glue:figure``, which places an
+                 output again). A file one build lacks is the figures and
+                 targets checks'. It blocks
                  where figure-bytes, only reported, could not: dp's
                  short_path, its HTML unchanged, showed two wrong graphs,
                  the pool's copies (QuantEcon/lecture-python-intro#884). A
@@ -237,6 +240,9 @@ ENV_PATH = re.compile(r"(?:/home/runner|/opt/conda|/usr/share/miniconda|/__w)\S*
 WARN = re.compile(r"\b\w*(?:Warning|Error|Exception)\b\s*:|^\s*WARNING\b|Traceback \(most recent call last\)",
                   re.M)
 ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
+# An image a cell outputs: myst-nb names each after its content's SHA-256,
+# where Sphinx keeps a figure directive's file name.
+EXECUTED_IMAGE = re.compile(r"_images/[0-9a-f]{64}\.\w+")
 SOURCE_REPO = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?:blob|edit|tree|raw|commits)/[^/]+/(?P<path>.*)$")
 LAUNCH = re.compile(r"colab\.research\.google\.com|(^|/)_notebooks/|(^|/)_pdf/|\.ipynb(\?|#|$)|\.pdf(\?|#|$)")
 # Files every build writes differently or that the checks above read in
@@ -629,11 +635,14 @@ def static_figures(page: "Page", rel: str, base):
     """A page's static figures, in order: the images of its main content
     outside every cell output and the page's chrome (a figure or image
     directive's file, which no execution makes), each a file of the build:
-    not one at another address, nor a ``data:`` URI. An image the page also
-    shows in a cell's output is that output, placed again (myst-nb's
-    ``glue:figure``), so it is not one."""
+    not one at another address, nor a ``data:`` URI. An image myst-nb wrote
+    is executed output wherever the page places it, so it is not one: a file
+    named after its content's hash (EXECUTED_IMAGE), as a ``glue:figure``
+    whose cell shows no output is, or one the page also shows in a cell's
+    output."""
     shown = {resolve(rel, s, base) for s in page.output_imgs}
-    return [s for s in page.static_imgs if (t := resolve(rel, s, base)) and t not in shown]
+    return [s for s in page.static_imgs
+            if (t := resolve(rel, s, base)) and t not in shown and not EXECUTED_IMAGE.fullmatch(t)]
 
 
 # What a renumber entry sets aside, until every entry has run: a character
