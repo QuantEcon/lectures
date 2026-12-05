@@ -2,14 +2,15 @@
 every difference classified (QuantEcon/project-monorepo#26).
 
 The fixtures are two small HTML builds written here: pages with prose, cell
-outputs, figures, links and a "View Source" link; an objects.inv; a redirects
-file; notebooks. Each test plants one difference in the candidate and checks
+outputs, static figures and executed plots, links and a "View Source" link;
+an objects.inv; a redirects file; notebooks. Each test plants one difference in the candidate and checks
 how it is classified. No build is run.
 """
 
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import subprocess
@@ -27,9 +28,13 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 
 def page(prose=("A paragraph.", "Another paragraph."), outputs=("[1. 2. 3.]",), figures=1,
          links=("other.html",), ext=("https://example.org/",),
-         source="https://github.com/QuantEcon/lecture-dp/blob/main/lectures/page.md"):
+         source="https://github.com/QuantEcon/lecture-dp/blob/main/lectures/page.md", plots=0):
+    """A lecture's page: ``figures`` static figures (a figure directive's
+    image, outside any output) and ``plots`` executed plots (each in a cell's
+    output)."""
     body = "".join(f"<p>{p}</p>" for p in prose)
     body += "".join(f'<div class="cell_output"><pre>{o}</pre></div>' for o in outputs)
+    body += "".join(f'<div class="cell_output"><img src="_images/plot{i}.png"></div>' for i in range(plots))
     body += "".join(f'<img src="_images/fig{i}.png">' for i in range(figures))
     body += "".join(f'<a class="reference internal" href="{l}">x</a>' for l in links)
     body += "".join(f'<a class="reference external" href="{l}">y</a>' for l in ext)
@@ -49,13 +54,15 @@ def notebook(*sources):
     return json.dumps({"cells": cells, "metadata": {"date": 1.0}, "nbformat": 4, "nbformat_minor": 5})
 
 
-def build(root: Path, pages=None, labels=("a", "b", "c"), redirects=None, notebooks=None, figure_bytes=PNG):
+def build(root: Path, pages=None, labels=("a", "b", "c"), redirects=None, notebooks=None, figure_bytes=PNG,
+          plot_bytes=PNG):
     root.mkdir(parents=True)
     for name, html in (pages if pages is not None else {"page.html": page(), "other.html": page(figures=0)}).items():
         (root / name).write_text(html, encoding="utf-8")
     (root / "_images").mkdir()
     for i in range(3):
         (root / "_images" / f"fig{i}.png").write_bytes(figure_bytes)
+        (root / "_images" / f"plot{i}.png").write_bytes(plot_bytes)
     (root / "objects.inv").write_bytes(objects_inv(labels))
     (root / "_rediraffe_redirected.json").write_text(json.dumps(redirects if redirects is not None else {"old.md": "page.md"}))
     (root / "_notebooks").mkdir()
@@ -117,9 +124,11 @@ def test_the_view_source_repository_is_normalised_but_the_path_is_not(tmp_path):
     assert res.returncode == 0 and report["differences"] == []
 
 
-def test_output_values_and_figure_pixels_are_reported_not_blocking(tmp_path):
-    pages = {"page.html": page(outputs=("[1. 2. 3.0000001]",)), "other.html": page(figures=0)}
-    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", pages=pages, figure_bytes=PNG + b"x"), tmp_path)
+def test_output_values_and_executed_plots_pixels_are_reported_not_blocking(tmp_path):
+    ref = {"page.html": page(plots=1), "other.html": page(figures=0)}
+    pages = {"page.html": page(outputs=("[1. 2. 3.0000001]",), plots=1), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=ref), build(tmp_path / "b", pages=pages, plot_bytes=PNG + b"x"),
+                      tmp_path)
     assert res.returncode == 0, classes(report)
     assert classes(report) == [("page.html", "figure-bytes", "reported"), ("page.html", "outputs", "reported")]
 
@@ -1767,3 +1776,119 @@ def test_an_address_starts_a_token(tmp_path):
     b = raw_page('<div class="cell_output"><pre>UserWarning: node a0x6f at 0x7f00aa</pre></div>')
     res, report = run(*two(tmp_path, a, b), tmp_path)
     assert ("page.html", "warnings", "defect") in classes(report), classes(report)
+
+
+# --- Static figures (QuantEcon/lecture-python-intro#884) --------------------
+# A figure directive's image is a file of the lecture's own, the same bytes in
+# any environment, so a change blocks; an executed plot's is only reported.
+
+def short(data):
+    return hashlib.sha256(data).hexdigest()[:12]
+
+
+@pytest.mark.parametrize("changed, want, rc", [
+    ({"figure_bytes": PNG + b"x"}, [("page.html", "static-figures", "defect")], 1),
+    ({"plot_bytes": PNG + b"x"}, [("page.html", "figure-bytes", "reported")], 0),
+])
+def test_a_changed_static_figure_blocks_and_a_changed_plot_is_reported(tmp_path, changed, want, rc):
+    pages = {"page.html": page(figures=1, plots=1), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=pages), build(tmp_path / "b", pages=pages, **changed), tmp_path)
+    assert res.returncode == rc and classes(report) == want, classes(report)
+    if rc:
+        [d] = report["differences"]
+        assert d["lines"] == [f"figure 1 of 1: _images/fig0.png {short(PNG)} -> _images/fig0.png {short(PNG + b'x')}"]
+
+
+def test_the_static_figure_that_changed_is_named_by_its_place(tmp_path):
+    pages = {"page.html": page(figures=2), "other.html": page(figures=0)}
+    ref, cand = build(tmp_path / "a", pages=pages), build(tmp_path / "b", pages=pages)
+    add_file(cand, "_images/fig1.png", PNG + b"x")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and [d["lines"] for d in report["differences"]] == [
+        [f"figure 2 of 2: _images/fig1.png {short(PNG)} -> _images/fig1.png {short(PNG + b'x')}"]]
+
+
+
+def test_two_static_figures_swapped_block_though_the_page_has_the_same_files(tmp_path):
+    pages = {"page.html": page(figures=2), "other.html": page(figures=0)}
+    ref, cand = build(tmp_path / "a", pages=pages), build(tmp_path / "b", pages=pages)
+    for root, first, second in ((ref, PNG, PNG + b"x"), (cand, PNG + b"x", PNG)):
+        add_file(root, "_images/fig0.png", first)
+        add_file(root, "_images/fig1.png", second)
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and [line.split(":")[0] for d in report["differences"] for line in d["lines"]] == [
+        "figure 1 of 2", "figure 2 of 2"], classes(report)
+
+@pytest.mark.parametrize("lines, want, rc", [
+    # An entry with a lines pattern sets aside the figure it names, and no other.
+    ("\n  lines: '^figure \\d+ of \\d+: _images/fig0\\.png '",
+     {("expected", "figure 1 of 2"), ("defect", "figure 2 of 2")}, 1),
+    ("", {("expected", "figure 1 of 2"), ("expected", "figure 2 of 2")}, 0),
+])
+def test_an_expected_entry_sets_a_static_figure_aside(tmp_path, lines, want, rc):
+    expected = tmp_path / "expected.yml"
+    expected.write_text("- reason: the lecture's own code rewrites it\n  checks: [static-figures]\n"
+                        f"  pages: ['page.html']{lines}\n")
+    pages = {"page.html": page(figures=2), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=pages), build(tmp_path / "b", pages=pages, figure_bytes=PNG + b"x"),
+                      tmp_path, "--expected", str(expected))
+    got = {(d["class"], line.split(":")[0]) for d in report["differences"] for line in d["lines"]}
+    assert res.returncode == rc and got == want, classes(report)
+
+
+def test_a_changed_static_figure_on_a_lag_page_is_lag(tmp_path):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b", figure_bytes=PNG + b"x"), tmp_path, "--lag", "page")
+    assert res.returncode == 0 and classes(report) == [("page.html", "static-figures", "lag")], classes(report)
+
+
+def test_a_static_figure_lost_for_a_plot_blocks_though_the_number_of_images_is_the_same(tmp_path):
+    a = {"page.html": page(figures=2), "other.html": page(figures=0)}
+    b = {"page.html": page(figures=1, plots=1), "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=a), build(tmp_path / "b", pages=b), tmp_path)
+    assert not any(d["check"] == "figures" for d in report["differences"]), classes(report)
+    assert [(d["class"], d["lines"]) for d in report["differences"] if d["check"] == "static-figures"] == [
+        ("defect", ["static figures: 2 -> 1"])]
+
+
+def test_a_plot_placed_again_outside_its_output_is_not_a_static_figure(tmp_path):
+    # myst-nb's glue:figure shows a cell's output again, in a figure.
+    glued = raw_page('<div class="cell_output"><img src="_images/plot0.png"></div>'
+                     '<figure><img src="_images/plot0.png"></figure>')
+    pages = {"page.html": glued, "other.html": page(figures=0)}
+    res, report = run(build(tmp_path / "a", pages=pages), build(tmp_path / "b", pages=pages, plot_bytes=PNG + b"x"),
+                      tmp_path)
+    assert res.returncode == 0 and classes(report) == [("page.html", "figure-bytes", "reported")], classes(report)
+
+
+def test_an_image_in_the_pages_chrome_is_not_a_static_figure(tmp_path):
+    html = raw_page('<header><img src="_images/fig1.png"></header><figure><img src="_images/fig0.png"></figure>')
+    ref, cand = two(tmp_path, html, html)
+    add_file(cand, "_images/fig1.png", PNG + b"x")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 0 and classes(report) == [("page.html", "figure-bytes", "reported")], classes(report)
+
+
+def test_a_static_figure_one_build_lacks_is_the_figures_checks_not_its_bytes(tmp_path):
+    ref, cand = build(tmp_path / "a"), build(tmp_path / "b")
+    (cand / "_images" / "fig0.png").unlink()
+    res, report = run(ref, cand, tmp_path)
+    assert ("page.html", "figures", "defect") in classes(report)
+    assert not any(d["check"] == "static-figures" for d in report["differences"]), classes(report)
+
+
+def test_an_image_at_another_address_does_not_shift_the_static_figures(tmp_path):
+    figure = '<figure><img src="_images/fig0.png"></figure>'
+    ref, cand = two(tmp_path, raw_page('<img src="https://assets.example.org/logo.svg">' + figure), raw_page(figure))
+    add_file(cand, "_images/fig0.png", PNG + b"x")
+    res, report = run(ref, cand, tmp_path)
+    assert [d["lines"] for d in report["differences"] if d["check"] == "static-figures"] == [
+        [f"figure 1 of 1: _images/fig0.png {short(PNG)} -> _images/fig0.png {short(PNG + b'x')}"]], classes(report)
+
+
+def test_a_static_figure_at_the_sites_own_address_is_compared(tmp_path):
+    html = raw_page('<figure><img src="https://example.org/site/_images/fig0.png"></figure>',
+                    head='<link rel="canonical" href="https://example.org/site/page.html">')
+    ref, cand = two(tmp_path, html, html)
+    add_file(cand, "_images/fig0.png", PNG + b"x")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and classes(report) == [("page.html", "static-figures", "defect")], classes(report)

@@ -21,12 +21,14 @@ releases). Every difference is classified:
   link target, which block whatever moved;
 * ``defect`` — a blocking difference nothing explains;
 * ``reported`` — a difference that never blocks: executed output values,
-  figure bytes, a new label (two of a series' own builds already differ in
-  outputs and pixels).
+  an executed plot's bytes, a new label (two of a series' own builds already
+  differ in outputs and pixels).
 
 What blocks (the owner, 2026-12-03): new or missing warnings, errors and
 tracebacks; a missing or extra figure; and any prose, code, link, label,
-structure, notebook or file difference not on a list. The checks:
+structure, notebook or file difference not on a list. A static figure whose
+bytes changed blocks too: it is the lecture's content, not a run's pixels.
+The checks:
 
 ``inventory``    files only in one build (pages, notebooks, other files);
 ``text``         a page's prose, with build ids set aside (UUIDs, long hashes,
@@ -57,7 +59,21 @@ structure, notebook or file difference not on a list. The checks:
                  ``WARNING`` lines and traceback headers in any output;
 ``figures``      the images on a page: their number, and an image file the
                  candidate's page names but lacks;
-``figure-bytes`` each ``_images/`` figure's bytes, in order (reported);
+``static-figures`` each static figure's bytes, in order, and their number:
+                 the images of a page's main content outside every cell
+                 output and the page's chrome (a figure or image directive's
+                 file, which no execution makes, so it is the same file in
+                 any environment), each a file of the build. An image the
+                 page also shows in a cell's output is that output, placed
+                 again (myst-nb's ``glue:figure``), and not one. A file one
+                 build lacks is the figures and targets checks'. It blocks
+                 where figure-bytes, only reported, could not: dp's
+                 short_path, its HTML unchanged, showed two wrong graphs,
+                 the pool's copies (QuantEcon/lecture-python-intro#884). A
+                 lecture whose own code writes such a file (intro's
+                 long_run_growth) needs an expected entry;
+``figure-bytes`` each other ``_images/`` figure's bytes, in order: executed
+                 plots (reported);
 ``outputs``      the text of cell outputs, with dates and durations set aside
                  (reported);
 ``labels``       the ``objects.inv`` label set: a lost label blocks (other
@@ -158,7 +174,8 @@ else:
     logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 CHECKS = ("inventory", "text", "code", "structure", "links", "canonical", "targets", "launch-links", "source-link",
-          "redirects", "warnings", "figures", "figure-bytes", "outputs", "labels", "notebooks", "pdf", "gpu")
+          "redirects", "warnings", "figures", "static-figures", "figure-bytes", "outputs", "labels", "notebooks", "pdf",
+          "gpu")
 # Never blocking: two of a series' own builds differ here.
 REPORTED = {"outputs", "figure-bytes"}
 # Never lag: these block whatever moved upstream.
@@ -238,6 +255,9 @@ class Page(HTMLParser):
         self.text = []
         self.code_blocks, self.output_blocks = [], []
         self.links, self.launch, self.sources, self.imgs, self.main_imgs = [], [], [], [], []
+        # The main content's images inside a cell's output, and those outside
+        # one and outside the page's chrome (a figure directive's, an image's).
+        self.output_imgs, self.static_imgs = [], []
         self.refresh = None
         self.script_target = None
         self.canonical = None
@@ -286,6 +306,10 @@ class Page(HTMLParser):
             self.imgs.append(src)
             if "main" in f or "output" in f:
                 self.main_imgs.append(src)
+                if "output" in f:
+                    self.output_imgs.append(src)
+                elif "chrome" not in f:
+                    self.static_imgs.append(src)
         # A new output block, and a new code block outside an output.
         if "cell_output" in cls or ("output" in cls and tag == "div"):
             self.output_blocks.append("")
@@ -601,6 +625,17 @@ def fallback(page: "Page", reference: "Page"):
     return list(dict.fromkeys(out))
 
 
+def static_figures(page: "Page", rel: str, base):
+    """A page's static figures, in order: the images of its main content
+    outside every cell output and the page's chrome (a figure or image
+    directive's file, which no execution makes), each a file of the build:
+    not one at another address, nor a ``data:`` URI. An image the page also
+    shows in a cell's output is that output, placed again (myst-nb's
+    ``glue:figure``), so it is not one."""
+    shown = {resolve(rel, s, base) for s in page.output_imgs}
+    return [s for s in page.static_imgs if (t := resolve(rel, s, base)) and t not in shown]
+
+
 # What a renumber entry sets aside, until every entry has run: a character
 # no page holds, so neither the text nor a plain normalise can fake it.
 RENUMBERED = "\x00"
@@ -745,11 +780,28 @@ def compare(ref: Path, cand: Path, entries=(), gpu=False):
             if t and not (cand / t).is_file():
                 missing.append(f"-{s}")
         add(rel, "figures", missing)
+
+        def sha(root, s):
+            t = resolve(rel, s, base)
+            p = root / t if t else None
+            return hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p and p.is_file() else None
+        # A static figure blocks when its bytes change; an executed one is
+        # only reported (figure-bytes).
+        st_a, st_b = static_figures(x, rel, base), static_figures(y, rel, base)
+        if len(st_a) != len(st_b):
+            add(rel, "static-figures", [f"static figures: {len(st_a)} -> {len(st_b)}"])
+        else:
+            changed = []
+            for i, (u, v) in enumerate(zip(st_a, st_b)):
+                du, dv = sha(ref, u), sha(cand, v)
+                # A file one build lacks is the figures and targets checks'.
+                if du and dv and du != dv:
+                    changed.append(f"figure {i + 1} of {len(st_a)}: {resolve(rel, u, base)} {du} -> "
+                                   f"{resolve(rel, v, base)} {dv}")
+            add(rel, "static-figures", changed)
+        fig_a = [s for s in fig_a if s not in st_a]
+        fig_b = [s for s in fig_b if s not in st_b]
         if len(fig_a) == len(fig_b) and not missing:
-            def sha(root, s):
-                t = resolve(rel, s, base)
-                p = root / t if t else None
-                return hashlib.sha256(p.read_bytes()).hexdigest()[:12] if p and p.is_file() else None
             add(rel, "figure-bytes", [f"figure {i + 1} of {len(fig_a)}" for i, (u, v) in enumerate(zip(fig_a, fig_b))
                                       if sha(ref, u) != sha(cand, v)])
 
