@@ -242,7 +242,7 @@ Each published site is a folder in [`sites/`](sites/README.md): its series' `_co
 
 | Command | What it does |
 | --- | --- |
-| `tools/stage-site dp` | Copy dp's pages, `_static/` files, `_config.yml` and `_toc.yml` into `lectures/`, recording what it copied in `_build/stage-site.json`. It refuses, copying nothing, if any destination already exists, or if a site is staged already. |
+| `tools/stage-site dp` | Copy dp's pages, `_static/` files, `_config.yml` and `_toc.yml` into `lectures/`, recording what it copied in `_build/stage-site.json`. It refuses, copying nothing, if any destination already exists, or if a site is staged already. For a site whose `site.yml` sets `old_paths: true`, it also copies each file the ledger records as moved to the path its series served it at, skipping any that is there already ([sites/README.md](sites/README.md#files-at-the-series-old-paths)). |
 | `tools/stage-site --local-links dp` | The same, and, for a consumer site, rewrite its links to lectures it carries into links within it, keeping each rewritten lecture's original under `_build/stage-site-originals/` ([sites/README.md](sites/README.md#links-to-lectures-a-consumer-site-carries)). |
 | `tools/stage-site --clean dp` | Remove them again: only the files the record lists, each while its bytes are still the ones copied, then the record; and put back each lecture `--local-links` rewrote, while its bytes are still the ones staging wrote. |
 
