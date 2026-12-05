@@ -1824,7 +1824,6 @@ def test_the_static_figure_that_changed_is_named_by_its_place(tmp_path):
         [f"figure 2 of 2: _images/fig1.png {short(PNG)} -> _images/fig1.png {short(PNG + b'x')}"]]
 
 
-
 def test_two_static_figures_swapped_block_though_the_page_has_the_same_files(tmp_path):
     pages = {"page.html": page(figures=2), "other.html": page(figures=0)}
     ref, cand = build(tmp_path / "a", pages=pages), build(tmp_path / "b", pages=pages)
@@ -1834,6 +1833,22 @@ def test_two_static_figures_swapped_block_though_the_page_has_the_same_files(tmp
     res, report = run(ref, cand, tmp_path)
     assert res.returncode == 1 and [line.split(":")[0] for d in report["differences"] for line in d["lines"]] == [
         "figure 1 of 2", "figure 2 of 2"], classes(report)
+
+
+def test_two_static_figures_swapped_in_the_pages_order_block(tmp_path):
+    # The same two files on each side, placed the other way round: figures
+    # are paired by their place on the page, not by their files' names.
+    two_figures = '<figure><img src="_images/{}.png"></figure><figure><img src="_images/{}.png"></figure>'
+    ref, cand = two(tmp_path, raw_page(two_figures.format("graph2", "graph4")),
+                    raw_page(two_figures.format("graph4", "graph2")))
+    for root in (ref, cand):
+        add_file(root, "_images/graph2.png", PNG)
+        add_file(root, "_images/graph4.png", PNG + b"x")
+    res, report = run(ref, cand, tmp_path)
+    assert res.returncode == 1 and [(d["check"], d["lines"]) for d in report["differences"]] == [("static-figures", [
+        f"figure 1 of 2: _images/graph2.png {short(PNG)} -> _images/graph4.png {short(PNG + b'x')}",
+        f"figure 2 of 2: _images/graph4.png {short(PNG + b'x')} -> _images/graph2.png {short(PNG)}"])], classes(report)
+
 
 @pytest.mark.parametrize("lines, want, rc", [
     # An entry with a lines pattern sets aside the figure it names, and no other.
