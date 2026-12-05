@@ -97,11 +97,10 @@ name: shadow
 #
 # CONCURRENCY: one shadow per site at a time, never cancelled in progress;
 # GitHub keeps one waiting run per group, so a later dispatch cancels a
-# waiting one. The build takes site-build's group for a call,
-# site-build-refs/heads/main-publish-<site>, which publish.yml's build of the
-# same site also takes: no shadowed site is one publish.yml offers (a test
-# keeps the two lists apart), until a later change gives the shadow's build a
-# group of its own.
+# waiting one. The build is called with `purpose: shadow`, so it takes
+# site-build's group site-build-refs/heads/main-shadow-<site>, never
+# publish.yml's site-build-refs/heads/main-publish-<site>: a shadow and a
+# publish of the same site never cancel each other while one waits.
 
 # A run against the series' build says so, so its title is never a
 # release-only run's.
@@ -198,6 +197,8 @@ jobs:
     uses: ./.github/workflows/site-build.yml
     with:
       sites: ${{ inputs.site }}
+      # A concurrency group of its own, never publish.yml's (CONCURRENCY).
+      purpose: shadow
     # As publish.yml's call: a called workflow's jobs get no more than this,
     # and GitHub checks each one's own permissions against it when the run
     # starts. The preview jobs, which ask for pull-requests: write, run only

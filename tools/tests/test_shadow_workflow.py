@@ -3,10 +3,11 @@ run by hand, with the least it needs.
 
 The workflow is read as YAML and checked: its trigger, its permissions job by
 job, where the Cloudflare secrets are, that nothing reaches the App, a
-release path or a series, that the sites it offers are the ones shadowed and
-none publish.yml offers, that no input is written into a script, that its
-build is called as publish.yml calls it, and that its PDF step is
-site-build's. Then its scripts are run as they stand in the file: the
+release path or a series, that the sites it offers are the ones shadowed,
+that no input is written into a script, that its build is called as
+publish.yml calls it but for its purpose, which gives it a concurrency group
+publish.yml's call never takes (site-build's group is evaluated for every
+caller and event), and that its PDF step is site-build's. Then its scripts are run as they stand in the file: the
 refusal off main, the comparison's treatment of site-compare's exit status
 (with a stand-in for uv), and the result job's line for each outcome."""
 
@@ -83,11 +84,14 @@ def test_no_permissions_at_the_top_and_each_jobs_exact_set():
 
 
 def test_the_build_is_called_as_publish_yml_calls_it_and_gets_no_secret():
+    """As publish.yml calls it, but for its purpose, which names its
+    concurrency group (below)."""
     ours, theirs = jobs()["build"], read("publish.yml")["jobs"]["build"]
 
     assert ours["uses"] == theirs["uses"] == "./.github/workflows/site-build.yml"
     assert ours["permissions"] == theirs["permissions"]
-    assert ours["with"] == theirs["with"] == {"sites": "${{ inputs.site }}"}
+    assert theirs["with"] == {"sites": "${{ inputs.site }}"}
+    assert ours["with"] == {**theirs["with"], "purpose": "shadow"}
     assert workflow()[True]["workflow_dispatch"]["inputs"]["site"]["required"] is True
     assert ours["needs"] == "release"
     assert "secrets" not in ours
@@ -149,15 +153,6 @@ def test_the_sites_offered_are_the_ones_shadowed_and_the_series_that_can_be():
     assert sorted(choices) == sorted(shadowed()) == sorted(can_be)
     assert len(choices) == len(set(choices))
     assert "dp" not in choices
-
-
-def test_no_shadowed_site_is_one_publish_yml_offers():
-    """The build takes site-build's group for a call, which publish.yml's
-    build of the same site takes too: a shadow must not cancel a waiting
-    publish, so the lists stay apart until the shadow's build has a group of
-    its own."""
-    publishes = read("publish.yml")[True]["workflow_dispatch"]["inputs"]["site"]["options"]
-    assert not set(publishes) & set(shadowed())
 
 
 def test_each_shadowed_site_has_a_preview_project_name_and_a_folder():
@@ -501,3 +496,189 @@ def test_a_comparison_that_wrote_no_report_is_no_result(tmp_path, rc, build):
     assert res.returncode == 3
     assert out == "rc=3\n" and len(calls) == 1
     assert "wrote no report.json" in res.stdout and "defects against" not in res.stdout
+
+
+# --------------------------------------------------------------------------- #
+# site-build's concurrency group, for every caller and event (#80, PR 2)       #
+# --------------------------------------------------------------------------- #
+# The group before site-build's `purpose` input: every existing caller keeps
+# the group it had, and only a shadow's call takes a new one.
+GROUP_BEFORE = "site-build-${{ github.ref }}${{ inputs.sites && format('-publish-{0}', inputs.sites) || '' }}"
+TOKEN = re.compile(r"\s*(?:('(?:[^']|'')*')|(&&|\|\||==|!=|[!(),.])|([A-Za-z_][A-Za-z0-9_-]*)|(\d+))")
+
+
+def evaluate(expression, context):
+    """A GitHub Actions expression, the part of the language a concurrency
+    group uses: strings, property paths, format(), !, ==, !=, && and ||,
+    with GitHub's truthiness ('' , 0, null and false are false; && and ||
+    return an operand)."""
+    tokens, pos = [], 0
+    expression = expression.strip()
+    while pos < len(expression):
+        m = TOKEN.match(expression, pos)
+        assert m and m.end() > pos, f"cannot read {expression[pos:]!r}"
+        tokens.append(m.group(1) or m.group(2) or m.group(3) or m.group(4))
+        pos = m.end()
+    tokens.append(None)
+    at = [0]
+
+    def peek():
+        return tokens[at[0]]
+
+    def take(expected=None):
+        tok = tokens[at[0]]
+        assert expected is None or tok == expected, (tok, expected)
+        at[0] += 1
+        return tok
+
+    def either():
+        value = both()
+        while peek() == "||":
+            take()
+            right = both()
+            value = value if value not in ("", 0, None, False) else right
+        return value
+
+    def both():
+        value = negation()
+        while peek() == "&&":
+            take()
+            right = negation()
+            value = right if value not in ("", 0, None, False) else value
+        return value
+
+    def negation():
+        if peek() == "!":
+            take()
+            return negation() in ("", 0, None, False)
+        left = primary()
+        if peek() in ("==", "!="):
+            op, right = take(), primary()
+            return (left == right) == (op == "==")
+        return left
+
+    def primary():
+        tok = take()
+        if tok == "(":
+            value = either()
+            take(")")
+            return value
+        if tok.startswith("'"):
+            return tok[1:-1].replace("''", "'")
+        if tok.isdigit():
+            return int(tok)
+        if tok in ("true", "false", "null"):
+            return {"true": True, "false": False, "null": None}[tok]
+        if peek() == "(":
+            take("(")
+            args = [either()]
+            while peek() == ",":
+                take()
+                args.append(either())
+            take(")")
+            assert tok == "format", tok
+            return re.sub(r"\{(\d+)\}", lambda m: "" if args[int(m.group(1)) + 1] is None
+                          else str(args[int(m.group(1)) + 1]), args[0])
+        value = context.get(tok)
+        while peek() == ".":
+            take()
+            name = take()
+            value = value.get(name) if isinstance(value, dict) else None
+        return value
+
+    value = either()
+    assert peek() is None, tokens[at[0]:]
+    return value
+
+
+def render(template, context):
+    """A string with ${{ }} expressions in it, as the runner renders it."""
+    def one(m):
+        value = evaluate(m.group(1), context)
+        return "" if value is None else str(value).lower() if isinstance(value, bool) else str(value)
+    return re.sub(r"\$\{\{(.*?)\}\}", one, template)
+
+
+def site_build_group(inputs, ref="refs/heads/main", event="push", template=None):
+    template = template or read("site-build.yml")["concurrency"]["group"]
+    return render(template, {"github": {"ref": ref, "event_name": event}, "inputs": inputs})
+
+
+def called_inputs(caller_with, site):
+    """The inputs site-build's jobs see for a call: the caller's `with`, its
+    site rendered, over site-build's declared defaults."""
+    declared = read("site-build.yml")[True]["workflow_call"]["inputs"]
+    inputs = {name: spec["default"] for name, spec in declared.items() if "default" in spec}
+    inputs.update({k: render(str(v), {"inputs": {"site": site}}) for k, v in caller_with.items()})
+    return inputs
+
+
+def site_build_callers():
+    found = {}
+    for path in sorted(WORKFLOWS.glob("*.y*ml")):
+        for name, job in (yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}).items():
+            if job.get("uses") == "./.github/workflows/site-build.yml":
+                found[f"{path.name}:{name}"] = job
+    return found
+
+
+def test_the_evaluator_reads_expressions_as_github_does():
+    ctx = {"inputs": {"a": "x", "e": ""}, "github": {"event_name": "push"}}
+    assert evaluate("inputs.a && 'y' || 'z'", ctx) == "y"
+    assert evaluate("inputs.e && 'y' || 'z'", ctx) == "z"
+    assert evaluate("inputs.missing.deeper || 'z'", ctx) == "z"
+    assert evaluate("format('-{0}-{1}', inputs.a, 'b')", ctx) == "-x-b"
+    assert evaluate("github.event_name == 'pull_request'", ctx) is False
+    assert evaluate("!cancelled", {"cancelled": False}) is True
+    assert render("g-${{ inputs.a }}${{ inputs.e || 'n' }}", ctx) == "g-xn"
+
+
+def test_site_builds_callers_are_publish_and_shadow():
+    assert sorted(site_build_callers()) == ["publish.yml:build", "shadow.yml:build"]
+
+
+@pytest.mark.parametrize("event, ref", [("push", "refs/heads/main"), ("pull_request", "refs/pull/151/merge"),
+                                        ("schedule", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main"),
+                                        ("workflow_dispatch", "refs/heads/a-branch")])
+def test_a_build_site_build_starts_itself_keeps_its_group(event, ref):
+    """A push, a pull request, the schedule and a manual run have no inputs
+    (site-build's workflow_dispatch declares none), so their groups are the
+    ones they had: one per branch or pull request."""
+    assert site_build_group({}, ref, event) == site_build_group({}, ref, event, GROUP_BEFORE) == f"site-build-{ref}"
+    assert read("site-build.yml")["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert "inputs" not in (read("site-build.yml")[True]["workflow_dispatch"] or {})
+
+
+def test_every_caller_but_the_shadow_keeps_its_group_and_the_shadow_has_its_own():
+    """publish.yml's call passes no purpose and takes the default, so its
+    group is the one it had (site-build-refs/heads/main-publish-dp); the
+    shadow's call takes site-build-refs/heads/main-shadow-<site>, so neither
+    cancels the other while it waits, even for a site both offer."""
+    callers = site_build_callers()
+    publish_sites = read("publish.yml")[True]["workflow_dispatch"]["inputs"]["site"]["options"]
+    for name, job in callers.items():
+        workflow_name = name.split(":")[0]
+        for site in read(workflow_name)[True]["workflow_dispatch"]["inputs"]["site"]["options"]:
+            inputs = called_inputs(job["with"], site)
+            group = site_build_group(inputs, event="workflow_dispatch")
+            if name == "shadow.yml:build":
+                assert group == f"site-build-refs/heads/main-shadow-{site}"
+                assert group != site_build_group(inputs, event="workflow_dispatch", template=GROUP_BEFORE)
+            else:
+                assert "purpose" not in job["with"], name
+                assert group == site_build_group(inputs, event="workflow_dispatch", template=GROUP_BEFORE)
+                assert group == f"site-build-refs/heads/main-publish-{site}"
+    assert site_build_group(called_inputs(callers["publish.yml:build"]["with"], "dp")) == \
+        "site-build-refs/heads/main-publish-dp"
+    # Were a shadowed site offered by publish.yml too, the two calls' groups differ.
+    for site in shadowed():
+        groups = {site_build_group(called_inputs(callers[c]["with"], site)) for c in callers}
+        assert len(groups) == 2 and site_build_group({}) not in groups, site
+    assert set(publish_sites) <= set(read("site-build.yml")["env"]["SITES"].split())
+
+
+def test_the_purpose_input_is_optional_and_defaults_to_publish():
+    inputs = read("site-build.yml")[True]["workflow_call"]["inputs"]
+    assert inputs["purpose"] == {"description": inputs["purpose"]["description"], "type": "string",
+                                 "required": False, "default": "publish"}
+    assert inputs["sites"]["required"] is True
