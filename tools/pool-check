@@ -101,7 +101,10 @@ too, so a site's folder stays true to the pool it is built from:
   installs; ``environment``, what it builds in: ``series``, the default,
   or ``base``, the full image with ``_base/update/environment.yml``; and
   ``local_links``, ``true`` or ``false``, which only a consumer series' site
-  may set ``true``: ``tools/stage-site --local-links``), and its ``url`` is
+  may set ``true``: ``tools/stage-site --local-links``; and ``old_paths``,
+  ``true`` or ``false``, which a consumer series' site may not set ``true``,
+  since the ledger records no file of a consumer's copies: ``tools/stage-site``
+  then copies each moved file to its old path), and its ``url`` is
   ``html.baseurl``.
 
 The environment the sites are to build in, ``_base/update/environment.yml``,
@@ -230,8 +233,9 @@ SITE_FIELDS = ("type", "runner", "cell_timeout", "publishes", "url")
 # Fields a site may leave out. extra_packages: pip requirements the build
 # installs into the image's environment before it builds the site.
 # environment: what the site builds in (SITE_ENVIRONMENTS; series if absent),
-# as tools/site-matrix reads it.
-SITE_OPTIONAL_FIELDS = ("extra_packages", "environment", "local_links")
+# as tools/site-matrix reads it. local_links and old_paths: true or false, as
+# tools/stage-site reads them.
+SITE_OPTIONAL_FIELDS = ("extra_packages", "environment", "local_links", "old_paths")
 # series: the lean image and the series' own environment, as dp's own
 # workflows build; base: the full image with _base/update/environment.yml.
 SITE_ENVIRONMENTS = ("series", "base")
@@ -633,9 +637,10 @@ def check_site_yml(where: str, data, problems):
     value = data.get("environment")
     if "environment" in data and value not in SITE_ENVIRONMENTS:
         problems.append(("site-yml", f"{where}: environment {value!r} is not one of {', '.join(SITE_ENVIRONMENTS)}"))
-    value = data.get("local_links")
-    if "local_links" in data and not isinstance(value, bool):
-        problems.append(("site-yml", f"{where}: local_links {value!r} is not true or false"))
+    for field in ("local_links", "old_paths"):
+        value = data.get(field)
+        if field in data and not isinstance(value, bool):
+            problems.append(("site-yml", f"{where}: {field} {value!r} is not true or false"))
     value = data.get("extra_packages")
     if "extra_packages" in data and not (
         isinstance(value, list)
@@ -803,6 +808,12 @@ def check_sites(sites: Path, pool: Path, lectures, series_keys, consumers):
                     "site-yml",
                     f"sites/{key}/site.yml: local_links is for a consumer series' site, whose copies link to their home "
                     f"series' sites, and `{key}` is not `class: consumer` in sync/manifest.yml",
+                ))
+            if isinstance(site_yml, dict) and site_yml.get("old_paths") is True and key in consumers:
+                problems.append((
+                    "site-yml",
+                    f"sites/{key}/site.yml: old_paths is for a site whose series owns lectures, and `{key}` is "
+                    "`class: consumer` in sync/manifest.yml: the ledger records no file of its copies",
                 ))
             if isinstance(site_yml, dict) and site_yml.get("type") == "series" and key not in series_keys:
                 problems.append((

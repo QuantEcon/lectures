@@ -163,7 +163,7 @@ def test_site_yml_has_the_fields_the_build_reads_with_valid_values(make_repo):
     assert problems(res) == [
         "[site-yml] sites/intro/site.yml has no `url`",
         "[site-yml] sites/intro/site.yml: `runners` is not a field the build reads (type, runner, cell_timeout, "
-        "publishes, url; optional: extra_packages, environment, local_links)",
+        "publishes, url; optional: extra_packages, environment, local_links, old_paths)",
         "[site-yml] sites/intro/site.yml: type 'course' is not one of series",
         "[site-yml] sites/intro/site.yml: runner 'macos-latest' is not one of ubuntu-latest, g4dn.2xlarge",
         "[site-yml] sites/intro/site.yml: cell_timeout '600' is not a whole number of seconds above 0",
