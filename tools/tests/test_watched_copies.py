@@ -211,6 +211,12 @@ def test_a_copy_that_took_a_pool_edit_is_stale_once_the_pool_moves_on(make_repo,
         dc = repo.drift_check()
         assert dc.returncode == 1
         assert f"[asset-diverged] lectures/{POOL_VENN}: the intermediate copy" in dc.stdout
+        # Its figure gone from intermediate, the copy's asset paths cannot be
+        # normalised; its rewrites alone show it is edit A's text: stale.
+        (repo.root / "mirror" / "intermediate" / "lectures" / VENN).unlink()
+        dc = repo.drift_check()
+        assert "[stale-copy] lectures/pandas_panel.md" in dc.stdout, dc.stdout
+        assert f"[source-removed] lectures/{POOL_VENN}: the intermediate copy" in dc.stdout
     else:
         assert dc.returncode == 1, dc.stdout
         assert "[diverged] lectures/pandas_panel.md: the intermediate copy" in dc.stdout
@@ -898,6 +904,15 @@ def test_two_findings_never_share_an_issue(make_repo, github, monkeypatch, capsy
     first, second = issues()
     assert first["body"].endswith("\n<!-- drift-key: diverged:jax:autodiff.md -->")
     assert second["body"].endswith("\n<!-- drift-key: source-removed:jax:autodiff.md -->")
+
+    # An issue whose marker a finding has is that finding's, never taken by
+    # its title for another, even one met first.
+    seed_issues(env, (title, "older\n<!-- drift-key: source-removed:jax:autodiff.md -->"))
+    done = dc.sync_issues(findings, {}, "test/lectures")
+    assert done["updated"] == [1] and done["opened"] == ["https://github.com/test/lectures/issues/2"]
+    first, second = issues()
+    assert first["body"].endswith("\n<!-- drift-key: source-removed:jax:autodiff.md -->")
+    assert second["body"].endswith("\n<!-- drift-key: diverged:jax:autodiff.md -->")
 
 
 def test_a_key_is_written_on_one_line_and_cannot_end_the_comment(make_repo, monkeypatch):
