@@ -1326,3 +1326,620 @@ def test_an_answer_for_another_tag_is_refused(tool, scratch, tmp_path, monkeypat
     monkeypatch.setattr(tool, "gh_api", gh)
     rc, meta = run_release(tool, tmp_path, "--site", "programming", "--tag", "publish-2026oct12")
     assert rc == 1 and not meta.exists()
+
+
+# --------------------------------------------------------------------------- #
+# release: whether it is the series' newest (#80, PR 2)                        #
+# --------------------------------------------------------------------------- #
+def two_releases(tool):
+    repo = "test/programming"
+    old, new = release(repo, "publish-2026oct12", "2026-10-12T03:31:06Z", 7), release(repo, "publish-2026dec08",
+                                                                                       "2026-12-08T03:00:00Z", 8)
+    return FakeGitHub(tool, releases=[(repo, old), (repo, new)],
+                      manifests={70: manifest(repo, "publish-2026oct12"), 80: manifest(repo, "publish-2026dec08")})
+
+
+@pytest.mark.parametrize("args, newest", [(["--tag", "publish-2026dec08"], True), (["--tag", "publish-2026oct12"], False),
+                                          ([], True)])
+def test_the_record_says_whether_the_release_is_the_series_newest(tool, scratch, tmp_path, monkeypatch, args, newest):
+    monkeypatch.setattr(tool, "gh_api", two_releases(tool))
+    rc, meta = run_release(tool, tmp_path, "--site", "programming", *args)
+    assert rc == 0
+    assert json.loads(meta.read_text())["release"]["newest"] is newest
+
+
+def test_the_summary_hands_the_report_job_the_state(tool, scratch, tmp_path):
+    (tmp_path / "meta.json").write_text(json.dumps(a_meta(lag=[])))
+    (tmp_path / "report.json").write_text(json.dumps(a_report([("a.html", "text"), ("CNAME", "inventory")])))
+    assert tool.main(["summary", "--meta", str(tmp_path / "meta.json"), "--report", str(tmp_path / "report.json"),
+                      "--out", str(tmp_path / "summary.md")]) == 0
+    state = json.loads(outputs(scratch[1])["state"])
+    assert state["defects"] == ["CNAME · inventory", "a.html · text"]
+    assert state["counts"] == {"defect": 2, "expected": 6, "lag": 1, "reported": 2} and state["n"] == 2
+    assert outputs(scratch[1])["state"].isascii()
+
+
+# --------------------------------------------------------------------------- #
+# detect (#80, PR 2)                                                           #
+# --------------------------------------------------------------------------- #
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+PUBLISHED = "2026-12-08T03:00:00Z"
+AT = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)
+TAG = "publish-2026dec08"
+# Runs started since the release's publication, PUBLISHED.
+RUNS = ("repos/QuantEcon/lectures/actions/workflows/shadow.yml/runs?branch=main&event=workflow_dispatch"
+        "&created=%3E%3D2026-12-08T03:00:00Z&per_page=100")
+
+
+class FakeDetect(FakeGitHub):
+    """Adds this repository's runs of shadow.yml, each run's jobs, and the
+    compare API (a status per pair of commits; ``ahead`` when not given)."""
+
+    def __init__(self, tool, runs=(), jobs=None, compare=None, **kw):
+        super().__init__(tool, **kw)
+        self.runs, self.jobs, self.compare = list(runs), jobs or {}, compare or {}
+
+    def __call__(self, path, accept=None):
+        if path == RUNS:
+            self.calls.append(path)
+            return json.dumps({"total_count": len(self.runs), "workflow_runs": self.runs}).encode()
+        m = re.fullmatch(r"repos/QuantEcon/lectures/actions/runs/(\d+)/jobs\?per_page=100", path)
+        if m:
+            self.calls.append(path)
+            return json.dumps({"jobs": self.jobs.get(int(m.group(1)), [])}).encode()
+        m = re.fullmatch(r"repos/[^/]+/[^/]+/compare/([0-9a-f]{40})\.\.\.([0-9a-f]{40})\?per_page=1", path)
+        if m:
+            self.calls.append(path)
+            status = self.compare.get((m.group(1), m.group(2)), "ahead")
+            if isinstance(status, Exception):
+                raise status
+            return json.dumps({"status": status}).encode()
+        return super().__call__(path, accept)
+
+
+def shadow_run(rid, title=f"shadow programming {TAG}", status="completed", conclusion="failure", branch="main"):
+    return {"id": rid, "display_title": title, "status": status, "conclusion": conclusion, "head_branch": branch}
+
+
+def compare_job(conclusion):
+    return [{"name": "matrix", "conclusion": "success"}, {"name": "compare", "conclusion": conclusion},
+            {"name": "report", "conclusion": "success"}]
+
+
+def detect_gh(tool, repo="test/programming", commit=None, releases=None, manifests=None, **kw):
+    return FakeDetect(tool, releases=releases or [(repo, release(repo, TAG, PUBLISHED, 8))],
+                      manifests=manifests or {80: manifest(repo, TAG, commit=commit)}, **kw)
+
+
+def decide(tool, root, now=AT + timedelta(hours=1), site="programming", shadowed=SHADOWED):
+    read_ = [yaml.safe_load((root / "sync" / f).read_text(encoding="utf-8")) for f in ("manifest.yml", "state.yml",
+                                                                                         "ledger.yml")]
+    return tool.detect_site(site, shadowed, *read_, now)
+
+
+@pytest.fixture
+def pool_holds(tool, monkeypatch):
+    """The pool holds every pin (no git): the pool-behind set is empty."""
+    seen = []
+    monkeypatch.setattr(tool, "pool_behind", lambda repo, site, pin, ledger: seen.append((repo, site, pin)) or [])
+    return seen
+
+
+def test_a_pinned_release_the_pool_holds_is_dispatched(tool, scratch, monkeypatch, pool_holds):
+    gh = detect_gh(tool)
+    monkeypatch.setattr(tool, "gh_api", gh)
+    got = decide(tool, scratch[0])
+
+    assert got == {"site": "programming", "tag": TAG, "state": "dispatch",
+                   "why": f"{TAG} is pinned, and the pool holds the pin"}
+    commit, pin = fake_sha("test/programming", 5), fake_sha("programming")
+    assert f"repos/test/programming/compare/{commit}...{pin}?per_page=1" in gh.calls
+    assert pool_holds == [("test/programming", "programming", pin)]
+
+
+def test_a_release_at_the_pin_needs_no_comparison_of_commits(tool, scratch, monkeypatch, pool_holds):
+    gh = detect_gh(tool, commit=fake_sha("programming"))
+    monkeypatch.setattr(tool, "gh_api", gh)
+    assert decide(tool, scratch[0])["state"] == "dispatch"
+    assert not any("/compare/" in c for c in gh.calls)
+
+
+@pytest.mark.parametrize("status", ["behind", "diverged"])
+def test_a_release_not_yet_pinned_waits_for_the_sync(tool, scratch, monkeypatch, status):
+    commit, pin = fake_sha("test/programming", 5), fake_sha("programming")
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool, compare={(commit, pin): status}))
+    monkeypatch.setattr(tool, "pool_behind", lambda *a: pytest.fail("the pool is not read before the pin"))
+    got = decide(tool, scratch[0])
+    assert got["state"] == "waiting for the sync"
+    assert "is neither the pin" in got["why"]
+
+
+def test_a_comparison_of_commits_github_cannot_read_is_an_error(tool, scratch, monkeypatch):
+    commit, pin = fake_sha("test/programming", 5), fake_sha("programming")
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool, compare={(commit, pin): "unknown"}))
+    with pytest.raises(tool.ShadowError, match="unknown"):
+        decide(tool, scratch[0])
+
+
+@pytest.mark.parametrize("hours, state", [(1, "waiting for the pool"), (47.9, "waiting for the pool"),
+                                          (48, "dispatch"), (60, "dispatch")])
+def test_the_pool_behind_the_pin_waits_up_to_48_hours(tool, scratch, monkeypatch, hours, state):
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool))
+    monkeypatch.setattr(tool, "pool_behind", lambda *a: ["numpy", "pandas"])
+    got = decide(tool, scratch[0], now=AT + timedelta(hours=hours))
+    assert got["state"] == state
+    assert "numpy, pandas" in got["why"]
+    if state == "dispatch":
+        assert got["why"].startswith(f"48 hours after {TAG}")
+
+
+@pytest.mark.parametrize("title", [f"shadow programming {TAG}", f"shadow programming {TAG} build 46345650663"])
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+def test_a_release_compared_once_is_done(tool, scratch, monkeypatch, title, conclusion):
+    """A run whose compare job succeeded, whatever its own conclusion (a
+    failed staging or report): defects are a result, so it is never
+    shadowed again (the check's finding 1)."""
+    gh = detect_gh(tool, runs=[shadow_run(5, title, conclusion=conclusion)], jobs={5: compare_job("success")})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    monkeypatch.setattr(tool, "pool_behind", lambda *a: pytest.fail("a release done is not looked at again"))
+    got = decide(tool, scratch[0])
+    assert got["state"] == "done"
+    assert not any("/compare/" in c for c in gh.calls)
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "requested", "pending"])
+def test_a_shadow_queued_or_running_is_in_progress(tool, scratch, monkeypatch, status):
+    gh = detect_gh(tool, runs=[shadow_run(5, status=status, conclusion=None), shadow_run(4)],
+                   jobs={4: compare_job("failure")})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    assert decide(tool, scratch[0])["state"] == "in progress"
+    assert not any("/jobs" in c for c in gh.calls)
+
+
+def test_three_attempts_with_no_comparison_stop_the_retries(tool, scratch, monkeypatch):
+    runs = [shadow_run(i) for i in (1, 2, 3)]
+    gh = detect_gh(tool, runs=runs, jobs={1: compare_job("failure"), 2: compare_job("skipped"), 3: []})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    got = decide(tool, scratch[0])
+    assert got["state"] == "stopped"
+    assert got["why"].startswith(f"3 shadows of {TAG} ended with no comparison")
+
+
+def test_a_cancelled_run_is_no_attempt(tool, scratch, monkeypatch, pool_holds):
+    runs = [shadow_run(1), shadow_run(2), shadow_run(3, conclusion="cancelled")]
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool, runs=runs, jobs={1: compare_job("failure"),
+                                                                        2: compare_job("failure")}))
+    assert decide(tool, scratch[0])["state"] == "dispatch"
+
+
+def test_only_runs_of_this_site_and_release_on_main_count(tool, scratch, monkeypatch, pool_holds):
+    """A run with no tag names no release, another tag or site is another
+    shadow, a title that only starts like this one is not this one, and a
+    run off main was refused before it compared anything."""
+    runs = [shadow_run(1, "shadow programming newest"), shadow_run(2, "shadow programming publish-2026oct12"),
+            shadow_run(3, f"shadow intro {TAG}"), shadow_run(4, f"shadow programming {TAG}x"),
+            shadow_run(5, f"shadow programming {TAG} build x"), shadow_run(6, branch="a-branch"),
+            shadow_run(7, f"shadow programming {TAG} build 1 build 2")]
+    gh = detect_gh(tool, runs=runs, jobs={i: compare_job("success") for i in range(1, 8)})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    assert decide(tool, scratch[0])["state"] == "dispatch"
+    assert not any("/jobs" in c for c in gh.calls)
+
+
+def test_a_monorepo_release_is_skipped_and_no_older_one_is_taken(tool, scratch, monkeypatch):
+    repo = "test/programming"
+    rels = [(repo, release(repo, "publish-2026oct12", "2026-10-12T03:31:06Z", 7)), (repo, release(repo, TAG, PUBLISHED, 8))]
+    gh = detect_gh(tool, releases=rels, manifests={70: manifest(repo, "publish-2026oct12"),
+                                                   80: manifest("QuantEcon/lectures", TAG)})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    got = decide(tool, scratch[0])
+    assert got["state"] == "skipped" and "monorepo" in got["why"]
+    assert RUNS not in gh.calls
+
+
+@pytest.mark.parametrize("site, marks, shadowed, why", [
+    ("programming", ("programming",), SHADOWED, "cutover"),
+    ("dp", (), SHADOWED + ["dp"], "consumer"),
+    ("intermediate", (), SHADOWED, "not shadowed"),
+])
+def test_a_marked_or_consumer_series_is_skipped_unread(tool, tmp_path, monkeypatch, site, marks, shadowed, why):
+    root = write_root(tmp_path / "root", marks=marks)
+    gh = detect_gh(tool)
+    monkeypatch.setattr(tool, "gh_api", gh)
+    got = decide(tool, root, site=site, shadowed=shadowed)
+    assert got["state"] == "skipped" and why in got["why"]
+    assert gh.calls == []
+
+
+def test_the_newest_release_is_by_publication_not_by_tag(tool, scratch, monkeypatch, pool_holds):
+    """publish-2026nov30b sorts after publish-2026dec08 by name, but was
+    published first; and a newer release whose assets have not arrived is
+    not one yet."""
+    repo = "test/programming"
+    rels = [(repo, release(repo, TAG, PUBLISHED, 8)),
+            (repo, release(repo, "publish-2026nov30b", "2026-11-30T03:00:00Z", 6)),
+            (repo, release(repo, "publish-2026dec09", "2026-12-09T03:00:00Z", 9, assets=()))]
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool, releases=rels, manifests={80: manifest(repo, TAG),
+                                                                                  60: manifest(repo, "publish-2026nov30b")}))
+    assert decide(tool, scratch[0])["tag"] == TAG
+
+
+def test_a_series_with_no_release_carrying_a_manifest_is_skipped(tool, scratch, monkeypatch):
+    repo = "test/programming"
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool, releases=[(repo, release(repo, TAG, PUBLISHED, 8, assets=()))]))
+    got = decide(tool, scratch[0])
+    assert got["state"] == "skipped" and "has a manifest" in got["why"]
+
+
+def test_the_pool_behind_set_is_read_with_git_and_not_fetched_when_all_is_at_the_pin(tool, series, monkeypatch):
+    c1, c2, _ = series
+    ledger = {"lectures/numpy.md": ledger_entry("programming", c1, slug="numpy"),
+              "lectures/lake.md": ledger_entry("programming", c1, slug="lake"),
+              "lectures/intro.md": ledger_entry("programming", c2, slug="intro")}
+    assert tool.pool_behind("test/programming", "programming", c2, ledger) == ["numpy"]
+    monkeypatch.setattr(tool, "fetch", lambda *a: pytest.fail("nothing is fetched when the pool holds the pin"))
+    at_pin = {k: ledger_entry("programming", c2, slug=k[9:-3]) for k in ledger}
+    assert tool.pool_behind("test/programming", "programming", c2, at_pin) == []
+
+
+def test_dispatch_starts_shadow_yml_on_main_with_the_site_and_tag(tool, monkeypatch):
+    seen = []
+
+    class Done:
+        returncode, stderr = 0, b""
+
+    monkeypatch.setattr(tool.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or Done())
+    tool.dispatch("programming", TAG)
+    assert seen == [["gh", "workflow", "run", "shadow.yml", "--repo", "QuantEcon/lectures", "--ref", "main",
+                     "-f", "site=programming", "-f", f"tag={TAG}"]]
+
+
+@pytest.mark.parametrize("site, tag", [("programming", "a b"), ("programming", "-f"), ("Prog", TAG), ("x;y", TAG)])
+def test_dispatch_refuses_what_is_no_key_and_tag(tool, monkeypatch, site, tag):
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **k: pytest.fail("gh is never run"))
+    with pytest.raises(tool.ShadowError):
+        tool.dispatch(site, tag)
+
+
+def test_a_failed_dispatch_is_an_error(tool, monkeypatch):
+    class Failed:
+        returncode, stderr = 1, b"HTTP 403: Resource not accessible by integration"
+
+    monkeypatch.setattr(tool.subprocess, "run", lambda *a, **k: Failed())
+    with pytest.raises(tool.ShadowError, match="403"):
+        tool.dispatch("programming", TAG)
+
+
+def test_detect_dispatches_what_is_due_says_why_for_each_and_decides_past_an_error(tool, scratch, monkeypatch,
+                                                                                  pool_holds, tmp_path):
+    """intro is due, programming done, jax's comparison of commits fails:
+    intro is dispatched, the table has a row for each, and the run fails
+    after deciding them all."""
+    rels = [(f"test/{k}", release(f"test/{k}", TAG, PUBLISHED, i)) for i, k in ((7, "intro"), (8, "programming"),
+                                                                                  (9, "jax"))]
+    mans = {i * 10: manifest(f"test/{k}", TAG) for i, k in ((7, "intro"), (8, "programming"), (9, "jax"))}
+    jax_commit = fake_sha("test/jax", 5)
+    gh = FakeDetect(tool, releases=rels, manifests=mans, runs=[shadow_run(5)], jobs={5: compare_job("success")},
+                    compare={(jax_commit, fake_sha("jax")): tool.GitHubError("gh: Server Error (HTTP 502)", 502)})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    sent = []
+    monkeypatch.setattr(tool, "dispatch", lambda site, tag: sent.append((site, tag)))
+    monkeypatch.setattr(tool, "utcnow", lambda: AT + timedelta(hours=2))
+    summary = tmp_path / "summary.md"
+    summary.write_text("before\n")
+
+    rc = tool.main(["detect", "--shadowed", " ".join(SHADOWED), "--dispatch", "--summary", str(summary)])
+    md = summary.read_text()
+    assert rc == 2
+    assert sent == [("intro", TAG)]
+    assert md.startswith("before\n### Shadow detect\n")
+    assert f"| intro | `{TAG}` | dispatched |" in md
+    assert f"| programming | `{TAG}` | done |" in md
+    assert f"| jax | `{TAG}` | error | GitHubError: gh: Server Error (HTTP 502) |" in md
+
+
+def test_detect_without_dispatch_only_says_what_is_due(tool, scratch, monkeypatch, pool_holds, capsys):
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool))
+    monkeypatch.setattr(tool, "dispatch", lambda *a: pytest.fail("nothing is dispatched without --dispatch"))
+    assert tool.main(["detect", "--shadowed", "programming"]) == 0
+    assert f"| programming | `{TAG}` | due (not dispatched without --dispatch) |" in capsys.readouterr().out
+
+
+def test_the_repository_dispatched_in_is_checked(tool, monkeypatch):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "a b/c")
+    with pytest.raises(tool.ShadowError):
+        tool.this_repository()
+
+
+# --------------------------------------------------------------------------- #
+# state: the standing issue's comment (#80, PR 2)                              #
+# --------------------------------------------------------------------------- #
+ISSUE = "repos/QuantEcon/lectures/issues/170"
+
+
+def comment(cid, body, login="github-actions[bot]", kind="Bot", created=None):
+    return {"id": cid, "user": {"login": login, "type": kind}, "body": body,
+            "created_at": created or f"2026-12-{cid % 28 + 1:02d}T00:00:00Z"}
+
+
+def a_state(defects=(), outcome="compared", tag=TAG, **more):
+    keys = sorted(defects)
+    return {"tag": tag, "monorepo": "m", "run": "r", "outcome": outcome,
+            "counts": {"defect": len(keys), "expected": 0, "lag": 0, "reported": 0}, "defects": keys,
+            "n": len(keys), "digest": hashlib.sha256("\n".join(keys).encode()).hexdigest(), **more}
+
+
+def test_the_state_keeps_each_defect_once_as_page_and_check(tool):
+    report = {"summary": {"defect": 3, "expected": 1}, "differences": [
+        {"page": "b.html", "check": "text", "class": "defect"}, {"page": "a.html", "check": "text", "class": "defect"},
+        {"page": "a.html", "check": "text", "class": "defect"}, {"page": "c.html", "check": "text", "class": "lag"}]}
+    state = tool.state_of(report)
+    assert state["defects"] == ["a.html · text", "b.html · text"] and state["n"] == 2
+    assert state["counts"] == {"defect": 3, "expected": 1, "lag": 0, "reported": 0}
+    assert state["digest"] == hashlib.sha256("a.html · text\nb.html · text".encode()).hexdigest()
+
+
+def test_a_state_with_too_many_keys_keeps_their_number_and_digest(tool, monkeypatch):
+    monkeypatch.setattr(tool, "MARKER_KEYS", 20)
+    report = {"summary": {}, "differences": [{"page": f"p{i}.html", "check": "text", "class": "defect"} for i in range(9)]}
+    state = tool.state_of(report)
+    assert state["defects"] is None and state["n"] == 9 and len(state["digest"]) == 64
+    assert state["first"] == [f"p{i}.html · text" for i in range(9)]
+    assert tool.state_of({"differences": []})["first"] is None
+
+
+def test_the_marker_reads_back_and_cannot_end_early(tool):
+    state = a_state(["a --> b.html · text", "<!-- c.html · links", "d.html · `code`"])
+    text = tool.marker(state)
+    assert text.startswith("<!-- shadow-state v1 {") and text.endswith("} -->")
+    assert text.count("-->") == 1 and text.count("<!--") == 1 and "<" not in text[4:] and ">" not in text[:-3]
+    assert tool.parse_marker(f"Some text\n\n{text}\n") == state
+
+
+@pytest.mark.parametrize("body", [None, "", "no marker", "<!-- shadow-state v1 {not json} -->",
+                                  '<!-- shadow-state v1 {"outcome":"merged"} -->',
+                                  '<!-- shadow-state v1 {"outcome":"compared","defects":[1]} -->',
+                                  '<!-- shadow-state v2 {"outcome":"compared"} -->'])
+def test_a_marker_not_of_the_form_written_is_none(tool, body):
+    assert tool.parse_marker(body) is None
+
+
+def test_only_github_actions_bot_s_newest_marker_is_read(tool):
+    """Another author's comment is never read, marker or not, whatever its
+    date (the check's finding 4); of the bot's, the newest with a marker."""
+    ours_old = comment(1, tool.marker(a_state(["old.html · text"])), created="2026-12-01T00:00:00Z")
+    ours_new = comment(2, tool.marker(a_state(["new.html · text"])), created="2026-12-02T00:00:00Z")
+    spoof = comment(3, tool.marker(a_state(["spoof.html · text"])), login="mmcky", kind="User",
+                    created="2026-12-03T00:00:00Z")
+    spoof_name = comment(4, tool.marker(a_state(["spoof2.html · text"])), login="github-actions[bot]", kind="User",
+                         created="2026-12-04T00:00:00Z")
+    plain = comment(5, "A note from the bot, no marker", created="2026-12-05T00:00:00Z")
+    assert tool.previous_state([ours_new, ours_old, spoof, spoof_name, plain])["defects"] == ["new.html · text"]
+    assert tool.previous_state([spoof, plain]) is None
+    assert tool.previous_state([]) is None
+
+
+@pytest.mark.parametrize("build, compare, state, outcome", [
+    ("success", "success", {"counts": {}}, "compared"),
+    ("failure", "skipped", None, "build-failed"),
+    ("success", "failure", None, None),
+    ("success", "success", None, None),
+    ("cancelled", "skipped", None, None),
+    ("success", "cancelled", None, None),
+])
+def test_the_run_s_outcome(tool, build, compare, state, outcome):
+    assert tool.outcome_of(build, compare, state)[0] == outcome
+
+
+@pytest.mark.parametrize("prev, cur, kind, new, cleared", [
+    (None, a_state(["a · text"]), "baseline", [], []),
+    (None, a_state(outcome="build-failed"), "baseline", [], []),
+    (a_state(["a · text"]), a_state(["a · text"], tag="publish-2026dec09"), "unchanged", [], []),
+    (a_state(["a · text"]), a_state(["a · text", "b · links"]), "changed", ["b · links"], []),
+    (a_state(["a · text", "b · links"]), a_state(["a · text"]), "changed", [], ["b · links"]),
+    (a_state(["a · text"]), a_state(["b · text"]), "changed", ["b · text"], ["a · text"]),
+    (a_state(["a · text"]), a_state(["a · text"], outcome="build-failed"), "failed", [], []),
+    (a_state(["a · text"], outcome="build-failed"), a_state(["a · text"], outcome="build-failed"), "still failing", [], []),
+    (a_state(["a · text"], outcome="build-failed"), a_state(["a · text"]), "recovered", [], []),
+    (a_state(["a · text"], outcome="build-failed"), a_state([]), "recovered", [], ["a · text"]),
+])
+def test_the_change_is_classified(tool, prev, cur, kind, new, cleared):
+    assert tool.classify(prev, cur) == (kind, new, cleared, False)
+
+
+def test_a_recovery_with_no_comparison_before_it_lists_every_defect_as_new(tool):
+    first = tool.current_state(a_meta(), "build-failed", None, None)
+    assert tool.classify(first, a_state(["a · text"])) == ("recovered", ["a · text"], [], False)
+    body = tool.comment_markdown("recovered", a_meta(), a_state(["a · text"]), first, ["a · text"], [], False, {})
+    assert "There was no comparison before it." in body and "<summary>The defects (1)</summary>" in body
+
+
+def test_a_change_too_large_to_name_is_compared_by_digest(tool):
+    many = {**a_state(["a · text"]), "defects": None, "first": ["a · text"], "n": 900, "digest": "1" * 64}
+    assert tool.classify(a_state(["a · text"]), many) == ("changed", [], [], True)
+    assert tool.classify(many, {**many, "tag": "publish-2026dec09"}) == ("unchanged", [], [], False)
+
+
+def test_a_failed_build_carries_the_last_comparison(tool):
+    meta = a_meta()
+    prev = a_state(["a · text"])
+    cur = tool.current_state(meta, "build-failed", None, prev)
+    assert cur["outcome"] == "build-failed" and cur["defects"] == ["a · text"] and cur["digest"] == prev["digest"]
+    assert cur["tag"] == "publish-2026oct12" and cur["monorepo"] == meta["monorepo"]["commit"]
+    first = tool.current_state(meta, "build-failed", None, None)
+    assert first["digest"] is None and first["defects"] is None
+
+
+class FakeIssue:
+    """Issue 170 of QuantEcon/lectures and its comments, page by page; a post
+    adds the bot's comment, as GitHub would."""
+
+    def __init__(self, tool, comments=(), issue=None):
+        self.tool, self.comments = tool, list(comments)
+        self.issue = issue or {"number": 170, "title": "Shadow build: programming"}
+        self.calls, self.posts = [], []
+
+    def __call__(self, path, accept=None):
+        self.calls.append(path)
+        if path == ISSUE:
+            return json.dumps(self.issue).encode()
+        m = re.fullmatch(rf"{ISSUE}/comments\?per_page=100&page=(\d+)", path)
+        if m:
+            page = int(m.group(1))
+            return json.dumps(self.comments[(page - 1) * 100:page * 100]).encode()
+        raise self.tool.GitHubError(f"`gh api {path}` failed (exit 1): gh: Not Found (HTTP 404)", 404)
+
+    def post(self, path, payload):
+        self.posts.append((path, payload["body"]))
+        n = len(self.comments) + 1
+        self.comments.append(comment(10_000 + n, payload["body"], created=f"2027-01-01T00:{n // 60:02d}:{n % 60:02d}Z"))
+
+
+@pytest.fixture
+def issue(tool, scratch, monkeypatch):
+    gh = FakeIssue(tool)
+    monkeypatch.setattr(tool, "gh_api", gh)
+    monkeypatch.setattr(tool, "gh_post", gh.post)
+    return gh
+
+
+def run_state(tool, tmp_path, defects=None, build="success", compare="success", number="170", post=True,
+              meta=None, staged="true"):
+    meta = meta or a_meta()
+    meta["release"].setdefault("newest", True)
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    report = {"summary": {"defect": len(defects or []), "expected": 6, "lag": 0, "reported": 2},
+              "differences": [{"page": p, "check": c, "class": "defect"} for p, c in defects or []]}
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps(tool.state_of(report)) if compare == "success" else "")
+    summary = tmp_path / "summary.md"
+    summary.write_text("")
+    args = ["state", "--meta", str(tmp_path / "meta.json"), "--issue", number, "--build", build,
+            "--compare", compare, "--state", str(state), "--staged", staged, "--deploy-url",
+            "https://dispatch-shadow.qe-preview-programming.pages.dev", "--deployment-url",
+            "https://abc.qe-preview-programming.pages.dev", "--summary", str(summary)] + (["--post"] if post else [])
+    rc = tool.main(args)
+    return rc, summary.read_text()
+
+
+def test_with_no_issue_number_nothing_is_read_or_posted_and_nothing_fails(tool, issue, tmp_path):
+    rc, summary = run_state(tool, tmp_path, [("a.html", "text")], number="")
+    assert rc == 0 and issue.calls == [] and issue.posts == []
+    assert summary == ("### The standing issue\n\nNo standing issue for `programming` yet (shadow.yml's ISSUES), "
+                       "so no comment.\n")
+
+
+def test_the_first_shadow_posts_a_baseline(tool, issue, tmp_path):
+    rc, summary = run_state(tool, tmp_path, [("a.html", "text"), ("CNAME", "inventory")])
+    (path, body), = issue.posts
+    assert rc == 0 and path == f"{ISSUE}/comments"
+    assert body.startswith("**Baseline: 2 defect(s).** The first shadow this issue records, of `publish-2026oct12`: "
+                           "2 defect(s), 6 expected, 0 lag, 2 reported.\n")
+    assert "| Staged | https://dispatch-shadow.qe-preview-programming.pages.dev (the newest shadow); this run's: " \
+           "https://abc.qe-preview-programming.pages.dev |" in body
+    assert "| The run | https://github.com/QuantEcon/lectures/actions/runs/1: its summary and the " \
+           "`shadow-programming` artefact hold the report |" in body
+    assert "<summary>The defects (2)</summary>" in body and "- `CNAME · inventory`" in body
+    state = tool.parse_marker(body)
+    assert state["tag"] == "publish-2026oct12" and state["outcome"] == "compared"
+    assert state["defects"] == ["CNAME · inventory", "a.html · text"]
+    assert state["monorepo"] == a_meta()["monorepo"]["commit"] and state["run"] == a_meta()["run"]
+    assert "QuantEcon/lectures#170: baseline; commented." in summary
+
+
+def test_a_series_shadows_over_time_comment_only_on_a_change(tool, issue, tmp_path):
+    """Baseline; the same again (silent); a new defect; one cleared; the
+    build failing; still failing (silent); recovering."""
+    steps = [
+        (dict(defects=[("a.html", "text")]), "baseline"),
+        (dict(defects=[("a.html", "text")]), "unchanged"),
+        (dict(defects=[("a.html", "text"), ("b.html", "links")]), "changed"),
+        (dict(defects=[("b.html", "links")]), "changed"),
+        (dict(build="failure", compare="skipped"), "failed"),
+        (dict(build="failure", compare="skipped"), "still failing"),
+        (dict(defects=[("b.html", "links"), ("c.html", "text")]), "recovered"),
+    ]
+    for kwargs, kind in steps:
+        before = len(issue.posts)
+        rc, summary = run_state(tool, tmp_path, **kwargs)
+        assert rc == 0 and f"QuantEcon/lectures#170: {kind}" in summary, (kind, summary)
+        assert len(issue.posts) == before + (kind not in ("unchanged", "still failing")), kind
+    bodies = [body for _, body in issue.posts]
+    assert bodies[1].startswith("**The classification changed** with `publish-2026oct12`: 1 new defect(s), 0 cleared.")
+    assert "- `b.html · links`" in bodies[1].split("<summary>New defects (1)</summary>")[1]
+    assert bodies[2].startswith("**The classification changed** with `publish-2026oct12`: 0 new defect(s), 1 cleared.")
+    assert "<summary>Defects cleared (1)</summary>" in bodies[2]
+    assert bodies[3].startswith("**The build failed** with `publish-2026oct12`, so nothing was compared. The last "
+                                "comparison's 1 defect(s)")
+    assert tool.parse_marker(bodies[3])["defects"] == ["b.html · links"]
+    assert bodies[4].startswith("**The build recovered** with `publish-2026oct12`: 2 defect(s), 6 expected, 0 lag, "
+                                "2 reported. Since the last comparison: 1 new defect(s), 0 cleared.")
+    assert "| Staged |" not in bodies[3] and "| Staged |" in bodies[4]
+
+
+def test_a_marker_another_author_wrote_is_ignored(tool, issue, tmp_path):
+    """Someone posts a marker claiming no defect: the run still posts its
+    baseline, and later compares with its own."""
+    issue.comments.append(comment(1, tool.marker(a_state([], tag="publish-2026oct12")), login="mmcky", kind="User"))
+    run_state(tool, tmp_path, [("a.html", "text")])
+    assert len(issue.posts) == 1 and issue.posts[0][1].startswith("**Baseline")
+
+
+def test_an_older_tag_is_silent(tool, issue, tmp_path):
+    meta = a_meta()
+    meta["release"]["newest"] = False
+    rc, summary = run_state(tool, tmp_path, [("a.html", "text")], meta=meta)
+    assert rc == 0 and issue.calls == [] and issue.posts == []
+    assert "`publish-2026oct12` is not the series' newest release" in summary
+
+
+def test_a_shadow_against_the_series_build_is_silent(tool, issue, tmp_path):
+    rc, summary = run_state(tool, tmp_path, [("a.html", "text")], meta=a_meta(build=a_build()))
+    assert rc == 0 and issue.calls == [] and issue.posts == []
+    assert "compared with the series' own build" in summary
+
+
+@pytest.mark.parametrize("build, compare", [("cancelled", "skipped"), ("success", "failure"), ("success", "cancelled")])
+def test_a_run_that_says_nothing_new_posts_nothing(tool, issue, tmp_path, build, compare):
+    rc, summary = run_state(tool, tmp_path, build=build, compare=compare)
+    assert rc == 0 and issue.calls == [] and issue.posts == []
+    assert "No comment:" in summary
+
+
+def test_a_pull_request_is_no_standing_issue(tool, issue, tmp_path):
+    issue.issue = {"number": 170, "pull_request": {"url": "x"}}
+    rc, _ = run_state(tool, tmp_path, [("a.html", "text")])
+    assert rc == 2 and issue.posts == []
+
+
+def test_a_number_that_is_none_is_an_error(tool, issue, tmp_path):
+    rc, _ = run_state(tool, tmp_path, [("a.html", "text")], number="17;0")
+    assert rc == 2 and issue.calls == []
+
+
+def test_without_post_the_comment_is_printed_not_posted(tool, issue, tmp_path, capsys):
+    rc, summary = run_state(tool, tmp_path, [("a.html", "text")], post=False)
+    assert rc == 0 and issue.posts == []
+    assert "**Baseline: 1 defect(s).**" in capsys.readouterr().out
+    assert "was not posted (no --post)" in summary
+
+
+def test_the_newest_marker_is_found_past_the_first_page(tool, issue, tmp_path):
+    issue.comments += [comment(i, "chatter", login="someone", kind="User") for i in range(1, 101)]
+    issue.comments.append(comment(500, tool.marker(a_state(["a.html · text"], tag="publish-2026oct12")),
+                                  created="2026-12-30T00:00:00Z"))
+    rc, summary = run_state(tool, tmp_path, [("a.html", "text")])
+    assert rc == 0 and issue.posts == [] and "unchanged" in summary
+    assert f"{ISSUE}/comments?per_page=100&page=2" in issue.calls
+
+
+def test_a_long_list_is_cut_at_50_and_the_comment_stays_within_github_s_limit(tool, issue, tmp_path):
+    defects = [(f"lecture_{i:04d}_" + "x" * 60 + ".html", "text") for i in range(800)]
+    rc, _ = run_state(tool, tmp_path, defects)
+    (_, body), = issue.posts
+    assert rc == 0 and len(body) < 65_536
+    assert "<summary>The defects (800)</summary>" in body and "- and 750 more, in the run's report" in body
+    assert f"- `lecture_0049_{'x' * 60}.html · text`" in body and "lecture_0050_" not in body.split("<!--")[0]
+    state = tool.parse_marker(body)
+    assert state["defects"] is None and state["n"] == 800

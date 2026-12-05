@@ -3,10 +3,12 @@ name: shadow
 # A shadow build (QuantEcon/project-monorepo#80): build a series' site from the
 # pool as its cutover would publish it, stage it, and compare it with the
 # series' own release, with nothing going live. Its reports are the evidence
-# for each series' cutover. A person runs it from main, naming the site and a
-# release's tag; with no tag it takes the series' newest release that carries
-# a manifest. A later change adds the nightly detect that dispatches it for
-# each new release, and a comment on each series' standing issue.
+# for each series' cutover. It runs from main, for a named site and a
+# release's tag (with no tag, the series' newest release that carries a
+# manifest): shadow-detect.yml dispatches it for each series' new release,
+# after the nightly sync, and a person can for any release. Each series'
+# standing issue gets a comment when the classification changes (REPORT,
+# below).
 #
 # THE REFERENCE is the release, or, given a `run` (the owner's choice of
 # 2026-12-04), two: the series' own build of its branch, a run of its
@@ -68,14 +70,33 @@ name: shadow
 #            (90 days): report.json and report.md, env-delta.md, summary.md
 #            and shadow-meta.json, the run's record (and, given a run, each
 #            comparison's own report under build/ and release/).
-#   result   one line in the summary for an outcome other than a comparison:
-#            refused, the build failed, not staged, or the comparison failed.
+#   report   one line in the summary for an outcome other than a comparison:
+#            refused, the build failed, not staged, or the comparison failed;
+#            then the comment on the series' standing issue (REPORT, below).
+#
+# REPORT: each series has a standing issue in this repository, its number in
+# ISSUES below (the owner's choice of 2026-12-03, one issue per series). It
+# gets a comment only when the classification changes (the owner's rule of
+# 2026-10-06): a new defect, a defect cleared, or the build failing or
+# recovering; the first shadow it records posts a baseline. Each comment
+# carries the state it reports in a hidden marker, `<!-- shadow-state v1
+# {...} -->` (the tag, the monorepo's commit, the outcome, the counts and the
+# defects as `page · check`), and the next run compares with the newest such
+# comment that github-actions[bot] wrote, so a marker anyone else writes is
+# never read; this workflow's concurrency group keeps two runs of a site from
+# reading it at once. Only a shadow of the series' newest release against
+# that release alone comments: one of an older tag, or one whose pages were
+# compared with the series' own build (`run`), writes its summary and
+# artefact only. A run cancelled, or whose comparison itself failed, says
+# nothing new and posts nothing. A site with no number in ISSUES gets no
+# comment, which the summary says, and fails nothing (tools/shadow state).
 #
 # WHAT IT NEVER DOES: write to a series' repository or a live site, call
 # publish.yml or any release path, or use the quantecon-lectures App, the
 # lectures-app environment or a personal token. Its only writes are a
-# Cloudflare preview deployment, the run's artefacts, and the site's
-# execution cache on main.
+# Cloudflare preview deployment, the run's artefacts, the site's execution
+# cache on main, and a comment on the series' standing issue in this
+# repository.
 #
 # PERMISSIONS: none at the top; each job asks for what it uses. release reads
 # the repository (GITHUB_TOKEN reads the series' public releases and trees);
@@ -83,7 +104,8 @@ name: shadow
 # called job's permissions when the run starts, before any `if:` (site-build's
 # two preview jobs ask for pull-requests: write and are skipped on this
 # event); stage reads the run's artefacts; compare reads the repository and
-# the artefacts; result has none. Inputs reach a script only through `env:`,
+# the artefacts; report reads the repository and comments on the standing
+# issue (issues: write). Inputs reach a script only through `env:`,
 # and the tag and the run are checked (a plain name's pattern, digits) before
 # either reaches GitHub's API or a command line.
 #
@@ -97,8 +119,9 @@ name: shadow
 #
 # CONCURRENCY: one shadow per site at a time, never cancelled in progress;
 # GitHub keeps one waiting run per group, so a later dispatch cancels a
-# waiting one. The build is called with `purpose: shadow`, so it takes
-# site-build's group site-build-refs/heads/main-shadow-<site>, never
+# waiting one (a cancelled run is no attempt, and shadow-detect.yml
+# dispatches it again). The build is called with `purpose: shadow`, so it
+# takes site-build's group site-build-refs/heads/main-shadow-<site>, never
 # publish.yml's site-build-refs/heads/main-publish-<site>: a shadow and a
 # publish of the same site never cancel each other while one waits.
 
@@ -137,8 +160,12 @@ defaults:
     shell: bash
 
 env:
-  # The series shadowed, by their keys in sync/manifest.yml and sites/.
+  # The series shadowed, by their keys in sync/manifest.yml and sites/
+  # (shadow-detect.yml's is the same list: a test keeps them equal).
   SHADOWED: programming intro intermediate advanced jax
+  # Each series' standing issue in this repository, site=number; an empty
+  # number gets no comment until the issue exists (REPORT, above).
+  ISSUES: programming= intro= intermediate= advanced= jax=
 
 jobs:
   release:
@@ -318,6 +345,9 @@ jobs:
     outputs:
       html: ${{ steps.html.outputs.found }}
       rc: ${{ steps.compare.outputs.rc }}
+      # The classification the report job compares with the standing
+      # issue's last (tools/shadow summary writes it).
+      state: ${{ steps.summary.outputs.state }}
     steps:
       - name: Find the site's HTML
         id: html
@@ -469,6 +499,7 @@ jobs:
           fi
 
       - name: Write the run's summary
+        id: summary
         env:
           SITE: ${{ needs.release.outputs.site }}
           STAGED: ${{ needs.stage.outputs.deployed }}
@@ -492,12 +523,16 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  result:
+  report:
     needs: [release, build, stage, compare]
     if: ${{ always() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
+    timeout-minutes: 10
+    # contents: read checks out tools/shadow; issues: write comments on the
+    # series' standing issue, in this repository.
+    permissions:
+      contents: read
+      issues: write
     steps:
       # A comparison writes its own summary (above); any other outcome gets a
       # line here. The tag is the one the release job checked, if it got that
@@ -541,3 +576,61 @@ jobs:
             printf -- '- %s\n' "${lines[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "${lines[@]}"
+
+      # ISSUES gives each site's standing issue, site=number. A site with no
+      # number has no issue yet: no comment, a line in the summary, and
+      # nothing fails. A number that is not one fails the job.
+      - name: Find the series' standing issue
+        id: issue
+        env:
+          SITE: ${{ inputs.site }}
+        run: |
+          number=""
+          for pair in $ISSUES; do
+            if [ "${pair%%=*}" = "$SITE" ]; then number=${pair#*=}; fi
+          done
+          if [ -n "$number" ] && ! [[ "$number" =~ ^[1-9][0-9]{0,9}$ ]]; then
+            echo "::error::ISSUES gives $SITE the issue '$number', which is no issue's number"
+            exit 1
+          fi
+          if [ -z "$number" ]; then
+            {
+              echo "### The standing issue"
+              echo ""
+              echo "No standing issue for \`$SITE\` yet (shadow.yml's ISSUES), so no comment."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "No standing issue for $SITE yet, so no comment."
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: ${{ steps.issue.outputs.number != '' && needs.release.result == 'success' }}
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        if: ${{ steps.issue.outputs.number != '' && needs.release.result == 'success' }}
+        uses: astral-sh/setup-uv@v6
+
+      # tools/shadow state decides: the outcome (compared, the build failed,
+      # or nothing new), against the newest marker github-actions[bot] wrote
+      # on the issue, and comments only on a change or the baseline (REPORT).
+      - name: Comment on the standing issue when the classification changed
+        if: ${{ steps.issue.outputs.number != '' && needs.release.result == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.issue.outputs.number }}
+          META: ${{ needs.release.outputs.meta }}
+          BUILD: ${{ needs.build.result }}
+          COMPARE: ${{ needs.compare.result }}
+          STATE: ${{ needs.compare.outputs.state }}
+          STAGED: ${{ needs.stage.outputs.deployed }}
+          DEPLOY_URL: ${{ needs.stage.outputs.deploy-url }}
+          DEPLOYMENT_URL: ${{ needs.stage.outputs.deployment-url }}
+        run: |
+          printf '%s\n' "$META" > "$RUNNER_TEMP/shadow-meta.json"
+          printf '%s' "$STATE" > "$RUNNER_TEMP/shadow-state.json"
+          uv run --script tools/shadow state --meta="$RUNNER_TEMP/shadow-meta.json" --issue="$ISSUE" \
+            --build="$BUILD" --compare="$COMPARE" --state="$RUNNER_TEMP/shadow-state.json" --staged="$STAGED" \
+            --deploy-url="$DEPLOY_URL" --deployment-url="$DEPLOYMENT_URL" --summary="$GITHUB_STEP_SUMMARY" --post

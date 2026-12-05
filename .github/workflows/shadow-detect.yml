@@ -1,0 +1,104 @@
+name: shadow-detect
+
+# Dispatch a shadow build (shadow.yml, QuantEcon/project-monorepo#80) for each
+# series' new release, once it is due. It builds and compares nothing itself:
+# a run that workflow_run starts could not stage a site (preview-cloudflare
+# deploys a dispatch alias only on workflow_dispatch or schedule), so it
+# dispatches shadow.yml, which GITHUB_TOKEN may do.
+#
+# WHEN: after the nightly sync (workflow_run of `sync`, when it succeeded),
+# which pins each series' newest commit; on a push to main that changes
+# sync/ledger.yml, which is the merge of drift-check's refresh pull request
+# (the pool then holds the pin); and by hand.
+#
+# WHAT IS DUE (tools/shadow detect), for each series in SHADOWED that has no
+# `cutover:` mark and is not a consumer:
+#   1. its newest release, by publication, that carries a manifest whose
+#      repository is the series' own: a release the monorepo published after
+#      a cutover is never shadowed, and no older release is taken in its
+#      place (only the newest: a shadow builds today's pool whatever it is
+#      compared with; any tag can still be dispatched by hand);
+#   2. not done already: no shadow of it queued or running, none whose
+#      compare job succeeded (defects are a result), and fewer than three
+#      that ended with no comparison (a cancelled run is no attempt), so a
+#      build that keeps failing stops after three nights with its failure on
+#      record. A shadow of it is a run titled `shadow <site> <tag>`, or
+#      `shadow <site> <tag> build <run>` when a person compared its pages
+#      with the series' own build;
+#   3. pinned: its commit is the series' pin in sync/state.yml, or behind it;
+#      otherwise it waits for the next sync;
+#   4. the pool holds the pin: no pool lecture whose canonical series this is
+#      has a source that changed between the commit it was promoted at and
+#      the pin. Otherwise it waits for the refresh's merge, whose push runs
+#      this again; 48 hours after the release it is dispatched anyway, and
+#      the report marks the lectures the pool is behind on.
+# Each series gets a line in the run's summary: dispatched, done, in
+# progress, waiting (for the sync, or the pool), stopped, or skipped. A
+# series that cannot be decided (GitHub or git failing) fails the run, after
+# the others are decided.
+#
+# PERMISSIONS: none at the top. The one job reads the repository and the
+# runs (contents: read; actions: write includes reading the runs and their
+# jobs) and dispatches shadow.yml (actions: write), on main alone. It holds
+# no secret: GITHUB_TOKEN reads the series' public releases and trees. No
+# other workflow here has actions: write (a test keeps it so).
+#
+# CONCURRENCY: one detect at a time, never cancelled in progress, so a
+# second (the sync and a refresh's merge together) sees the first's
+# dispatches and does not repeat them.
+
+on:
+  workflow_run:
+    workflows: [sync]
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - 'sync/ledger.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: shadow-detect
+  cancel-in-progress: false
+
+# bash, as `shell: bash` runs it, -eo pipefail.
+defaults:
+  run:
+    shell: bash
+
+env:
+  # The series shadowed: shadow.yml's SHADOWED (a test keeps them equal).
+  SHADOWED: programming intro intermediate advanced jax
+
+jobs:
+  detect:
+    # After a sync, only when the sync itself succeeded.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Refuse a run off main
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::shadow-detect runs from main alone, and this run is on $GITHUB_REF"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Dispatch a shadow of each release that is due
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --script tools/shadow detect --shadowed="$SHADOWED" --dispatch --summary="$GITHUB_STEP_SUMMARY"

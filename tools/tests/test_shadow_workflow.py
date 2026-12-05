@@ -1,5 +1,5 @@
 """.github/workflows/shadow.yml (QuantEcon/project-monorepo#80): a shadow build,
-run by hand, with the least it needs.
+dispatched by a person or by shadow-detect.yml, with the least it needs.
 
 The workflow is read as YAML and checked: its trigger, its permissions job by
 job, where the Cloudflare secrets are, that nothing reaches the App, a
@@ -7,9 +7,11 @@ release path or a series, that the sites it offers are the ones shadowed,
 that no input is written into a script, that its build is called as
 publish.yml calls it but for its purpose, which gives it a concurrency group
 publish.yml's call never takes (site-build's group is evaluated for every
-caller and event), and that its PDF step is site-build's. Then its scripts are run as they stand in the file: the
-refusal off main, the comparison's treatment of site-compare's exit status
-(with a stand-in for uv), and the result job's line for each outcome."""
+caller and event), and that its PDF step is site-build's. Then its scripts
+are run as they stand in the file: the refusal off main, the comparison's
+treatment of site-compare's exit status (with a stand-in for uv), the report
+job's line for each outcome, and its finding of the standing issue, which
+skips the comment when the series has none yet."""
 
 from __future__ import annotations
 
@@ -79,7 +81,7 @@ def test_no_permissions_at_the_top_and_each_jobs_exact_set():
         "build": {"contents": "read", "packages": "read", "actions": "read", "pull-requests": "write"},
         "stage": {"actions": "read"},
         "compare": {"contents": "read", "actions": "read"},
-        "result": {},
+        "report": {"contents": "read", "issues": "write"},
     }
 
 
@@ -190,7 +192,7 @@ def test_the_tag_goes_only_to_tools_shadow_through_the_environment():
     assert read_step["env"]["TAG"] == "${{ inputs.tag }}"
     assert '--tag="$TAG"' in read_step["run"] and "tools/shadow release" in read_step["run"]
     # Later jobs take the tag the release job checked, never the input.
-    for job in ("compare", "result"):
+    for job in ("compare", "report"):
         assert "inputs.tag" not in yaml.safe_dump(jobs()[job])
 
 
@@ -388,7 +390,7 @@ def run_result(tmp_path, **env):
     summary = tmp_path / "summary.md"
     base = {"SITE": "programming", "TAG": "publish-2026oct12", "RELEASE": "success", "BUILD": "success",
             "STAGE": "success", "DEPLOYED": "true", "COMPARE": "success", "HTML": "true", "RC": "1"}
-    res = subprocess.run(["bash", "-eo", "pipefail", "-c", step("result", "Say how the run ended")["run"]],
+    res = subprocess.run(["bash", "-eo", "pipefail", "-c", step("report", "Say how the run ended")["run"]],
                          cwd=tmp_path, capture_output=True, text=True,
                          env={**os.environ, **base, **env, "GITHUB_STEP_SUMMARY": str(summary)})
     assert res.returncode == 0, res.stdout + res.stderr
@@ -396,7 +398,7 @@ def run_result(tmp_path, **env):
 
 
 def test_the_result_runs_after_every_job_whatever_happened():
-    result = jobs()["result"]
+    result = jobs()["report"]
     assert result["if"] == "${{ always() }}"
     assert result["needs"] == ["release", "build", "stage", "compare"]
 
@@ -682,3 +684,108 @@ def test_the_purpose_input_is_optional_and_defaults_to_publish():
     assert inputs["purpose"] == {"description": inputs["purpose"]["description"], "type": "string",
                                  "required": False, "default": "publish"}
     assert inputs["sites"]["required"] is True
+
+
+# --------------------------------------------------------------------------- #
+# The report: the standing issue (#80, PR 2)                                  #
+# --------------------------------------------------------------------------- #
+GATE = "${{ steps.issue.outputs.number != '' && needs.release.result == 'success' }}"
+
+
+def issues_map():
+    return dict(pair.split("=", 1) for pair in workflow()["env"]["ISSUES"].split())
+
+
+def test_each_shadowed_site_has_an_entry_in_issues_empty_or_a_number():
+    entries = issues_map()
+    assert sorted(entries) == sorted(shadowed())
+    assert len(workflow()["env"]["ISSUES"].split()) == len(entries)
+    for site, number in entries.items():
+        assert number == "" or re.fullmatch(r"[1-9][0-9]{0,9}", number), (site, number)
+
+
+def run_find_issue(tmp_path, issues, site="programming"):
+    summary, out = tmp_path / "summary.md", tmp_path / "out"
+    res = subprocess.run(["bash", "-eo", "pipefail", "-c", step("report", "Find the series' standing issue")["run"]],
+                         cwd=tmp_path, capture_output=True, text=True,
+                         env={**os.environ, "ISSUES": issues, "SITE": site, "GITHUB_STEP_SUMMARY": str(summary),
+                              "GITHUB_OUTPUT": str(out)})
+    return res, out.read_text() if out.exists() else "", summary.read_text() if summary.exists() else ""
+
+
+@pytest.mark.parametrize("issues", ["programming= intro= intermediate= advanced= jax=", "intro=171", ""])
+def test_a_site_with_no_issue_number_is_skipped_and_nothing_fails(tmp_path, issues):
+    res, out, summary = run_find_issue(tmp_path, issues)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert out == "number=\n"
+    assert "No standing issue for `programming` yet (shadow.yml's ISSUES), so no comment." in summary
+
+
+def test_the_map_as_it_stands_skips_every_site(tmp_path):
+    for site in shadowed():
+        res, out, _ = run_find_issue(tmp_path, workflow()["env"]["ISSUES"], site)
+        assert res.returncode == 0 and out.endswith("number=\n"), site
+
+
+def test_a_site_with_a_number_gets_it(tmp_path):
+    res, out, summary = run_find_issue(tmp_path, "programming=170 intro=171", "intro")
+    assert res.returncode == 0 and out == "number=171\n" and summary == ""
+
+
+@pytest.mark.parametrize("number", ["0", "01", "12a", "#170", "1;id", "12345678901"])
+def test_a_number_that_is_none_fails_the_job(tmp_path, number):
+    res, out, _ = run_find_issue(tmp_path, f"programming={number}")
+    assert res.returncode == 1 and "::error::" in res.stdout and out == ""
+
+
+def test_the_comment_needs_a_number_and_a_release_the_release_job_read():
+    steps = jobs()["report"]["steps"]
+    names = [s.get("name") for s in steps]
+    assert names == ["Say how the run ended", "Find the series' standing issue", "Checkout", "Install uv",
+                     "Comment on the standing issue when the classification changed"]
+    for s in steps[2:]:
+        assert s["if"] == GATE, s.get("name")
+    assert "if" not in steps[0] and "if" not in steps[1]
+    assert steps[2]["with"]["persist-credentials"] is False
+    holders = [s.get("name") for s in steps if "GH_TOKEN" in (s.get("env") or {})]
+    assert holders == ["Comment on the standing issue when the classification changed"]
+
+
+def test_the_comment_step_hands_tools_shadow_state_the_run_s_outcome():
+    s = step("report", "Comment on the standing issue when the classification changed")
+    assert s["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "ISSUE": "${{ steps.issue.outputs.number }}",
+        "META": "${{ needs.release.outputs.meta }}",
+        "BUILD": "${{ needs.build.result }}",
+        "COMPARE": "${{ needs.compare.result }}",
+        "STATE": "${{ needs.compare.outputs.state }}",
+        "STAGED": "${{ needs.stage.outputs.deployed }}",
+        "DEPLOY_URL": "${{ needs.stage.outputs.deploy-url }}",
+        "DEPLOYMENT_URL": "${{ needs.stage.outputs.deployment-url }}",
+    }
+    assert jobs()["compare"]["outputs"]["state"] == "${{ steps.summary.outputs.state }}"
+    assert step("compare", "Write the run's summary")["id"] == "summary"
+
+
+def test_the_comment_step_runs_the_tool_with_files_and_post(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "uv-args"
+    (bin_dir / "uv").write_text(f"#!{sys.executable}\nimport json, sys\nopen({str(log)!r}, 'w').write("
+                                "json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    state = '{"counts":{"defect":1},"defects":["a.html · text"],"digest":"d","n":1}'
+    env = {"ISSUE": "170", "META": '{"format":1}', "BUILD": "success", "COMPARE": "success", "STATE": state,
+           "STAGED": "true", "DEPLOY_URL": "https://d", "DEPLOYMENT_URL": "https://e", "RUNNER_TEMP": str(tmp_path),
+           "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md")}
+    s = step("report", "Comment on the standing issue when the classification changed")
+    res = subprocess.run(["bash", "-eo", "pipefail", "-c", s["run"]], cwd=tmp_path, capture_output=True, text=True,
+                         env={**os.environ, **env, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
+    assert res.returncode == 0, res.stderr
+    assert json.loads(log.read_text()) == [
+        "run", "--script", "tools/shadow", "state", f"--meta={tmp_path}/shadow-meta.json", "--issue=170",
+        "--build=success", "--compare=success", f"--state={tmp_path}/shadow-state.json", "--staged=true",
+        "--deploy-url=https://d", "--deployment-url=https://e", f"--summary={tmp_path}/summary.md", "--post"]
+    assert (tmp_path / "shadow-state.json").read_text(encoding="utf-8") == state
+    assert json.loads((tmp_path / "shadow-meta.json").read_text()) == {"format": 1}
