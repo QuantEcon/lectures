@@ -1034,6 +1034,7 @@ def test_the_switch_keeps_each_removed_rows_old_path(make_repo):
     assert recorded["_static/solow/fig.png"]["old_paths"] == [{"series": "programming", "path": fig, "differs": True}]
     assert names_series(repo, "programming") == []  # a record of a path, not a row
     assert repo.drift_check().returncode == 0
+    assert repo.pool_check().returncode == 0  # of the shape pool-check reads
 
     assert repo.promote("--switch", "intermediate").returncode == 0
 
@@ -1058,3 +1059,53 @@ def test_the_switch_keeps_each_removed_rows_old_path(make_repo):
     assert record["canonical"] == "pool"
     assert record["old_paths"] == [{"series": "programming", "path": COMMON}]
     assert repo.drift_check().returncode == 0
+
+
+def test_pool_check_reads_the_shape_of_old_paths(make_repo):
+    # Nothing but a site's staging reads `old_paths` (QuantEcon/lectures#156),
+    # so pool-check checks its shape: what promote writes, and nothing else.
+    repo = switched(make_repo)
+    assert repo.pool_check().returncode == 0, repo.pool_check().stdout
+    ledger = repo.ledger()
+    good = {"series": "programming", "path": VENN}
+    ledger["assets"][POOL_VENN]["old_paths"] = [
+        "programming",
+        {**good, "digest": "x"},
+        {"series": "nobody", "path": VENN},
+        {"series": "intermediate", "path": VENN},
+        {"series": "programming", "path": "../" + VENN},
+        {"series": "programming", "path": "/" + VENN},
+        {"series": "programming"},
+        {"series": "programming", "path": "_static\\venn.png"},
+        {"series": "programming", "path": "_static/./venn.png"},
+        {**good, "differs": "yes"},
+        good,
+        {**good, "differs": True},
+        good,
+    ]
+    ledger["assets"][SHARED_GPU]["old_paths"] = "programming"
+    ledger["assets"]["_static/names/global.png"]["old_paths"] = []
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+
+    res = repo.pool_check()
+
+    assert res.returncode == 1
+    where = f"  [old-paths] sync/ledger.yml, lectures/{POOL_VENN}: `old_paths` item"
+    problems = [line for line in res.stdout.splitlines() if line.startswith("  [old-paths]")]
+    assert problems == sorted([
+        f"  [old-paths] sync/ledger.yml, lectures/{SHARED_GPU}: `old_paths` is not a list of {{series, path}} items",
+        "  [old-paths] sync/ledger.yml, lectures/_static/names/global.png: `old_paths` is not a list of {series, "
+        "path} items",
+    ] + [
+        f"{where} 1 is not a mapping",
+        f"{where} 2 has a field promote never writes: digest",
+        f"{where} 3 names 'nobody', not a series in sync/manifest.yml",
+        f"{where} 4 names intermediate, which is not cut over (only its switch writes the item)",
+        f"{where} 5 has the path '../{VENN}': not relative to programming's lectures/, or leaving it",
+        f"{where} 6 has the path '/{VENN}': not relative to programming's lectures/, or leaving it",
+        f"{where} 7 has the path None: not relative to programming's lectures/, or leaving it",
+        f"{where} 8 has the path '_static\\\\venn.png': not relative to programming's lectures/, or leaving it",
+        f"{where} 9 has the path '_static/./venn.png': not relative to programming's lectures/, or leaving it",
+        f"{where} 10 has `differs: 'yes'`: only `true` is written",
+        f"{where} 13 repeats an earlier item",
+    ], key=lambda line: line.split(": `old_paths`")[0]), res.stdout

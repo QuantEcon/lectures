@@ -3050,7 +3050,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         elif meta.get("canonical") == series and not users.get(dest):
             # No lecture uses it: the series' file becomes the pool's, kept
             # while it is there (a file the pool owns is never deleted on
-            # its own), so no record names the series once it is cut over.
+            # its own), so no row of a record's sources names the series once it
+            # is cut over (its switched_at and old_paths keep it as history).
             new_assets[dest] = pool_record_of(series, pin, today, recorded, [], meta.get("old_paths"))
             continue
         meta["sources"] = rest
