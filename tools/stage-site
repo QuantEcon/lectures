@@ -95,8 +95,10 @@ that are pool lectures:
 
 Only a plain path under ``_static/`` is an old path the site served. A copy
 never overwrites: a destination that exists (a pool file, a file the site's
-own ``_static/`` stages, anything left there, compared without case, as a
-disk that ignores case compares them) is skipped and listed. These are
+own ``_static/`` stages, anything left there) is skipped and listed. Old
+paths are compared without case with each other and with the site's own
+staged files, on every disk; a file already in ``lectures/`` is found as the
+disk compares names (without case on macOS, exactly on Linux). These are
 listed too, as warnings, and staging goes on: a pool file that is not there
 to copy; an old path recorded as moved to two files that differ; and an old
 path blocked, since another differs from it only in case, or it and another
@@ -104,8 +106,9 @@ file staging writes would be a file and a folder at once, or a folder on its
 way is a link (never written through) or a file. So is a ledger that is not
 there. The counts and the warnings are printed, and, under GitHub Actions,
 written to the step's summary (``$GITHUB_STEP_SUMMARY``) as well. A
-``site.yml``, ``_toc.yml`` or ledger that is not YAML is an error (exit 2),
-before anything is copied. Each copy is recorded like the site's files, so
+``site.yml``, ``_toc.yml`` or ledger that is not YAML, as old paths read
+them, is an error (exit 2), before anything is copied (``--local-links``
+reads its files as before). Each copy is recorded like the site's files, so
 ``--clean`` removes it the same way.
 
 Usage
@@ -481,8 +484,9 @@ def old_path_plan(key: str, site: Path, staged):
     ambiguous (recorded as moved to files that differ) or blocked (another old
     path differs from it only in case, it and another file staging writes
     would be a file and a folder at once, or a folder on its way is a link or
-    a file). Paths are compared without case, as a disk that ignores case
-    (macOS) compares them."""
+    a file). Old paths are compared without case with each other and with
+    ``staged``, so a disk that ignores case (macOS) never takes two for one
+    file; anything already in ``lectures/`` is found as the disk finds it."""
     site_yml = read_yaml(site / "site.yml") or {}
     if not (isinstance(site_yml, dict) and site_yml.get("old_paths") is True):
         return None

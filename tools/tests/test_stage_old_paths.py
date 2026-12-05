@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
 import yaml
 
 from conftest import lecture_text
@@ -462,6 +463,52 @@ def test_an_old_path_that_would_be_a_file_and_a_folder_at_once_is_not_copied(mak
     assert repo.stage_site("--clean", "programming").returncode == 0
 
 
+def test_an_old_path_at_a_folder_of_a_staged_file_alone_is_not_copied(make_repo):
+    # Only the site's own launch.png makes troubleshooting/ a folder: no other
+    # old path lies under it.
+    repo = old_paths_repo(make_repo)
+    extra_rows(repo, {"_static/about_py/folder.png": ("about_py", f"{OLD}/troubleshooting", "f")})
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not_copied(res, "blocked") == [
+        f"  [blocked] lectures/{OLD}/troubleshooting: another file staging writes lies under it, so it would be a "
+        "file and a folder at once"]
+    assert repo.pool(f"{OLD}/troubleshooting/launch.png").read_text() == "the site's own launch.png"
+
+
+def test_an_old_path_that_differs_only_in_case_from_an_upper_case_staged_file_is_present(make_repo):
+    repo = old_paths_repo(make_repo)
+    write(repo.root / "sites/programming/_static/lecture_specific/workspace/Sine.PNG", "the site's own Sine.PNG")
+    extra_rows(repo, {"_static/about_py/sine.png": ("about_py", f"{OLD}/workspace/sine.png", "the pool's")})
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not_copied(res, "present") == [
+        f"  [present] lectures/{OLD}/workspace/sine.png: left as it is, never overwritten"]
+    assert [(p.name, p.read_text()) for p in repo.pool(f"{OLD}/workspace").iterdir()] == [
+        ("Sine.PNG", "the site's own Sine.PNG")]
+
+
+def test_the_tests_never_write_to_the_runs_own_step_summary(make_repo, monkeypatch, tmp_path):
+    # conftest's run drops GITHUB_STEP_SUMMARY, so under GitHub Actions a
+    # fixture's numbers never reach the tests job's summary; a test that
+    # checks the summary passes its own file.
+    runs_own = tmp_path / "the-runs-own-summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(runs_own))
+    repo = old_paths_repo(make_repo)
+
+    assert repo.stage_site("programming").returncode == 0
+    assert repo.stage_site("--clean", "programming").returncode == 0
+    assert not runs_own.exists()
+    own = tmp_path / "own.md"
+    assert repo.run("stage-site", "programming", env={"GITHUB_STEP_SUMMARY": str(own)}).returncode == 0
+    assert own.read_text().startswith("#### Old paths (`tools/stage-site programming`)")
+    assert not runs_own.exists()
+
+
 def test_staging_never_writes_through_a_linked_folder_or_over_a_file_on_the_way(make_repo):
     repo = old_paths_repo(make_repo)
     outside = repo.root / "outside"
@@ -517,9 +564,18 @@ def test_a_missing_ledger_is_a_warning(make_repo):
     ]
 
 
-# How many old paths each site's build copies, from the real ledger, sites and
-# pool (5 December 2026).
-REAL_MAP_SIZES = {"programming": 51, "intro": 16, "intermediate": 26, "advanced": 46, "jax": 9}
+# Each site's old-path map on the real ledger, sites and pool: its size, and
+# a digest of the map itself (each old path and the pool path it is copied
+# from, map_digest), so a rename that keeps the size fails too (5 December
+# 2026). The size is what the build copies while nothing is present,
+# missing, ambiguous or blocked.
+REAL_MAPS = {
+    "programming": (51, "0a41dcf6e4e5"),
+    "intro": (16, "9a2b418ce9c4"),
+    "intermediate": (26, "e863ce8c6e3f"),
+    "advanced": (46, "05ba8642ec6b"),
+    "jax": (9, "6a457b609a07"),
+}
 
 
 def real_map(tool, key, ledger):
@@ -528,60 +584,89 @@ def real_map(tool, key, ledger):
     return tool.old_path_map(key, url, tool.listed_lectures(site, tool.read_yaml(site / "_toc.yml")), ledger)
 
 
-def test_each_sites_old_path_map_on_the_real_ledger_is_the_size_pinned_here():
-    """A map that shrinks is silent at build time (the copies just stop), so
-    the real sizes are pinned here. This test fails when a change to
-    sync/ledger.yml, a site's _toc.yml or tools/stage-site changes how many
-    old paths a site's build copies; tests.yml runs on all three.
+def map_lines(found):
+    return [f"{old} -> {new}" for old in sorted(found) for new in sorted(found[old])]
 
-    When it fails, see what came or went: compare `tools/stage-site <key>`'s
-    old-paths line (then `--clean`) on main and on the branch, or diff the
-    two maps with `old_path_map`. If a lecture or a file was added, promoted
-    or retired upstream and the change is meant, update the number in
-    REAL_MAP_SIZES in the same pull request, saying why in its body. If an
-    old path a reader may hold was dropped (a release's notebook names it;
-    a switch, tools/promote --switch, drops the old path of a watched copy's
-    file), stop and have it decided first: sites/README.md, "Files at the
-    series' old paths"."""
+
+def map_digest(found):
+    return hashlib.sha256("".join(line + "\n" for line in map_lines(found)).encode("utf-8")).hexdigest()[:12]
+
+
+def test_each_sites_old_path_map_on_the_real_ledger_is_the_one_pinned_here():
+    """A map that shrinks is silent at build time (the copies just stop), so
+    each real map is pinned here, its size and a digest of its paths. This
+    test fails when a change to sync/ledger.yml, a site's _toc.yml or
+    tools/stage-site adds, drops or renames an old path a site's build
+    copies; tests.yml runs on all three. The failure prints each changed
+    site's map as it is now.
+
+    When it fails, see what came or went: diff the printed map with the same
+    on main (`old_path_map`, as `real_map` here calls it), or compare
+    `tools/stage-site <key>`'s old-paths line (then `--clean`) on both. If a
+    lecture or a file was added, promoted, renamed or retired upstream and the
+    change is meant, update its entry in REAL_MAPS (`map_digest` of the new
+    map) in the same pull request, saying why in its body. On the
+    drift-check's refresh pull request (`drift/refresh`), which the nightly
+    run force-pushes, a commit to the bot's branch is lost at the next run:
+    review the change there, and update REAL_MAPS in a follow-up pull request
+    to main, not on the bot's branch. If an old path a reader may hold was
+    dropped (a release's notebook names it; a switch, tools/promote --switch,
+    drops the old path of a watched copy's file), stop and have it decided
+    first: sites/README.md, "Files at the series' old paths"."""
     tool = stage_site_module()
     ledger = yaml.safe_load((REAL / "sync" / "ledger.yml").read_text(encoding="utf-8"))
     on = {p.parent.name for p in REAL_SITES.glob("*/site.yml")
           if yaml.safe_load(p.read_text(encoding="utf-8")).get("old_paths") is True}
-    assert on == set(REAL_MAP_SIZES)
-    assert {key: len(real_map(tool, key, ledger)) for key in REAL_MAP_SIZES} == REAL_MAP_SIZES
+    assert on == set(REAL_MAPS)
+    maps = {key: real_map(tool, key, ledger) for key in REAL_MAPS}
+    got = {key: (len(found), map_digest(found)) for key, found in maps.items()}
+    changed = [key for key in REAL_MAPS if got[key] != REAL_MAPS[key]]
+    assert got == REAL_MAPS, "\n".join(f"{key} now {got[key]}:\n  " + "\n  ".join(map_lines(maps[key]))
+                                       for key in changed)
 
 
-def test_on_the_real_ledger_each_series_switch_keeps_its_map_but_one_file(make_repo):
-    """Each series switched alone, as conftest's hand_switch writes it, on a
+@pytest.mark.parametrize("key", list(REAL_MAPS))
+def test_on_the_real_ledger_a_series_switch_keeps_its_map_but_one_file(make_repo, key):
+    """The series switched alone, as conftest's hand_switch writes it, on a
     copy of the real ledger: the switch keeps the two fields stage-site reads
     after it (each switched lecture's `rewrites`, unchanged, and
-    `switched_at.series`), and each site's map is unchanged, but for
+    `switched_at.series`), and the site's map is unchanged, but for
     intermediate's `pandas_panel/venn_diag.png`, which intermediate publishes
     as a watched copy of programming's lecture: its switch drops that row, and
     nothing then records intermediate's path (a decision for
     QuantEcon/lectures#152, before it merges).
 
+    It simulates a switch that has not run. Once a series has cut over for
+    real (its `cutover:` mark in sync/manifest.yml, which the switch writes
+    last), its lectures are the pool's and there is nothing to simulate, so
+    its case is skipped, saying so; the pinned map (above) then holds what its
+    switch left, and the other series' cases still run. If a case fails at a
+    cutover all the same (a switch that left no mark, or one that changed
+    another series' map), read the failure before changing the expectation
+    here: it is an old path lost.
+
     hand_switch stands in for tools/promote's switch_source, which
     QuantEcon/lectures#152 adds; once it merges, run the real switch here."""
-    tool = stage_site_module()
     manifest = yaml.safe_load((REAL / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
+    if (manifest.get(key) or {}).get("cutover"):
+        pytest.skip(f"{key} has cut over (its cutover: mark in sync/manifest.yml): its switch ran for real, so "
+                    "there is nothing to simulate; the pinned map holds what it left")
+    tool = stage_site_module()
     repo = make_repo(list(manifest), consumers=[k for k, v in manifest.items() if v.get("class") == "consumer"])
     for lecture in (REAL / "lectures").glob("*.md"):
         write(repo.pool(lecture.name), lecture.read_bytes())
     real_text = (REAL / "sync" / "ledger.yml").read_text(encoding="utf-8")
     real = yaml.safe_load(real_text)
-    lost, kept = {}, {}
-    for key in REAL_MAP_SIZES:
-        repo.ledger_path.write_text(real_text, encoding="utf-8")
-        repo.hand_switch(key)
-        after = repo.ledger()
-        owned = [k for k, e in real.items() if k != "assets" and e.get("canonical") == key]
-        kept[key] = all(after[k]["switched_at"]["series"] == key and after[k]["rewrites"] == real[k]["rewrites"]
-                        for k in owned) and bool(owned)
-        assert all(i["series"] != key for meta in after["assets"].values() for i in meta.get("sources") or [])
-        before_map, after_map = real_map(tool, key, real), real_map(tool, key, after)
-        assert set(after_map) <= set(before_map) and all(after_map[o] == before_map[o] for o in after_map), key
-        lost[key] = sorted(set(before_map) - set(after_map))
-    assert kept == dict.fromkeys(REAL_MAP_SIZES, True)
-    assert lost == {"programming": [], "intro": [], "intermediate": [f"{OLD}/pandas_panel/venn_diag.png"],
-                    "advanced": [], "jax": []}
+    repo.ledger_path.write_text(real_text, encoding="utf-8")
+
+    repo.hand_switch(key)
+
+    after = repo.ledger()
+    owned = [k for k, e in real.items() if k != "assets" and e.get("canonical") == key]
+    assert owned
+    assert all(after[k]["switched_at"]["series"] == key and after[k]["rewrites"] == real[k]["rewrites"] for k in owned)
+    assert all(i["series"] != key for meta in after["assets"].values() for i in meta.get("sources") or [])
+    before_map, after_map = real_map(tool, key, real), real_map(tool, key, after)
+    # Each old path the switch drops, adds or maps elsewhere.
+    changed = sorted(o for o in set(before_map) | set(after_map) if before_map.get(o) != after_map.get(o))
+    assert changed == ([f"{OLD}/pandas_panel/venn_diag.png"] if key == "intermediate" else [])
