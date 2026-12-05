@@ -1059,6 +1059,22 @@ def test_intros_list_sets_aside_only_the_folder_of_long_run_growths_savefig(tmp_
     assert defects(report) == want, classes(report)
 
 
+@pytest.mark.parametrize("slug, name, defect", [
+    ("long_run_growth", "tooze_ch1_graph.png", False),
+    ("long_run_growth", "other_graph.png", True),
+    ("other_lecture", "tooze_ch1_graph.png", True),
+])
+def test_intros_list_sets_aside_only_long_run_growths_saved_figure(tmp_path, slug, name, defect):
+    html = raw_page(f'<figure><img src="_images/{name}"></figure>')
+
+    def make(root, data):
+        add_file(build(root, pages={f"{slug}.html": html, "other.html": page(figures=0)}), f"_images/{name}", data)
+        return root
+    res, report = run(make(tmp_path / "a", PNG), make(tmp_path / "b", PNG + b"x"), tmp_path, *site_list("intro"))
+    assert defects(report) == ([(f"{slug}.html", "static-figures")] if defect else []), classes(report)
+    assert res.returncode == int(defect)
+
+
 STDERR = ('<div class="cell_output"><div class="output stderr"><pre>`polytope` failed to import `cvxopt.glpk`. '
           'will use `scipy.optimize.linprog`</pre></div></div>')
 
