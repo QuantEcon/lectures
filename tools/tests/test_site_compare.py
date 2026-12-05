@@ -1915,6 +1915,8 @@ HASH = "0123456789abcdef" * 4
     (f"_images/{HASH.upper()}.png", "static-figures", "defect"),
     (f"_images/a{HASH}.png", "static-figures", "defect"),
     (f"_static/{HASH}.png", "static-figures", "defect"),
+    (f"_static/my_images/{HASH}.png", "static-figures", "defect"),
+    (f"_images/{HASH}.png.orig", "static-figures", "defect"),
 ])
 def test_only_an_image_named_by_its_hash_in_images_is_executed_wherever_it_is(tmp_path, name, check, cls):
     html = raw_page(f'<figure><img src="{name}"></figure>')
