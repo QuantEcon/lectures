@@ -559,8 +559,10 @@ def classify(tree: Tree, theirs: Path, root: Path, pin=None):
             if users & tree.additions:
                 out.append(("site-addition", rel, "a file of a lecture the site's contents add"))
             elif any(tree.lectures[u]["role"] == "consumer" for u in users):
+                home = record.get("canonical") or "its home series"
                 out.append(("lag", rel, ("a file the series lacks" if not path.is_file() else "the series' copy differs")
-                            + f", used by {', '.join(sorted(users))}: the consumer's copies lag"))
+                            + f", used by {', '.join(sorted(users))}: the site publishes {home}'s, which the pool "
+                            "holds, and a consumer's copies are never followed"))
             elif row.get("stale_since") or row.get("differs"):
                 out.append(("asset-stale", rel, "the ledger records the series' copy as "
                             + ("stale" if row.get("stale_since") else "a different file")))
