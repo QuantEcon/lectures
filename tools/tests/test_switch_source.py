@@ -245,6 +245,7 @@ def test_switch_frees_the_series_mirror(make_repo, upstreams, fake_uv):
     assert recorded[SHARED_GPU] == {
         "canonical": "intermediate", "digest": sha256(GPU_V1.encode()),
         "sources": [{"series": "intermediate", "path": "_admonition/gpu.md"}, {"series": "jax", "path": "_admonition/gpu.md"}],
+        "old_paths": [{"series": "programming", "path": "_admonition/gpu.md"}],
     }
     assert recorded[SHARED_COMMON]["canonical"] == "intro"
     assert [i["series"] for i in recorded[SHARED_COMMON]["sources"]] == ["intro"]
@@ -419,6 +420,7 @@ def test_a_file_record_no_lecture_uses_becomes_the_pools(make_repo):
     assert assets(repo)["_static/names/old.png"] == {
         "canonical": "pool", "switched_at": {"series": "programming", "pin": repo.pin("programming"), "date": today()},
         "digest": sha256(b"an old figure"), "sources": [],
+        "old_paths": [{"series": "programming", "path": "_static/lecture_specific/names/old.png"}],
     }
     assert names_series(repo, "programming") == []
 

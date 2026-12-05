@@ -2256,6 +2256,8 @@ def apply_asset_regime(lectures, assets, state, today):
             "digest": ledger_asset_digest(dest, meta),
             "sources": [i for i in meta.get("sources") or [] if isinstance(i, dict) and i.get("series") in watched],
         }
+        if meta.get("old_paths"):
+            assets[dest]["old_paths"] = meta["old_paths"]
         notes.append(
             f"{dest}: now the pool's (`canonical: pool`, switched from {last}): only pool lectures use it "
             f"({', '.join(sorted(slug_of(k[len('lectures/'):]) for k in who))})"
@@ -2637,15 +2639,37 @@ def plural(n: int, one: str, many: str = "") -> str:
     return f"{n} {one if n == 1 else (many or one + 's')}"
 
 
-def pool_record_of(series, pin, today, digest, sources):
+def pool_record_of(series, pin, today, digest, sources, old_paths=None):
     """The record of a file that becomes the pool's at ``series``' switch,
     shaped as ``apply_asset_regime`` writes one."""
-    return {
+    record = {
         "canonical": POOL,
         "switched_at": {"series": series, "pin": pin, "date": today},
         "digest": digest,
         "sources": sources,
     }
+    if old_paths:
+        record["old_paths"] = old_paths
+    return record
+
+
+def old_paths_with(meta, series, rows):
+    """A file record's ``old_paths`` with each of ``rows`` (rows of
+    ``series`` a switch removes from its ``sources``) added: ``{series,
+    path}``, the path the series served the file at, with ``differs: true``
+    when the row recorded a different file under the name. A cut-over
+    series' rows leave every record, and this is what stays of them: what
+    the series' last release served at that path, for its site to keep
+    serving there (QuantEcon/lectures#156 reads it). Each item once, in the
+    order the switches wrote them."""
+    kept = [dict(i) for i in meta.get("old_paths") or [] if isinstance(i, dict)]
+    for row in rows:
+        item = {"series": series, "path": row.get("path")}
+        if row.get("differs"):
+            item["differs"] = True
+        if item not in kept:
+            kept.append(item)
+    return kept
 
 
 def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
@@ -2685,7 +2709,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     ``switched_at: {series, pin, date, digest, pool}`` (its copy at the pin,
     and the pool file then), its own row and pin dropped and other series'
     rows kept as watched copies; the series' rows and pins leave every other
-    record; the records follow the pool (``follow_pool_lectures``,
+    record, each file row leaving the path it served the file at in the
+    file's ``old_paths`` (``old_paths_with``); the records follow the pool (``follow_pool_lectures``,
     ``apply_asset_regime``), so each file only pool lectures use is the
     pool's; its toc watch goes; and the mark is written, last. No file in
     ``lectures/`` changes.
@@ -2939,6 +2964,13 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                     ))
                     refresh_first = True
         rest = [i for i in items if not names(i)]
+        # The path each removed row served the file at, kept on the file's
+        # record (``old_paths``), so the series' site can still serve it
+        # there once nothing else records it (``tools/stage-site``'s copies
+        # at the old paths read it).
+        served = old_paths_with(meta, series, [i for i in items if names(i)])
+        if served:
+            meta["old_paths"] = served
         if meta.get("canonical") != series:
             lost_files += [(dest, item, meta.get("canonical")) for item in items if names(item)]
         guarded = sorted(slug_of(k[len("lectures/"):]) for k in users.get(dest, ()) if not is_pool(new_lectures[k]))
@@ -2975,7 +3007,7 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             # No lecture uses it: the series' file becomes the pool's, kept
             # while it is there (a file the pool owns is never deleted on
             # its own), so no record names the series once it is cut over.
-            new_assets[dest] = pool_record_of(series, pin, today, recorded, [])
+            new_assets[dest] = pool_record_of(series, pin, today, recorded, [], meta.get("old_paths"))
             continue
         meta["sources"] = rest
     regime_notes = apply_asset_regime(new_lectures, new_assets, state, today)
@@ -4410,11 +4442,17 @@ def main(argv=None):
         sources.sort(key=lambda item: order.index(item["series"]))
         current = [x for x in sources if "digest" not in x]
         canonical = next((x for x in current if x["series"] in homes), current[0])
-        return {
+        record = {
             "canonical": canonical["series"],
             "digest": rec["digest"],
             "sources": sources,
         }
+        # The paths cut-over series served it at (``old_paths``, written by
+        # the switch) stay with the file, wherever its record moves.
+        old_paths = (ledger_assets.get(origin) or {}).get("old_paths")
+        if old_paths:
+            record["old_paths"] = old_paths
+        return record
 
     new_lectures = dict(ledger_lectures)
     new_assets = dict(ledger_assets)

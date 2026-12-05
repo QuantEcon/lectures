@@ -691,3 +691,64 @@ def test_the_switch_says_what_stays_interim(make_repo, case):
     refused = repo.promote("--switch", "intermediate", "--dry-run")
     assert refused.returncode == 1
     assert "[sync/canonical.yml] names intermediate for " + slug in refused.stderr
+
+
+# --------------------------------------------------------------------------- #
+# The old path of each file row a switch removes (for the owner to confirm)   #
+# --------------------------------------------------------------------------- #
+def test_the_switch_keeps_each_removed_rows_old_path(make_repo):
+    # A switch removes the series' rows from every file's record: its own,
+    # and its watched copies'. Each leaves the path the series served the
+    # file at in the record's `old_paths`, so the series' site can still
+    # serve it there (QuantEcon/lectures#156 copies files to their old
+    # paths). intermediate's figure of programming's pandas_panel, which
+    # intermediate's site publishes as a watched copy, is the case nothing
+    # else records once intermediate is cut over.
+    repo = promoted(estate(make_repo))
+    fig = "_static/lecture_specific/solow/fig.png"
+    repo.mirror_file("intro", fig, b"intro's solow figure")
+    repo.mirror_file("programming", fig, b"programming's solow figure, a different file")
+    for series in ("intro", "programming"):
+        repo.lecture(series, "solow", lecture_text("Solow", refs=[fig]))
+    assert repo.promote("solow").returncode == 0
+    gpu = "_admonition/gpu.md"
+    # A path already kept (a cutover reverted by hand, say) is kept once.
+    ledger = repo.ledger()
+    ledger["assets"][POOL_VENN]["old_paths"] = [{"series": "programming", "path": VENN}]
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+
+    assert repo.promote("--switch", "programming").returncode == 0
+
+    recorded = assets(repo)
+    assert recorded[POOL_VENN]["old_paths"] == [{"series": "programming", "path": VENN}]
+    assert recorded["_static/names/global.png"]["old_paths"] == [
+        {"series": "programming", "path": "_static/lecture_specific/names/global.png"}]
+    assert recorded[SHARED_GPU]["old_paths"] == [{"series": "programming", "path": gpu}]
+    assert recorded["_static/_shared/common/fig.png"]["old_paths"] == [{"series": "programming", "path": COMMON}]
+    assert recorded["_static/solow/fig.png"]["old_paths"] == [{"series": "programming", "path": fig, "differs": True}]
+    assert names_series(repo, "programming") == []  # a record of a path, not a row
+    assert repo.drift_check().returncode == 0
+
+    assert repo.promote("--switch", "intermediate").returncode == 0
+
+    recorded = assets(repo)
+    assert recorded[POOL_VENN]["old_paths"] == [
+        {"series": "programming", "path": VENN}, {"series": "intermediate", "path": VENN}]
+    assert recorded[POOL_VENN]["sources"] == []
+    assert recorded[SHARED_GPU]["old_paths"] == [
+        {"series": "programming", "path": gpu}, {"series": "intermediate", "path": gpu}]
+    assert recorded[SHARED_GPU]["canonical"] == "jax"
+
+    # The record stays with the file: through a refresh that rewrites its
+    # record, and when the file becomes the pool's.
+    repo.lecture("intro", "lake", lecture_text("Lake, edited", refs=[COMMON]))
+    repo.move_pin("intro")
+    assert repo.promote("--refresh").returncode == 0
+    assert assets(repo)["_static/_shared/common/fig.png"]["old_paths"] == [{"series": "programming", "path": COMMON}]
+    repo.lecture("intro", "lake", lecture_text("Lake, figure dropped"))
+    repo.move_pin("intro", 3)
+    assert repo.promote("--refresh").returncode == 0
+    record = assets(repo)["_static/_shared/common/fig.png"]
+    assert record["canonical"] == "pool"
+    assert record["old_paths"] == [{"series": "programming", "path": COMMON}]
+    assert repo.drift_check().returncode == 0
