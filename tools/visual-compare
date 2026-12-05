@@ -901,7 +901,7 @@ def main(argv=None):
     cells = []
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch()
+            browser = pw.chromium.launch(chromium_sandbox=True)
             res["browser"] = f"chromium {browser.version}"
             for page_name in pages + cand_only:
                 for w in widths:
