@@ -245,6 +245,7 @@ def test_switch_frees_the_series_mirror(make_repo, upstreams, fake_uv):
     assert recorded[SHARED_GPU] == {
         "canonical": "intermediate", "digest": sha256(GPU_V1.encode()),
         "sources": [{"series": "intermediate", "path": "_admonition/gpu.md"}, {"series": "jax", "path": "_admonition/gpu.md"}],
+        "old_paths": [{"series": "programming", "path": "_admonition/gpu.md"}],
     }
     assert recorded[SHARED_COMMON]["canonical"] == "intro"
     assert [i["series"] for i in recorded[SHARED_COMMON]["sources"]] == ["intro"]
@@ -419,6 +420,7 @@ def test_a_file_record_no_lecture_uses_becomes_the_pools(make_repo):
     assert assets(repo)["_static/names/old.png"] == {
         "canonical": "pool", "switched_at": {"series": "programming", "pin": repo.pin("programming"), "date": today()},
         "digest": sha256(b"an old figure"), "sources": [],
+        "old_paths": [{"series": "programming", "path": "_static/lecture_specific/names/old.png"}],
     }
     assert names_series(repo, "programming") == []
 
@@ -735,7 +737,12 @@ def test_a_new_copy_under_the_name_merged_renamed_or_removed(make_repo, remedy):
     assert "[autodiff] switched: canonical programming -> pool\n" in res.stdout
     watched = "[autodiff] watched: intermediate's copy stays recorded\n" in res.stdout
     assert watched == (remedy == "merged")
-    assert "[autodiff] watched: jax's copy stays recorded\n" in res.stdout
+    # jax's copy, unmerged, is an earlier version of the merged lecture: the
+    # switch keeps it watched and says it is not the pool's lecture (C2-6).
+    assert "[autodiff] watched: jax's copy stays recorded" + (
+        "; it is not the pool's lecture as it stands (an earlier version): the drift-check reports it as "
+        "information (`stale-copy`)" if remedy == "merged" else ""
+    ) + "\n" in res.stdout
     assert repo.pool("autodiff.md").read_text(encoding="utf-8") == text
     assert names_series(repo, "programming") == []
 
