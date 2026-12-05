@@ -88,8 +88,13 @@ the pool since, with ``added_at``) is the pool's own: people edit it by pull
 request, and promote never writes its text. ``--refresh`` never refreshes
 it, pulls it into a batch or counts it; promoting it by name is refused;
 ``--toc`` of a consumer skips it, and ``--toc`` of a source series skips a
-copy that is the same lecture (``same_as_pool``) and refuses a different
-one as a same-name collision. Wherever promote counts a file's users, a pool
+copy that is the same lecture (``same_as_pool``), recording it as a watched
+copy (with its copies of the files the pool owns that the lecture uses,
+found by their bytes), and refuses a different one as a same-name
+collision. Other series' recorded copies of what the pool owns are watched
+copies: the drift-check judges each against the pool's lecture or file
+(``watched_lecture``, ``watched_file``), and ``--accept-copy`` records one
+as it is now, for a deliberate variant. Wherever promote counts a file's users, a pool
 lecture's are read from its text (``pool_text_assets``), never from its
 record: it counts towards whether a file is shared, it sees a shared file's
 new version, and a file it uses never moves (a run that would move one is
@@ -129,6 +134,8 @@ Usage
     tools/promote --switch dp      # mark a consumer series cut over
     tools/promote --switch programming   # cut a series that owns lectures
                                          # over: they become the pool's
+    tools/promote --accept-copy intermediate pandas_panel
+                                   # record a watched copy as it is now
 
 Retirement. A lecture renamed or removed upstream leaves the pool by being
 RETIRED: its ledger entry and pool file go, and so do the assets no other
@@ -212,10 +219,20 @@ Flags
                        pin moved: accept the pin although a switched
                        lecture changed since the switch (the change was
                        ported into the pool, or dropped on purpose).
+    --accept-copy SERIES NAME [NAME...]
+                       record SERIES' watched copy of each named pool
+                       lecture (its slug) or file the pool owns (its
+                       _static/ path) as it is now, as its new baseline
+                       (its ``digest``, the pool's then as ``pool``, and
+                       ``variant: true`` when it is not the pool's); a copy
+                       gone upstream stops being watched. All or nothing.
     --exclude SERIES [SERIES...]
                        series excluded from source/dedup consideration for
                        this run (none is excluded by default; never a
-                       cut-over series, which no run considers).
+                       cut-over series, which no run considers). An
+                       excluded series' recorded rows on a lecture this run
+                       re-promotes, and their pins, are kept as they were:
+                       its copy was not read.
     --dry-run          print the full plan (sources, closures, rewrites,
                        collisions, skips) without writing anything.
     -h/--help          show help and exit.
@@ -2290,6 +2307,321 @@ def replay_rewrites(text: str, rewrites) -> str:
 
 
 # --------------------------------------------------------------------------- #
+# Watched copies: other series' recorded copies of what the pool owns          #
+# --------------------------------------------------------------------------- #
+# Another series' copy of a lecture or file the pool owns stays recorded (a
+# row of its ``sources``) and is watched, with the pool's lecture or file as
+# its reference (QuantEcon/project-monorepo#104, decision D3). Its row's
+# baseline is the copy as recorded: its ``digest`` (a file's plain row: the
+# record's ``digest``), and the pool as it was then: the row's ``pool``, set
+# when ``--toc`` or ``--accept-copy`` records the row after the switch, else
+# the switch's (``switched_at.pool``, a file's record ``digest``). A row
+# ``--accept-copy`` records for a copy that is not the pool's is marked
+# ``variant: true``. The drift-check reports each state below; the switch
+# lists the copies it keeps that already differ.
+WATCHED_STATES = ("current", "stale", "converged", "diverged", "removed", "differs")
+
+
+def watched_lecture(slug: str, row, entry):
+    """``(state, exact)`` for a watched copy of the pool lecture ``slug``
+    (``row``, a row of ``entry``'s ``sources``), its pool file there:
+
+    * ``current``: unchanged since it was recorded, and the pool's lecture
+      as it stands (``rewrites`` replayed, or its asset paths normalised), or
+      at a baseline accepted later (the row's ``pool``) that still holds;
+    * ``stale``: unchanged, while the pool's lecture is past it; or changed
+      to the pool's lecture as it was at its baseline, while the pool moved on;
+    * ``converged``: changed, and now the pool's lecture (``exact`` when the
+      rewrites alone make it so);
+    * ``diverged``: changed to anything else;
+    * ``removed``: gone upstream."""
+    series = str(row.get("series"))
+    try:
+        data = (mirror_lectures(series) / str(row.get("path") or f"{slug}.md")).read_bytes()
+    except OSError:
+        return "removed", False
+    pool_bytes = (POOL_DIR / f"{slug}.md").read_bytes()
+    switched = entry.get("switched_at") if isinstance(entry.get("switched_at"), dict) else {}
+    try:
+        rewritten = replay_rewrites(data.decode("utf-8"), entry.get("rewrites")).encode("utf-8")
+    except UnicodeDecodeError:
+        rewritten = None
+    exact = rewritten == pool_bytes
+    same = exact
+    if not same and rewritten is not None:
+        try:
+            same = normalised_text(series, slug) == pool_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            same = False
+    digest = hashlib.sha256(data).hexdigest()
+    pool_digest = hashlib.sha256(pool_bytes).hexdigest()
+    accepted = row.get("pool")
+    if digest == row.get("digest"):
+        if same or (accepted and pool_digest == accepted):
+            return "current", exact
+        return "stale", exact
+    if same:
+        return "converged", exact
+    # Back at the pool's text as it was at its baseline (the switch's text,
+    # replayed, is the pool file then), while the pool moved on: stale.
+    baseline = accepted or switched.get("pool")
+    if baseline and pool_digest != baseline and rewritten is not None and (
+        hashlib.sha256(rewritten).hexdigest() == baseline
+    ):
+        return "stale", False
+    return "diverged", False
+
+
+def watched_file(dest: str, row, meta):
+    """``(state, changed)`` for a watched copy of the file the pool owns at
+    ``dest`` (``row``, a row of its record ``meta``), its pool file there:
+    the states of ``watched_lecture``, judged on bytes, and ``differs`` for a
+    row recorded as a different file under the name (``changed`` when it
+    moved since)."""
+    f = mirror_lectures(str(row.get("series"))) / str(row.get("path"))
+    if not f.is_file():
+        return "removed", False
+    digest = sha256_file(f)
+    pool_digest = sha256_file(POOL_DIR / dest)
+    was = row.get("digest") or meta.get("digest")
+    if row.get("differs"):
+        return "differs", digest != was
+    accepted = row.get("pool")
+    if digest == was:
+        if digest == pool_digest or (accepted and pool_digest == accepted):
+            return "current", False
+        return "stale", False
+    if digest == pool_digest:
+        return "converged", True
+    baseline = accepted or meta.get("digest")
+    if baseline and pool_digest != baseline and digest == baseline:
+        return "stale", True
+    return "diverged", True
+
+
+def series_order(order):
+    """A sort key: a row's series in manifest order."""
+    return lambda item: order.index(item.get("series")) if item.get("series") in order else len(order)
+
+
+def copy_files(series: str, slug: str):
+    """``{digest: path}``: the files ``series``' copy of ``slug`` refers to
+    that its mirror holds, each by its bytes (the first path wins)."""
+    root = mirror_lectures(series)
+    try:
+        text = read_text_exact(root / f"{slug}.md")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    found = {}
+    for kind, written in extract_refs(text):
+        if kind == "url":
+            literal = written[written.find("/_static/") + 1 :]
+        else:
+            literal = written.split("#", 1)[0]
+            if not literal or SCHEME_RE.match(literal):
+                continue
+        try:
+            rel = to_src_rel(literal)
+        except PromoteError:
+            continue
+        if (root / rel).is_file():
+            found.setdefault(sha256_file(root / rel), rel)
+    return found
+
+
+def record_watched_copy(series, slug, lectures, assets, state, order):
+    """Record ``series``' copy of the pool lecture ``slug`` (the same lecture,
+    checked by the caller) as a watched copy, in place: a row of its
+    ``sources`` at the copy's digest with the pool's then (``pool``), and its
+    pin; and, for each file the pool owns that the lecture uses and that has
+    no row of the series, the series' copy of it, found by its bytes (the
+    record's version, or the pool's file as it is). Returns what it
+    recorded, as lines for the run's report."""
+    key = f"lectures/{slug}.md"
+    entry = copy.deepcopy(lectures[key])
+    data = (mirror_lectures(series) / f"{slug}.md").read_bytes()
+    rows = [i for i in entry.get("sources") or [] if not (isinstance(i, dict) and i.get("series") == series)]
+    rows.append({
+        "series": series, "path": f"{slug}.md", "digest": hashlib.sha256(data).hexdigest(),
+        "pool": sha256_file(POOL_DIR / f"{slug}.md"),
+    })
+    entry["sources"] = sorted(rows, key=series_order(order))
+    pins = {**(entry.get("promoted_at") or {}), series: ((state.get(series) or {}).get("sha") or "")}
+    entry["promoted_at"] = {s: pins[s] for s in sorted(pins, key=lambda s: order.index(s) if s in order else len(order))}
+    lectures[key] = entry
+    said = [f"[{slug}] watched: {series}'s copy is recorded, and compared with the pool's lecture from now on"]
+    held = copy_files(series, slug)
+    for dest in entry.get("assets") or []:
+        meta = assets.get(dest)
+        if not is_pool(meta) or any(isinstance(i, dict) and i.get("series") == series for i in meta.get("sources") or []):
+            continue
+        pool_file = POOL_DIR / dest
+        now = sha256_file(pool_file) if pool_file.is_file() else None
+        path = held.get(meta.get("digest")) or (held.get(now) if now else None)
+        if path is None:
+            continue
+        row = {"series": series, "path": path}
+        if sha256_file(mirror_lectures(series) / path) != meta.get("digest"):
+            row.update({"digest": now, "pool": now})
+        meta = copy.deepcopy(meta)
+        meta["sources"] = sorted((meta.get("sources") or []) + [row], key=series_order(order))
+        assets[dest] = meta
+        said.append(f"[{dest}] watched: {series}'s copy (lectures/{path}) is recorded too")
+    return said
+
+
+def accept_copies(series, names, ledger_lectures, ledger_assets, state, dry_run) -> int:
+    """``--accept-copy SERIES NAME...``: record each watched copy of
+    ``series`` as it is now, as its new baseline
+    (QuantEcon/project-monorepo#104): a deliberate variant, or a copy that
+    converged or went stale, so the drift-check stops reporting it, and
+    reports it again if it moves. A NAME is a pool lecture's slug or a pool-owned file's path
+    (``_static/…``). The row's ``digest`` becomes the copy's, its ``pool``
+    the pool file's, and it is marked ``variant: true`` when the copy is not
+    the pool's (a lecture's pin moves to the series' pin too). A copy gone
+    upstream loses its row (and pin): it is no longer watched. All or
+    nothing: one refusal writes nothing. Returns the exit status."""
+    lectures, assets = dict(ledger_lectures), dict(ledger_assets)
+    pin = ((state.get(series) or {}).get("sha") or "").strip()
+    lines, refusals = [], []
+
+    def theirs(record):
+        return next((i for i in record.get("sources") or [] if isinstance(i, dict) and i.get("series") == series), None)
+
+    for name in dict.fromkeys(names):
+        rel = name[len("lectures/"):] if name.startswith("lectures/") else name
+        if rel.startswith("_static/"):
+            meta = ledger_assets.get(rel)
+            if meta is None:
+                refusals.append((rel, f"lectures/{rel} is not in the ledger"))
+                continue
+            if not is_pool(meta):
+                refusals.append((rel, (
+                    f"lectures/{rel} is canonical in {meta.get('canonical')}, not the pool's: a copy of a file "
+                    "a series owns follows that series' copy, and is settled upstream"
+                )))
+                continue
+            row = theirs(meta)
+            if row is None:
+                refusals.append((rel, f"{series}'s copy of lectures/{rel} is not recorded, so it is not watched"))
+                continue
+            if not (POOL_DIR / rel).is_file():
+                refusals.append((rel, f"its pool file is missing (the drift-check's `asset-missing`): restore it first"))
+                continue
+            state_now, moved = watched_file(rel, row, meta)
+            meta = copy.deepcopy(meta)
+            if state_now == "removed":
+                meta["sources"] = [i for i in meta.get("sources") or [] if not (isinstance(i, dict) and i.get("series") == series)]
+                lines.append(f"[{rel}] accepted: {series}'s copy is gone upstream, so it is no longer recorded or watched")
+            elif state_now == "current" or (state_now == "differs" and not moved):
+                lines.append(f"[{rel}] nothing to accept: {series}'s copy is at its recorded baseline")
+                continue
+            else:
+                now = sha256_file(mirror_lectures(series) / str(row.get("path")))
+                pool_now = sha256_file(POOL_DIR / rel)
+                new = {"series": series, "path": row.get("path"), "digest": now}
+                if row.get("differs"):
+                    new["differs"] = True
+                else:
+                    new["pool"] = pool_now
+                    if now != pool_now:
+                        new["variant"] = True
+                meta["sources"] = [new if i is row else i for i in ledger_assets[rel].get("sources") or []]
+                lines.append(
+                    f"[{rel}] accepted: {series}'s copy is recorded as it is now, "
+                    + ("a different file under the name" if row.get("differs")
+                       else "a variant of the pool's file" if now != pool_now else "the pool's file")
+                    + "; the drift-check reports it again if it changes"
+                )
+            assets[rel] = meta
+            continue
+        slug = slug_of(rel)
+        key = f"lectures/{slug}.md"
+        entry = ledger_lectures.get(key)
+        if entry is None:
+            refusals.append((slug, f"{key} is not in the ledger"))
+            continue
+        if not is_pool(entry):
+            refusals.append((slug, (
+                f"{key} is canonical in {entry.get('canonical')}, not the pool's: a copy of a lecture a series "
+                "owns is judged against that series' copy, and is settled upstream"
+            )))
+            continue
+        row = theirs(entry)
+        if row is None:
+            refusals.append((slug, (
+                f"{series}'s copy of {slug} is not recorded, so it is not watched: `tools/promote --toc {series}` "
+                "records it if it is the same lecture as the pool's; a different lecture under the name is a "
+                f"same-name collision, settled in {series} (rename it, with a redirect)"
+            )))
+            continue
+        if not (POOL_DIR / f"{slug}.md").is_file():
+            refusals.append((slug, "its pool file is missing (the drift-check's `pool-missing`): restore it first"))
+            continue
+        state_now, _ = watched_lecture(slug, row, entry)
+        entry = copy.deepcopy(entry)
+        if state_now == "removed":
+            entry["sources"] = [i for i in entry.get("sources") or [] if not (isinstance(i, dict) and i.get("series") == series)]
+            entry["promoted_at"] = {s: p for s, p in (entry.get("promoted_at") or {}).items() if s != series}
+            lines.append(f"[{slug}] accepted: {series}'s copy is gone upstream, so it is no longer recorded or watched")
+        elif state_now == "current":
+            lines.append(f"[{slug}] nothing to accept: {series}'s copy is at its recorded baseline")
+            continue
+        else:
+            data = (mirror_lectures(series) / str(row.get("path") or f"{slug}.md")).read_bytes()
+            new = {
+                "series": series, "path": row.get("path") or f"{slug}.md",
+                "digest": hashlib.sha256(data).hexdigest(), "pool": sha256_file(POOL_DIR / f"{slug}.md"),
+            }
+            if state_now != "converged":
+                new["variant"] = True
+            entry["sources"] = [new if isinstance(i, dict) and i.get("series") == series else i for i in entry.get("sources") or []]
+            entry["promoted_at"] = {**(entry.get("promoted_at") or {}), series: pin}
+            lines.append(
+                f"[{slug}] accepted: {series}'s copy is recorded as it is now, "
+                + ("the pool's lecture" if state_now == "converged" else (
+                    f"a variant of the pool's lecture (at {series}'s switch its own version is dropped, and its site "
+                    "publishes the pool's text)"))
+                + "; the drift-check reports it again if it changes"
+            )
+        lectures[key] = entry
+    if refusals:
+        for name, why in refusals:
+            sys.stderr.write(f"[{name}] FAILED: not accepted: {why}\n")
+        sys.stderr.write(
+            f"error: nothing was accepted ({len(refusals)} of {len(dict.fromkeys(names))} refused; --accept-copy is "
+            "all or nothing).\n"
+        )
+        return 1
+    for line in lines:
+        print(line)
+    changed = lectures != ledger_lectures or assets != ledger_assets
+    if dry_run:
+        print("(dry run: nothing written)")
+        return 0
+    if changed:
+        body = dump_ledger(lectures, assets)
+        if LEDGER_PATH.read_bytes() != body.encode("utf-8"):
+            atomic_write(LEDGER_PATH, body.encode("utf-8"))
+    return 0
+
+
+def watched_note(state: str, what: str) -> str:
+    """The switch's word on a watched copy it keeps that already differs
+    from the pool's ``lecture`` or ``file`` (``what``), or empty."""
+    kind = "diverged" if what == "lecture" else "asset-diverged"
+    return {
+        "stale": f"; it is not the pool's {what} as it stands (an earlier version): the drift-check reports it as "
+                 "information (`stale-copy`)",
+        "diverged": f"; it already differs from the pool's {what}, having changed since it was recorded: the "
+                    f"drift-check reports it (`{kind}`)",
+        "removed": "; it is gone upstream: the drift-check reports it (`source-removed`)",
+        "differs": "; it is a different file from the pool's: the drift-check reports it as information "
+                   "(`differing-copy`)",
+    }.get(state, "")
+
+
+# --------------------------------------------------------------------------- #
 # The switch for a series that owns lectures                                   #
 # --------------------------------------------------------------------------- #
 BIB_RULINGS_PATH = SYNC_DIR / "bib.yml"
@@ -2546,7 +2878,9 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         new_lectures[key] = new
 
     # The series' rows and pins leave every record.
-    lost = []  # (key, field, canonical, changed): a guarded entry's row of the series, dropped
+    # (key, field, canonical, changed, variant): another entry's row of the
+    # series, dropped (``variant``: a watched copy accepted as one)
+    lost = []
     for key, entry in ledger_lectures.items():
         entry = new_lectures.get(key) or copy.deepcopy(entry)
         for field in ("sources", "divergent", "superseded"):
@@ -2561,7 +2895,7 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                     if names(item):
                         f = mirror_lectures(series) / str(item.get("path"))
                         changed = not f.is_file() or sha256_file(f) != item.get("digest")
-                        lost.append((key, field, entry.get("canonical"), changed))
+                        lost.append((key, field, entry.get("canonical"), changed, bool(item.get("variant"))))
             if kept or field == "sources":
                 entry[field] = kept
             else:
@@ -2818,32 +3152,64 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
         )
     for dest, other, guarded in moved:
         lines.append(f"[{dest}] canonical moved: {series} -> {other} (still used by {', '.join(guarded)})")
+    # Each copy it keeps watched, with a word when it already differs from
+    # the pool's lecture or file, so nothing is lost silently (C2-6).
     for key in owned:
+        slug = slug_of(key[len("lectures/"):])
         for item in new_lectures[key].get("sources") or []:
-            lines.append(f"[{slug_of(key[len('lectures/'):])}] watched: {item.get('series')}'s copy stays recorded")
+            state, _ = watched_lecture(slug, item, new_lectures[key])
+            lines.append(f"[{slug}] watched: {item.get('series')}'s copy stays recorded" + watched_note(state, "lecture"))
     for dest in now_pool:
         for item in new_assets[dest].get("sources") or []:
-            lines.append(f"[{dest}] watched: {item.get('series')}'s copy stays recorded")
-    for key, field, canonical, changed in lost:
+            state, _ = watched_file(dest, item, new_assets[dest])
+            lines.append(f"[{dest}] watched: {item.get('series')}'s copy stays recorded" + watched_note(state, "file"))
+    for key, field, canonical, changed, variant in lost:
         slug = slug_of(key[len("lectures/"):])
-        if field == "divergent":
+        entry = new_lectures[key]
+        # A lecture the pool owns (switched earlier, or added since) stays
+        # the pool's; one canonical in a series stays there.
+        stays = f"{slug} stays {in_the_pool(entry)}" if canonical == POOL else f"{slug} stays canonical in {canonical}"
+        holder = "the pool's lecture" if canonical == POOL else f"{canonical}'s"
+        had = f" ({series}'s copy had changed since it was recorded)" if changed else ""
+        if field == "divergent" or variant:
             # A different text under the name: the series' own version goes,
-            # and its cut-over site publishes the canonical series' text.
+            # and its cut-over site publishes the text the pool holds.
             lines.append(
-                f"[{slug}] {series}'s own version of {slug} is dropped (divergent): it differs from {canonical}'s, "
-                f"which the pool holds, so where {series}'s site lists {slug} it will publish {canonical}'s text; "
-                f"{slug} stays canonical in {canonical}"
-                + (f" ({series}'s copy had changed since it was recorded)" if changed else "")
+                f"[{slug}] {series}'s own version of {slug} is dropped ("
+                + ("an accepted variant" if variant else "divergent")
+                + f"): it differs from {holder}, "
+                + ("" if canonical == POOL else "which the pool holds, ")
+                + f"so where {series}'s site lists {slug} it will publish "
+                + ("the pool's text" if canonical == POOL else f"{canonical}'s text")
+                + f"; {stays}{had}"
             )
+        else:
+            lines.append(f"[{slug}] {series}'s copy of {slug} is no longer recorded ({field}); {stays}{had}")
+        if field != "divergent":
             continue
-        lines.append(
-            f"[{slug}] {series}'s copy of {slug} is no longer recorded ({field}); {slug} stays canonical in "
-            f"{canonical}" + (f" ({series}'s copy had changed since it was recorded)" if changed else "")
-        )
+        # The canonical map's choice outlives the series' row: say what it
+        # leaves for the lecture's canonical series' own switch (R2).
+        mapped = canonical_map.get(slug) == canonical
+        others = [str(i.get("series")) for i in entry.get("divergent") or [] if isinstance(i, dict)]
+        if others:
+            lines.append(
+                f"[{slug}] stays interim: canonical in {canonical} over the differing "
+                f"{'copy' if len(others) == 1 else 'copies'} of {', '.join(others)}"
+                + (" by sync/canonical.yml" if mapped else "")
+                + f"; {canonical}'s own switch is refused while it is, until the collision is settled upstream"
+                + (" and the line deleted" if mapped else "")
+            )
+        elif mapped:
+            lines.append(
+                f"[{slug}] is no longer interim: no differing copy is left, so the sync/canonical.yml line naming "
+                f"{canonical} for {slug} settles nothing now; delete it, since {canonical}'s own switch is refused "
+                "while it is there"
+            )
     for dest, item, canonical in lost_files:
+        was_pool = is_pool(ledger_assets[dest])
         if item.get("differs"):
             how = (f" (a different file under the name, which {series}'s own lectures showed; the pool's show "
-                   f"{canonical}'s)")
+                   + ("the pool's file)" if was_pool else f"{canonical}'s)"))
         elif "digest" in item:
             how = f" ({series}'s copy was behind the pool's version" + (
                 f", since {item['stale_since']})" if item.get("stale_since") else ")")
@@ -2851,7 +3217,8 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             how = ""
         lines.append(
             f"[{dest}] {series}'s copy (lectures/{item.get('path')}) is no longer recorded{how}; "
-            + ("the file is now the pool's" if is_pool(new_assets[dest])
+            + ("the file stays the pool's" if was_pool
+               else "the file is now the pool's" if is_pool(new_assets[dest])
                else f"the file stays canonical in {canonical}")
         )
     for note in follow_notes + [n for n in regime_notes if n.split(": ", 1)[0] not in now_pool]:
@@ -3037,6 +3404,14 @@ def build_parser():
         "(the change was ported into the pool, or dropped on purpose).",
     )
     parser.add_argument(
+        "--accept-copy",
+        nargs="+",
+        metavar=("SERIES", "NAME"),
+        help="record SERIES' watched copy of each named pool lecture (its slug) or pool-owned file (its "
+        "_static/ path) as it is now, as its new baseline: a deliberate variant, or a copy that converged or "
+        "went stale (one gone upstream stops being watched). The drift-check reports it again if it moves.",
+    )
+    parser.add_argument(
         "--exclude",
         nargs="+",
         metavar="SERIES",
@@ -3058,11 +3433,15 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    modes = [bool(args.slugs), bool(args.toc), args.refresh, bool(args.switch)]
-    if args.retire and (args.toc or args.refresh or args.switch or not args.slugs):
+    modes = [bool(args.slugs), bool(args.toc), args.refresh, bool(args.switch), bool(args.accept_copy)]
+    if args.retire and (args.toc or args.refresh or args.switch or args.accept_copy or not args.slugs):
         parser.error("--retire takes the SLUGs to retire, and neither --toc nor --refresh")
     if sum(modes) != 1:
-        parser.error("choose exactly one of: SLUG..., --toc SERIES, --refresh, --switch SERIES")
+        parser.error(
+            "choose exactly one of: SLUG..., --toc SERIES, --refresh, --switch SERIES, --accept-copy SERIES NAME..."
+        )
+    if args.accept_copy and len(args.accept_copy) < 2:
+        parser.error("--accept-copy takes a series and at least one NAME: a pool lecture's slug or a file's _static/ path")
 
     order, consumers = load_manifest()
     marks = load_marks()
@@ -3115,6 +3494,19 @@ def main(argv=None):
         )
     if args.toc and args.toc in excluded:
         parser.error(f"series '{args.toc}' is excluded from consideration.")
+    if args.accept_copy:
+        watcher = args.accept_copy[0]
+        if watcher not in order:
+            parser.error(f"unknown series '{watcher}' (valid: {', '.join(order)})")
+        if watcher in marks:
+            parser.error(
+                f"series '{watcher}' is cut over (`{CUTOVER_FIELD}:` in sync/manifest.yml): its copies are no "
+                "longer recorded or watched."
+            )
+        if watcher in consumers:
+            parser.error(f"series '{watcher}' is a consumer: its copies are superseded, never watched.")
+        if watcher in excluded:
+            parser.error(f"--accept-copy {watcher} cannot also exclude {watcher}: its copies are read.")
     canonical_map = load_canonical_map(order, consumers)
 
     # Dedup hashes across every considered series, so all their mirrors must
@@ -3206,6 +3598,10 @@ def main(argv=None):
             args.switch, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
             order, considered, consumers, args.dry_run, args.accept_pin,
         )
+    if args.accept_copy:
+        return accept_copies(
+            args.accept_copy[0], args.accept_copy[1:], ledger_lectures, ledger_assets, state, args.dry_run,
+        )
 
     # Records follow the pool: a pool lecture's assets are what its text
     # uses, read now, so every count of an asset's users below reads the
@@ -3219,6 +3615,7 @@ def main(argv=None):
     skips = []  # (slug, reason)
     retired = []  # slugs leaving the pool in this run
     retire_notes = []  # lines printed with the plan
+    watch = []  # pool lectures whose --toc series' copy, the same lecture, is recorded as watched
     if args.retire:
         slugs, refusals = [], []
         # A pool lecture is published by the sites whose toc lists it.
@@ -3425,6 +3822,10 @@ def main(argv=None):
                 skips.append((slug, f"{in_the_pool(entry)}; {args.toc}'s copy is recorded as a watched copy"))
                 continue
             elif same_as_pool(args.toc, slug, entry):
+                # Recorded as a watched copy (decision D3): the drift-check
+                # compares it with the pool's lecture from now on, and the
+                # series' own switch finds its copy recorded (R6).
+                watch.append(slug)
                 skips.append((slug, f"{in_the_pool(entry)}, and {args.toc}'s copy is the same lecture"))
                 continue
             else:
@@ -4018,35 +4419,44 @@ def main(argv=None):
     new_lectures = dict(ledger_lectures)
     new_assets = dict(ledger_assets)
     for plan in ok:
-        pin_series = set(plan.sources) | set(plan.divergent) | set(plan.superseded)
-        promoted_at = {
-            s: (state.get(s) or {}).get("sha") or ""
-            for s in order
-            if s in pin_series
+        # A series this run leaves out (excluded; a cut-over series is never
+        # one) keeps its recorded rows on the lecture and its pin, as a
+        # file's record keeps its item (``asset_provenance``): its copy was
+        # not read, and dropping the row would stop the drift-check watching
+        # it and make it a never-recorded copy at the next full run.
+        old = ledger_lectures.get(f"lectures/{plan.slug}.md") or {}
+        left = {
+            field: [dict(i) for i in old.get(field) or [] if isinstance(i, dict) and i.get("series") in not_considered]
+            for field in ("sources", "divergent", "superseded")
         }
+        pin_series = set(plan.sources) | set(plan.divergent) | set(plan.superseded)
+        pins = {s: p for s, p in (old.get("promoted_at") or {}).items() if s in not_considered}
+        pins.update({s: (state.get(s) or {}).get("sha") or "" for s in pin_series})
+        promoted_at = {s: pins[s] for s in order if s in pins}
+
+        def rows(series_list, field):
+            made = [{"series": s, "path": f"{plan.slug}.md", "digest": plan.digests[s]} for s in series_list]
+            return sorted(made + left[field], key=series_order(order))
+
+        divergent = rows([s for s in order if s in plan.divergent], "divergent")
         new_lectures[f"lectures/{plan.slug}.md"] = ordered_entry(
             canonical=plan.canonical,
-            interim=bool(plan.divergent),
-            sources=[
-                {"series": s, "path": f"{plan.slug}.md", "digest": plan.digests[s]}
-                for s in plan.sources
-            ],
-            divergent=[
-                {"series": s, "path": f"{plan.slug}.md", "digest": plan.digests[s]}
-                for s in order
-                if s in plan.divergent
-            ],
-            superseded=[
-                {"series": s, "path": f"{plan.slug}.md", "digest": plan.digests[s]}
-                for s in order
-                if s in plan.superseded
-            ],
+            interim=bool(divergent),
+            sources=rows(plan.sources, "sources"),
+            divergent=divergent,
+            superseded=rows([s for s in order if s in plan.superseded], "superseded"),
             promoted_at=promoted_at,
             assets=plan.assets,
             rewrites=[{"from": f, "to": t} for f, t in plan.rewrites],
         )
         for dest in plan.assets:
             new_assets[dest] = asset_provenance(dest)
+
+    # The --toc series' copy of a pool lecture, the same lecture, becomes a
+    # watched copy (QuantEcon/project-monorepo#104, decision D3).
+    watch_lines = []
+    for slug in watch:
+        watch_lines += record_watched_copy(args.toc, slug, new_lectures, new_assets, state, order)
 
     # Prune assets no longer referenced by any ledger entry (a re-promotion
     # may have moved them), so the pool never accretes dead weight. A pool
@@ -4065,7 +4475,7 @@ def main(argv=None):
     # these even when no pin moved; any other run writes them with the
     # ledger it writes anyway.
     record_notes = follow_notes + apply_asset_regime(new_lectures, new_assets, state, today)
-    follow = bool(ok or stale or retired or args.refresh) and bool(record_notes)
+    follow = bool(ok or stale or retired or args.refresh or watch_lines) and bool(record_notes)
 
     # ------------------------------------------------------------------ #
     # Phase 5 — report the plan; write unless --dry-run.                  #
@@ -4119,6 +4529,8 @@ def main(argv=None):
             print(f"[{slug}] would retire: lectures/{slug}.md and its ledger entry")
         for k in stale:
             print(f"[ledger] would prune stale asset: {k}")
+        for line in watch_lines:
+            print(line.replace(" is recorded", " would be recorded", 1))
         if follow:
             for note in record_notes:
                 print(f"[ledger] would follow the pool: {note}")
@@ -4181,10 +4593,12 @@ def main(argv=None):
                     parent.rmdir()
                     parent = parent.parent
             print(f"[{slug}] retired: lectures/{slug}.md and its ledger entry removed")
+        for line in watch_lines:
+            print(line)
         if follow:
             for note in record_notes:
                 print(f"[ledger] follows the pool: {note}")
-        if ok or stale or retired or follow:
+        if ok or stale or retired or follow or watch_lines:
             body = dump_ledger(new_lectures, new_assets)
             if not LEDGER_PATH.exists() or LEDGER_PATH.read_bytes() != body.encode("utf-8"):
                 atomic_write(LEDGER_PATH, body.encode("utf-8"))

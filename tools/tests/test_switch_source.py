@@ -735,7 +735,12 @@ def test_a_new_copy_under_the_name_merged_renamed_or_removed(make_repo, remedy):
     assert "[autodiff] switched: canonical programming -> pool\n" in res.stdout
     watched = "[autodiff] watched: intermediate's copy stays recorded\n" in res.stdout
     assert watched == (remedy == "merged")
-    assert "[autodiff] watched: jax's copy stays recorded\n" in res.stdout
+    # jax's copy, unmerged, is an earlier version of the merged lecture: the
+    # switch keeps it watched and says it is not the pool's lecture (C2-6).
+    assert "[autodiff] watched: jax's copy stays recorded" + (
+        "; it is not the pool's lecture as it stands (an earlier version): the drift-check reports it as "
+        "information (`stale-copy`)" if remedy == "merged" else ""
+    ) + "\n" in res.stdout
     assert repo.pool("autodiff.md").read_text(encoding="utf-8") == text
     assert names_series(repo, "programming") == []
 
