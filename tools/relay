@@ -40,9 +40,9 @@ the series' repository would hold for the site's state in the pool:
   holds the marker removed: the series' own file, since the additions are
   the monorepo build's;
 * **the bibliography,** at the path the configuration's
-  ``bibtex_bibfiles`` names (Jupyter Book 1's top-level key, as every
-  series sets it, then the key passed to Sphinx, then
-  ``_static/quant-econ.bib``): the series' own file as it stands, with the pool's entry appended,
+  ``bibtex_bibfiles`` names (the key passed to Sphinx, ``sphinx:
+  config:``, which Jupyter Book 1 applies last, then its top-level key, as
+  every series sets it, then ``_static/quant-econ.bib``): the series' own file as it stands, with the pool's entry appended,
   in the pool file's order, for each key a delivered page cites that the
   file lacks (the owner's decision of 2026-12-04, "Own file + appended").
   None when the series has no file and nothing is cited.
@@ -53,19 +53,25 @@ not list, and nothing the pool holds for its own records.
 
 What it reads is held to what an archive at a commit (``--at``) holds: a
 contents entry must be a plain lecture name, a ledger path must stay in
-the pool, and a file that is a link, or is reached through one, stops
-the run, in the pool, the site's folder and the base alike.
+the pool, and a file that is a link, or is reached through one (``lectures/``
+or ``sites/<key>`` itself included), stops the run, in the pool, the
+site's folder and the base alike.
 
 The base is the series' tree the bibliography is appended to and the
 spellings are read from: ``mirror/<key>/`` at its pin by default (run
 ``tools/sync <key>`` first), or ``--base DIR`` (a checkout of the series).
 
-After a cutover, ``diff SITE --against DIR --delivered REV`` is the check
-after a delivery: DIR is a checkout of the series holding a delivery of
-the tree, made from its commit REV, which is the base. The delivery wrote
-every file the tree holds, so no difference in one is explained: each is
-``bypassed``, a commit that did not come through the relay or a delivery
-that failed, whatever it would read as against the frozen series.
+After a cutover, ``diff SITE --at COMMIT --against DIR --delivered REV`` is
+the check after a delivery: COMMIT is the pool commit the delivery was
+made from (it is required, since a pool commit landing after the delivery
+would read as a bypass), DIR a checkout of the series holding the
+delivery, and REV the series' commit the delivery was made on, which is
+the base. The delivery wrote every file the tree holds, so no difference
+in one is explained: each is ``bypassed``, a commit that did not come
+through the relay or a delivery that failed, whatever it would read as
+against the frozen series. It looks only at the files the tree holds: a
+page added beside them, or a file no delivered page names, is listed as
+left as it is, never a difference.
 
 ``tools/relay diff SITE`` runs the transform and compares the tree with the
 series' ``lectures/`` at its pin, ``mirror/<key>/`` (whose ``.pin`` must be
@@ -101,7 +107,7 @@ Every difference is classified:
 Usage
 -----
     tools/relay transform SITE --out DIR [--at COMMIT] [--base DIR [--base-at REV]]
-    tools/relay diff SITE [--at COMMIT] [--base DIR [--base-at REV]] [--against DIR [--delivered REV]] [--strict] [--json FILE]
+    tools/relay diff SITE [--at COMMIT] [--base DIR [--base-at REV]] [--against DIR [--at COMMIT --delivered REV]] [--strict] [--json FILE]
 
 ``--at COMMIT`` reads the pool, the sites and the ledger at a commit of
 this repository instead of the working tree. ``--base-at REV`` reads the
@@ -186,6 +192,17 @@ def plain_rel(rel, what: str) -> str:
             or rel.startswith("../") or posixpath.normpath(rel) != rel):
         raise RelayError(f"{what}: {rel!r} is not a relative path inside its folder")
     return rel
+
+
+def real_dir(top: Path, rel: str, what: str) -> Path:
+    """``top/rel``, refused when it, or a folder on the way to it, is a link:
+    ``lectures/`` or ``sites/<key>`` replaced by a link would otherwise pass
+    ``read_inside``, which checks only below the folder it is given."""
+    path = top / rel
+    if path.exists() and path.resolve() != top.resolve() / rel:
+        raise RelayError(f"{what}: {rel} is a link, or is reached through one, so what it holds is not the "
+                         "repository's own")
+    return path
 
 
 def read_inside(root: Path, rel: str, what: str) -> bytes:
@@ -434,13 +451,13 @@ def transform(key: str, root: Path = ROOT, base: Path = None) -> Tree:
     series = manifest_series(root)
     if key not in series:
         raise RelayError(f"{key} is not a series in sync/manifest.yml, so no series repository receives a relay")
-    site = root / "sites" / key
+    site = real_dir(root, f"sites/{key}", "the site")
     if not (site / "_toc.yml").is_file():
         raise RelayError(f"sites/{key}/_toc.yml does not exist")
     where_site = f"sites/{key}"
-    pool = root / "lectures"
+    pool = real_dir(root, "lectures", "the pool")
     base = base if base is not None else ROOT / "mirror" / key
-    base_lectures = base / "lectures"
+    base_lectures = real_dir(base, "lectures", "the base")
     ledger = read_yaml(root / "sync" / "ledger.yml") or {}
     consumer = (series.get(key) or {}).get("class") == CONSUMER
     tree = Tree(key)
@@ -519,10 +536,11 @@ def transform(key: str, root: Path = ROOT, base: Path = None) -> Tree:
 
 
 def bib_file(config: dict) -> str:
-    """The bibliography a configuration names: Jupyter Book 1's top-level
-    ``bibtex_bibfiles``, as every series' file sets it, then the same key
-    passed to Sphinx (``sphinx: config:``), then the default."""
-    for files in (config.get("bibtex_bibfiles"), ((config.get("sphinx") or {}).get("config") or {}).get("bibtex_bibfiles")):
+    """The bibliography a configuration names, as Jupyter Book 1 reads it: the
+    key passed to Sphinx (``sphinx: config:``), which it applies after the
+    top-level keys and so overrides them, then the top-level
+    ``bibtex_bibfiles``, as every series' file sets it, then the default."""
+    for files in (((config.get("sphinx") or {}).get("config") or {}).get("bibtex_bibfiles"), config.get("bibtex_bibfiles")):
         if isinstance(files, str):
             return files
         if isinstance(files, list) and files and isinstance(files[0], str):
@@ -688,7 +706,8 @@ def classify(tree: Tree, theirs: Path, root: Path, pin=None, delivered=False):
         out.append(("bib-unresolved", tree.bib_path, f"{key} is cited and in neither bibliography"))
     if delivered:
         out = [("bypassed", rel, f"not what the delivery of this tree wrote, which would otherwise read as {cls} "
-                f"({detail}): a commit that did not come through the relay, or a delivery that failed")
+                f"({detail}): a commit that did not come through the relay, a delivery that failed, or the pool moved on "
+                "from the commit given as --at")
                if cls in EXPLAINED else (cls, rel, detail) for cls, rel, detail in out]
     produced_refs = set()
     for rel, data in tree.files.items():
@@ -740,8 +759,11 @@ def refuse_members(tar, what: str):
 
 
 def extract_members(tar, into: Path, what: str):
-    """Extract with tarfile's ``data`` filter, which refuses a link, a device
-    or a path outside ``into`` whatever ``refuse_members`` let through."""
+    """Extract with tarfile's ``data`` filter, a second line behind
+    ``refuse_members``: it refuses a link that points outside ``into``, a
+    ``..`` path and a device or FIFO, but lets a link inside ``into``
+    through and strips a leading ``/``, which ``refuse_members`` refuses
+    first (and ``read_inside`` in the working tree)."""
     if not hasattr(tarfile, "data_filter"):  # pragma: no cover - a Python without extraction filters
         tar.extractall(into)
         return
@@ -776,8 +798,9 @@ def build_parser():
     d.add_argument("--strict", action="store_true", help="fail on any difference, explained or not: the gate at a "
                    "series' freeze, where the first delivery must change nothing")
     d.add_argument("--delivered", metavar="REV", help="the check after a delivery: --against holds a delivery of "
-                   "this tree, made from its commit REV, which is the base; no difference in a file the tree holds "
-                   "is explained")
+                   "the tree at --at (required: the pool commit the delivery was made from), made on the series' "
+                   "commit REV, which is the base; no difference in a file the tree holds is explained, and only "
+                   "those files are checked")
     for q in (t, d):
         q.add_argument("--at", help="read the pool at this commit, not the working tree")
         q.add_argument("--base", type=Path, help="the series tree the bibliography and spellings are read from "
@@ -788,9 +811,14 @@ def build_parser():
 
 
 def run(args) -> int:
+    for flag in ("at", "base_at", "delivered"):
+        value = getattr(args, flag, None)
+        if value is not None and not value.strip():
+            raise RelayError(f"--{flag.replace('_', '-')} is empty: it needs a commit (a variable a workflow "
+                             "passes may be unset)")
     with tempfile.TemporaryDirectory(prefix="relay-") as tmp:
         root, commit = ROOT, None
-        if args.at:
+        if args.at is not None:
             root = Path(tmp) / "pool"
             root.mkdir()
             commit = at_commit(args.at, root)
@@ -799,15 +827,18 @@ def run(args) -> int:
         default_base = ROOT / "mirror" / args.site
         base_commit = None
         delivered = getattr(args, "delivered", None)
-        if delivered:
+        if delivered is not None:
             if args.against is None:
                 raise RelayError("--delivered checks a series' checkout after a delivery, so it needs --against")
+            if args.at is None:
+                raise RelayError("--delivered needs --at, the pool commit the delivery was made from: read at "
+                                 "any other, a pool change since the delivery would read as a bypass")
             if args.base is not None or args.base_at is not None:
                 raise RelayError("--delivered reads the base from --against at the commit the delivery was made "
                                  "from, so it takes no --base or --base-at")
             args.base, args.base_at = args.against, delivered
         base = args.base or default_base
-        if args.base_at:
+        if args.base_at is not None:
             if args.base is None:
                 raise RelayError("--base-at reads the series' history, so it needs --base, a checkout of the series")
             base = Path(tmp) / "base"
@@ -835,7 +866,7 @@ def run(args) -> int:
         theirs = theirs_root / "lectures"
         if not theirs.is_dir():
             raise RelayError(f"{theirs} does not exist")
-        found = classify(tree, theirs, root, pin if args.against is None else None, delivered=bool(delivered))
+        found = classify(tree, theirs, root, pin if args.against is None else None, delivered=delivered is not None)
         series_at = f"{args.site} at {pin[:7]}" if args.against is None else f"{theirs_root}"
         print(f"relay diff {args.site}: {where} against {series_at}"
               + (f", the base read at {base_commit[:7]}" if base_commit else ""))
@@ -855,7 +886,8 @@ def run(args) -> int:
                    + f"; {by['unlisted'] + by['unused']} of the series' files left as they are")
         differences = unexplained + explained
         if args.strict:
-            summary += "; strict: " + (f"{differences} differences, and any fails" if differences else "no difference")
+            summary += "; strict: " + (f"{differences} difference{'s' if differences != 1 else ''}, and any fails" if differences
+                                   else "no difference")
         if tree.guided:
             print(f"\nGuided: the series' own copy chose the spellings in {', '.join(tree.guided)}, where two became "
                   "one pool path.")

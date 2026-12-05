@@ -714,7 +714,7 @@ def test_strict_fails_on_any_difference(make_repo):
     assert res.returncode == 0 and ("pool-lag", "lectures/lec.md") in classes(report)
     res, report = diff(repo, "intro", "--strict")
     assert res.returncode == 1
-    assert "strict: 1 differences, and any fails" in res.stdout
+    assert "strict: 1 difference, and any fails" in res.stdout
 
 
 def test_base_at_reads_the_series_at_the_commit_a_delivery_was_made_from(make_repo):
@@ -746,7 +746,7 @@ def test_base_at_reads_the_series_at_the_commit_a_delivery_was_made_from(make_re
     assert classes(report) == [("asset", "lectures/_static/quant-econ.bib")]
     assert report["base_commit"] == delivered and f"the base read at {delivered[:7]}" in res.stdout
     # --delivered reads the base the same way, so the stray edit is a bypass.
-    res, report = diff(repo, "intro", "--against", str(series), "--delivered", delivered)
+    res, report = diff(repo, "intro", "--at", pool_head(repo), "--against", str(series), "--delivered", delivered)
     assert res.returncode == 1 and classes(report) == [("asset", "lectures/_static/quant-econ.bib")]
     out = repo.root / "out"
     assert relay(repo, "transform", "intro", "--out", str(out), "--base", str(series), "--base-at", "HEAD~1").returncode == 0
@@ -788,6 +788,16 @@ def delivered_checkout(repo, key):
     return series, made_from
 
 
+def pool_head(repo):
+    """Commit the pool, the sites and the records (a git repository at the
+    first call); return the commit, for --at."""
+    if not (repo.root / ".git").exists():
+        git(repo.root, "init", "-q", "-b", "main")
+    git(repo.root, "add", "-A", "lectures", "sites", "sync")
+    git(repo.root, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "the pool")
+    return git(repo.root, "rev-parse", "HEAD").strip()
+
+
 def consumer_repo(make_repo):
     repo = relay_repo(make_repo)
     repo.lecture("intermediate", "kalman", lecture_text("Kalman", "![k](/_static/lecture_specific/kalman/k.png)"))
@@ -808,7 +818,8 @@ def test_after_a_delivery_a_consumer_s_bypass_commit_fails(make_repo):
     but after a delivery of the tree it is never excused."""
     repo = consumer_repo(make_repo)
     series, made_from = delivered_checkout(repo, "dp")
-    res, report = diff(repo, "dp", "--against", str(series), "--delivered", made_from, "--strict")
+    at = pool_head(repo)
+    res, report = diff(repo, "dp", "--at", at, "--against", str(series), "--delivered", made_from, "--strict")
     assert res.returncode == 0 and report["differences"] == [], res.stdout
 
     with open(series / "lectures" / "lqcontrol.md", "a", encoding="utf-8") as fh:
@@ -821,7 +832,7 @@ def test_after_a_delivery_a_consumer_s_bypass_commit_fails(make_repo):
     assert res.returncode == 0
     assert {c for c, _ in classes(report)} == {"lag"}
     # After the delivery they don't.
-    res, report = diff(repo, "dp", "--against", str(series), "--delivered", made_from)
+    res, report = diff(repo, "dp", "--at", at, "--against", str(series), "--delivered", made_from)
     assert res.returncode == 1, res.stdout
     assert classes(report) == [("bypassed", "lectures/_static/lecture_specific/kalman/k.png"),
                                ("bypassed", "lectures/lqcontrol.md")]
@@ -845,17 +856,73 @@ def test_after_a_delivery_a_listed_copy_s_bypass_commit_fails(make_repo):
 
     res, report = diff(repo, "intermediate", "--against", str(series), "--base", str(series))
     assert res.returncode == 0 and classes(report) == [("copy-lag", "lectures/pandas_panel.md")]
-    res, report = diff(repo, "intermediate", "--against", str(series), "--delivered", made_from)
+    res, report = diff(repo, "intermediate", "--at", pool_head(repo), "--against", str(series), "--delivered",
+                       made_from)
     assert res.returncode == 1 and classes(report) == [("bypassed", "lectures/pandas_panel.md")]
 
 
-def test_delivered_needs_against_and_takes_no_base(make_repo):
+def test_delivered_needs_against_and_at_and_takes_no_base(make_repo):
     repo = consumer_repo(make_repo)
     series, made_from = delivered_checkout(repo, "dp")
-    res = relay(repo, "diff", "dp", "--delivered", made_from)
+    at = pool_head(repo)
+    res = relay(repo, "diff", "dp", "--at", at, "--delivered", made_from)
     assert res.returncode == 2 and "--delivered checks a series' checkout after a delivery" in res.stderr
-    res = relay(repo, "diff", "dp", "--against", str(series), "--base", str(series), "--delivered", made_from)
+    res = relay(repo, "diff", "dp", "--against", str(series), "--delivered", made_from)
+    assert res.returncode == 2 and "--delivered needs --at, the pool commit the delivery was made from" in res.stderr
+    res = relay(repo, "diff", "dp", "--at", at, "--against", str(series), "--base", str(series), "--delivered",
+                made_from)
     assert res.returncode == 2 and "takes no --base or --base-at" in res.stderr
+
+
+@pytest.mark.parametrize("flag", ["--delivered", "--base-at", "--at"])
+@pytest.mark.parametrize("value", ["", " "])
+def test_an_empty_commit_stops_the_run(make_repo, flag, value):
+    """A workflow passes these from variables: an unset one must not turn the
+    check after a delivery into the lenient comparison."""
+    repo = consumer_repo(make_repo)
+    with open(repo.root / "mirror" / "dp" / "lectures" / "lqcontrol.md", "a", encoding="utf-8") as fh:
+        fh.write("\nA line no delivery wrote.\n")  # lag, which only --delivered refuses
+    series = repo.root / "mirror" / "dp"
+    args = {"--delivered": ["--at", "HEAD", "--against", str(series)],
+            "--base-at": ["--against", str(series), "--base", str(series)], "--at": []}[flag]
+
+    res, _ = diff(repo, "dp", *args, flag, value)
+
+    assert res.returncode == 2 and f"{flag} is empty: it needs a commit" in res.stderr
+
+
+def test_after_a_delivery_a_pool_commit_since_reads_as_a_bypass_unless_at_names_the_delivery_s(make_repo):
+    repo = consumer_repo(make_repo)
+    series, made_from = delivered_checkout(repo, "dp")
+    at = pool_head(repo)
+    repo.pool("lqcontrol.md").write_text(repo.pool("lqcontrol.md").read_text(encoding="utf-8") + "\nLater.\n",
+                                         encoding="utf-8")
+    later = pool_head(repo)
+
+    res, report = diff(repo, "dp", "--at", at, "--against", str(series), "--delivered", made_from)
+    assert res.returncode == 0 and report["differences"] == [], res.stdout
+    res, report = diff(repo, "dp", "--at", later, "--against", str(series), "--delivered", made_from)
+    assert res.returncode == 1 and classes(report) == [("bypassed", "lectures/lqcontrol.md")]
+    assert "or the pool moved on from the commit given as --at" in res.stdout
+
+
+def test_after_a_delivery_only_the_files_the_tree_holds_are_checked(make_repo):
+    """The documented scope: a page added beside the delivered ones, or a
+    file no delivered page names, is listed as left as it is."""
+    repo = consumer_repo(make_repo)
+    repo.mirror_file("dp", "_static/lecture_specific/unused.png", FIG)
+    series, made_from = delivered_checkout(repo, "dp")
+    (series / "lectures" / "planted.md").write_text("# Planted\n", encoding="utf-8")
+    (series / "lectures" / "_static" / "lecture_specific" / "unused.png").write_bytes(b"junk")
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "-m", "beside the tree")
+
+    res, report = diff(repo, "dp", "--at", pool_head(repo), "--against", str(series), "--delivered", made_from,
+                       "--strict")
+
+    assert res.returncode == 0, res.stdout
+    assert classes(report) == [("unlisted", "lectures/planted.md"),
+                               ("unused", "lectures/_static/lecture_specific/unused.png")]
 
 
 # --------------------------------------------------------------------------- #
@@ -903,14 +970,28 @@ def linked_repo(make_repo):
     return repo, outside
 
 
-@pytest.mark.parametrize("where", ["a pool file", "a pool lecture", "a site file"])
+@pytest.mark.parametrize("where", ["a pool file", "a pool lecture", "a site file", "a folder in the site's _static",
+                                   "the pool's folder", "the site's folder", "the base's folder"])
 def test_a_link_in_the_working_tree_stops_the_run(make_repo, where):
     repo, outside = linked_repo(make_repo)
     path = {"a pool file": repo.pool("_static/lec/fig.png"), "a pool lecture": repo.pool("lec.md"),
-            "a site file": repo.root / "sites" / "intro" / "_static" / "qe-logo.png"}[where]
+            "a site file": repo.root / "sites" / "intro" / "_static" / "qe-logo.png",
+            "a folder in the site's _static": repo.root / "sites" / "intro" / "_static" / "img",
+            "the pool's folder": repo.root / "lectures", "the site's folder": repo.root / "sites" / "intro",
+            "the base's folder": repo.root / "mirror" / "intro" / "lectures"}[where]
     if where == "a pool lecture":
         outside.write_bytes(path.read_bytes())
-    path.unlink()
+    if where in ("a folder in the site's _static", "the pool's folder", "the site's folder", "the base's folder"):
+        # A copy of what it held, elsewhere: the bytes are the same, the place is not.
+        outside = repo.root.parent / f"{repo.root.name}-{path.name}"
+        if path.exists():
+            shutil.copytree(path, outside)
+            shutil.rmtree(path)
+        else:
+            (outside / "x.png").parent.mkdir(parents=True)
+            (outside / "x.png").write_bytes(FIG)
+    else:
+        path.unlink()
     os.symlink(outside, path)
 
     res = relay(repo, "transform", "intro", "--out", str(repo.root / "o"))
@@ -954,12 +1035,13 @@ def test_extraction_refuses_a_link_out_whatever_the_member_check_lets_through(tm
     ("title: T\nbibtex_bibfiles:\n  - _static/refs.bib\n", "_static/refs.bib"),
     ("title: T\nsphinx:\n  config:\n    bibtex_bibfiles:\n      - _static/other.bib\n", "_static/other.bib"),
     ("title: T\nbibtex_bibfiles: _static/one.bib\nsphinx:\n  config:\n    bibtex_bibfiles: [_static/two.bib]\n",
-     "_static/one.bib"),
+     "_static/two.bib"),
     ("title: T\n", "_static/quant-econ.bib"),
 ])
 def test_the_bibliography_is_the_file_the_configuration_names(make_repo, config, path):
-    """Jupyter Book 1's top-level bibtex_bibfiles, as every series sets it,
-    then the key passed to Sphinx, then the default."""
+    """As Jupyter Book 1 reads it: the key passed to Sphinx, which it applies
+    after the top-level keys, then the top-level bibtex_bibfiles, as every
+    series sets it, then the default."""
     repo = relay_repo(make_repo)
     own = "@book{alpha,\n  title={Series alpha}\n}\n"
     repo.mirror_file("intro", path, own)
