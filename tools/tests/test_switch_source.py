@@ -52,11 +52,13 @@ PIN_NOTE = (
     "lagged too stay, so the cutover pull request's sync/ledger.yml can carry those lines beside the switch's own: "
     "they are true, and change nothing in the pool. If it changed a file under lectures/, that is a change the pool "
     "had not taken (programming's, or another series' whose refresh is pending): land it by its own pull request "
-    "first, as the nightly refresh's would be, then switch again on that main. If the refresh itself refuses, on a "
-    "lecture whose copies differ across series (the drift-check's `diverged`), the pin cannot be met until the copies "
-    "are one lecture again upstream: the edit goes into programming and flows down, or the other series' copy is "
-    "brought back or renamed. A sync/canonical.yml line, the refresh's other remedy, does not help: the switch refuses "
-    "one naming programming.\n"
+    "first, as the nightly refresh's would be, then switch again on that main. If the refresh itself refuses on one "
+    "of programming's lectures, saying it differs across series (the drift-check's `diverged`, or `name-shared` for a "
+    "copy another series newly added), the pin is met once the copies are one lecture upstream. Either the edit goes "
+    "into programming and flows down (for `name-shared`, the edit merges the two lectures into one), or the other "
+    "series' copy is brought back, renamed or removed. A sync/canonical.yml line naming programming is refused by the "
+    "switch. One naming the other series makes the lecture canonical there (`interim`). The switch then drops "
+    "programming's own version, so programming's site publishes the other series' text.\n"
 )
 
 
@@ -576,6 +578,230 @@ def test_switch_refuses_a_file_a_lecture_names_that_the_pool_never_took(make_rep
     assert "[_static/names/data.csv] switched: canonical programming -> pool, only pool lectures use it" in res.stdout
     assert assets(repo)["_static/names/data.csv"]["canonical"] == "pool"
     assert repo.drift_check().returncode == 0
+
+
+# The pin rule's local refresh can itself refuse, on one of programming's
+# lectures whose copies differ across series: another series edited its copy
+# (the drift-check's `diverged`), or newly added a different lecture under the
+# name (`name-shared`). The tests below are each way out the note names.
+
+HEADER = "error: programming cannot be switched yet, so nothing was written:\n"
+EDITED = lecture_text("Pandas panel, edited in intermediate", refs=[VENN])
+INTERMEDIATES_AUTODIFF = lecture_text("Autodiff, intermediate's own lecture")
+
+
+def differs(repo, slug, same, different):
+    """The refresh's refusal of ``slug``, whose copies differ across series."""
+    def digest(series):
+        return sha256((repo.root / "mirror" / series / "lectures" / f"{slug}.md").read_bytes())[:12]
+    return (
+        f"[{slug}] FAILED: {slug}.md differs across series (same: " + ", ".join(f"{s}:{digest(s)}" for s in same)
+        + "; different: " + ", ".join(f"{s}:{digest(s)}" for s in different) + ") — a same-named file must be one "
+        "lecture: reconcile or rename it upstream, or name the canonical series in sync/canonical.yml\n"
+    )
+
+
+def the_refresh_refuses(repo, slug, same, finding):
+    """intermediate's and programming's pins move, nothing changed in
+    programming. The switch refuses by the pin rule, with the note; the
+    local refresh it asks for refuses ``slug`` (intermediate's copy differs)
+    and brings programming's other lectures to the pin, so the switch then
+    names ``slug`` alone."""
+    old = repo.pin("programming")
+    for series in ("intermediate", "programming"):
+        repo.move_pin(series)
+    pin = repo.pin("programming")
+    assert finding in repo.drift_check().stdout
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr == HEADER + earlier_pin(["autodiff", "names", "numba", "pandas_panel"], old, pin) + PIN_NOTE
+    res = repo.promote("--refresh")
+    assert res.returncode == 1
+    assert differs(repo, slug, same, ["intermediate"]) in res.stderr
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr == HEADER + earlier_pin([slug], old, pin) + PIN_NOTE
+    return repo
+
+
+def diverged(make_repo):
+    """intermediate edits its copy of pandas_panel, canonical in programming."""
+    repo = promoted(estate(make_repo))
+    repo.lecture("intermediate", "pandas_panel", EDITED)
+    return the_refresh_refuses(
+        repo, "pandas_panel", ["programming"],
+        "[diverged] lectures/pandas_panel.md: the intermediate copy lectures/pandas_panel.md no longer matches its "
+        "canonical home in programming",
+    )
+
+
+def name_shared_new(make_repo):
+    """intermediate adds and lists its own autodiff, a different lecture from
+    programming's (canonical there; jax holds the same copy)."""
+    repo = promoted(estate(make_repo))
+    repo.lecture("intermediate", "autodiff", INTERMEDIATES_AUTODIFF)
+    repo.toc("intermediate", ["mccall_model", "pandas_panel", "autodiff"])
+    repo = the_refresh_refuses(
+        repo, "autodiff", ["programming", "jax"],
+        "[name-shared] lectures/autodiff.md: intermediate and programming both publish a lecture named autodiff, "
+        "and they are different lectures",
+    )
+    assert "[diverged]" not in repo.drift_check().stdout
+    return repo
+
+
+CASES = {"diverged": (diverged, "pandas_panel"), "name-shared": (name_shared_new, "autodiff")}
+
+
+def test_a_diverged_copy_the_edit_goes_into_the_series(make_repo):
+    # The edit goes into programming, so the copies are one lecture again.
+    # The refresh brings it (a change under lectures/, landed by its own pull
+    # request), and the switch passes, intermediate's copy watched.
+    repo = diverged(make_repo)
+    repo.lecture("programming", "pandas_panel", EDITED)
+    repo.move_pin("programming", 3)
+    before = pool_files(repo)
+    assert repo.promote("--refresh").returncode == 0
+    assert sorted(k for k, v in pool_files(repo).items() if v != before.get(k)) == ["lectures/pandas_panel.md"]
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert "[pandas_panel] switched: canonical programming -> pool\n" in res.stdout
+    assert "[pandas_panel] watched: intermediate's copy stays recorded\n" in res.stdout
+    assert repo.pool("pandas_panel.md").read_text(encoding="utf-8") == EDITED.replace(VENN, POOL_VENN)
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+
+@pytest.mark.parametrize("remedy", ["brought back", "renamed", "removed"])
+def test_a_diverged_copy_brought_back_renamed_or_removed(make_repo, remedy):
+    # intermediate's copy is brought back, or renamed or removed: the refresh
+    # passes with lectures/ unchanged, and the switch passes.
+    repo = diverged(make_repo)
+    if remedy == "brought back":
+        repo.lecture("intermediate", "pandas_panel", lecture_text("Pandas panel", refs=[VENN]))
+    else:
+        (repo.root / "mirror" / "intermediate" / "lectures" / "pandas_panel.md").unlink()
+        listed = ["mccall_model"]
+        if remedy == "renamed":
+            repo.lecture("intermediate", "pandas_panel_v2", EDITED)
+            listed.append("pandas_panel_v2")
+        repo.toc("intermediate", listed)
+    repo.move_pin("intermediate", 3)
+    before = pool_files(repo)
+    assert repo.promote("--refresh").returncode == 0
+    assert pool_files(repo) == before
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert "[pandas_panel] switched: canonical programming -> pool\n" in res.stdout
+    watched = "[pandas_panel] watched: intermediate's copy stays recorded\n" in res.stdout
+    assert watched == (remedy == "brought back")
+    assert names_series(repo, "programming") == []
+
+
+@pytest.mark.parametrize("remedy", ["merged", "renamed", "removed"])
+def test_a_new_copy_under_the_name_merged_renamed_or_removed(make_repo, remedy):
+    # `name-shared`: the two lectures are merged into one, which both series
+    # hold (in programming alone, the refresh still refuses), or
+    # intermediate's copy is renamed or removed. The refresh passes (jax's
+    # copy, unmerged, is stale: an earlier version), and so does the switch.
+    repo = name_shared_new(make_repo)
+    text = lecture_text("Autodiff")
+    if remedy == "merged":
+        text = lecture_text("Autodiff, the two lectures merged")
+        repo.lecture("programming", "autodiff", text)
+        repo.move_pin("programming", 3)
+        res = repo.promote("--refresh")
+        assert res.returncode == 1 and "[autodiff] FAILED: autodiff.md differs across series" in res.stderr
+        repo.lecture("intermediate", "autodiff", text)
+    else:
+        (repo.root / "mirror" / "intermediate" / "lectures" / "autodiff.md").unlink()
+        listed = ["mccall_model", "pandas_panel"]
+        if remedy == "renamed":
+            repo.lecture("intermediate", "autodiff_intermediate", INTERMEDIATES_AUTODIFF)
+            listed.append("autodiff_intermediate")
+        repo.toc("intermediate", listed)
+    repo.move_pin("intermediate", 3)
+    res = repo.promote("--refresh")
+    assert res.returncode == 0, res.stderr
+    assert ("stale: jax at an earlier promoted version" in res.stdout) == (remedy == "merged")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert "[autodiff] switched: canonical programming -> pool\n" in res.stdout
+    watched = "[autodiff] watched: intermediate's copy stays recorded\n" in res.stdout
+    assert watched == (remedy == "merged")
+    assert "[autodiff] watched: jax's copy stays recorded\n" in res.stdout
+    assert repo.pool("autodiff.md").read_text(encoding="utf-8") == text
+    assert names_series(repo, "programming") == []
+
+
+@pytest.mark.parametrize("case", ["diverged", "name-shared"])
+def test_a_canonical_map_line_naming_the_series_is_refused(make_repo, case):
+    # The refresh's other remedy, settled in programming's favour: the
+    # refresh passes (`interim`), and R2 refuses the switch.
+    make, slug = CASES[case]
+    repo = make(make_repo)
+    repo.write_canonical_map({slug: "programming"})
+    assert repo.promote("--refresh").returncode == 0
+    entry = repo.entry(slug)
+    assert (entry["canonical"], entry["interim"]) == ("programming", True)
+    assert [i["series"] for i in entry["divergent"]] == ["intermediate"]
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == HEADER + (
+        f"       [sync/canonical.yml] names programming for {slug}: settle the collision it settles upstream (a "
+        "rename or a merge) and delete the line first, since after the switch no series' copy competes for the "
+        "name\n"
+        f"       [lectures/{slug}.md] is interim: canonical in programming over differing copies (intermediate) by "
+        "sync/canonical.yml; settle the collision upstream first\n"
+    )
+    assert files(repo) == before
+
+
+@pytest.mark.parametrize("case", ["diverged", "name-shared"])
+def test_a_canonical_map_line_naming_the_other_series(make_repo, case):
+    # The line names intermediate instead. The refresh passes: the lecture is
+    # canonical in intermediate (`interim`), intermediate's text in the pool,
+    # programming's copy recorded as divergent (which R6 takes as its own).
+    # The switch passes and says it drops programming's own version, so its
+    # site publishes intermediate's text; programming's copy upstream still
+    # differs. For `name-shared` jax's copy, programming's lecture, stays
+    # divergent, and the entry interim.
+    make, slug = CASES[case]
+    repo = make(make_repo)
+    theirs = (repo.root / "mirror" / "intermediate" / "lectures" / f"{slug}.md").read_text(encoding="utf-8")
+    text = theirs.replace(VENN, POOL_VENN)  # with its recorded rewrites
+    repo.write_canonical_map({slug: "intermediate"})
+    assert repo.promote("--refresh").returncode == 0
+    entry = repo.entry(slug)
+    assert (entry["canonical"], entry["interim"]) == ("intermediate", True)
+    others = [] if case == "diverged" else ["jax"]
+    assert [i["series"] for i in entry["divergent"]] == ["programming"] + others
+    assert repo.pool(f"{slug}.md").read_text(encoding="utf-8") == text
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert (f"[{slug}] programming's own version of {slug} is dropped (divergent): it differs from intermediate's, "
+            f"which the pool holds, so where programming's site lists {slug} it will publish intermediate's text; "
+            f"{slug} stays canonical in intermediate\n") in res.stdout
+    assert f"[{slug}] switched" not in res.stdout
+    entry = repo.entry(slug)
+    assert entry["canonical"] == "intermediate"
+    assert [i["series"] for i in entry.get("divergent") or []] == others
+    assert entry.get("interim", False) is bool(others)
+    assert repo.pool(f"{slug}.md").read_text(encoding="utf-8") == text
+    assert repo.root.joinpath("mirror", "programming", "lectures", f"{slug}.md").read_text(encoding="utf-8") != theirs
+    assert names_series(repo, "programming") == []
+    assert f"lectures/{slug}.md" not in repo.drift_check().stdout
 
 
 def test_switch_refuses_a_hand_edited_pool_file(make_repo):
