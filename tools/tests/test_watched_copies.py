@@ -245,6 +245,29 @@ def test_the_pools_history_is_its_branchs_not_a_pull_requests(make_repo):
     assert checkout["with"]["fetch-depth"] == 0
 
 
+def test_a_pool_file_that_is_gone_is_reported_and_its_copies_are_not_judged(make_repo):
+    # A pool lecture or file that is gone is a violation of its own; the
+    # names check and the watched copies of the file do not read it (S3 of
+    # the review of QuantEcon/lectures#158).
+    repo = switched(make_repo)
+    repo.lecture("intro", "numba", lecture_text("Intro's own numba, a different lecture"))
+    repo.toc("intro", ["lake", "numba"])
+    assert repo.drift_check("--accept-toc", "intro").returncode == 0
+    repo.mirror_file("intermediate", VENN, b"venn, redrawn in intermediate")
+    dc = repo.drift_check()
+    assert "[name-shared] lectures/numba.md" in dc.stdout and f"[asset-diverged] lectures/{POOL_VENN}" in dc.stdout
+
+    repo.pool("numba.md").unlink()
+    repo.pool(POOL_VENN).unlink()
+    dc = repo.drift_check()
+
+    assert dc.returncode == 2, dc.stdout + dc.stderr
+    assert "[pool-missing] lectures/numba.md" in dc.stdout
+    assert f"[asset-missing] lectures/{POOL_VENN} is in the ledger but not in the pool" in dc.stdout
+    assert "[name-shared]" not in dc.stdout and "[asset-diverged]" not in dc.stdout
+    assert "internal error" not in dc.stderr and "Traceback" not in dc.stderr
+
+
 def test_a_cut_over_series_row_is_never_read_as_a_watched_copy(make_repo):
     # A row of a cut-over series on a pool lecture (a ledger brought back by
     # hand) is a `cutover-record` violation, and its mirror, gone, is not
@@ -509,6 +532,54 @@ def test_accept_copy_of_a_copy_gone_upstream_and_its_refusals(make_repo):
     assert res.stdout == "[autodiff] accepted: jax's copy is gone upstream, so it is no longer recorded or watched\n"
     assert repo.entry("autodiff")["sources"] == [] and repo.entry("autodiff")["promoted_at"] == {}
     assert repo.drift_check().returncode == 0
+
+
+def test_accept_copy_refuses_a_missing_pool_file_and_an_excluded_series(make_repo):
+    repo = switched(make_repo)
+    res = repo.promote("--accept-copy", "jax", "autodiff", "--exclude", "jax")
+    assert res.returncode == 2 and "--accept-copy jax cannot also exclude jax: its copies are read." in res.stderr
+
+    repo.lecture("intermediate", "pandas_panel", EDITED)
+    repo.mirror_file("intermediate", VENN, b"venn, redrawn in intermediate")
+    repo.pool("pandas_panel.md").unlink()
+    repo.pool(POOL_VENN).unlink()
+    before = repo.ledger_path.read_bytes()
+    for name, kind in (("pandas_panel", "pool-missing"), (POOL_VENN, "asset-missing")):
+        res = repo.promote("--accept-copy", "intermediate", name)
+        assert res.returncode == 1, res.stderr
+        assert (f"[{name}] FAILED: not accepted: its pool file is missing (the drift-check's `{kind}`): restore it "
+                "first\n") in res.stderr
+        assert "Traceback" not in res.stderr
+        assert repo.ledger_path.read_bytes() == before
+
+
+def test_accept_copy_of_a_copy_recorded_as_a_different_file(make_repo):
+    # A row kept as a different file under the name (`differs: true`) keeps
+    # that mark when accepted: it is never made a watched variant.
+    repo = switched(make_repo)
+    repo.mirror_file("jax", VENN, b"jax's own venn")
+    ledger = repo.ledger()
+    ledger["assets"][POOL_VENN]["sources"].append(
+        {"series": "jax", "path": VENN, "digest": sha256(b"jax's own venn"), "differs": True})
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    before = repo.ledger_path.read_bytes()
+
+    res = repo.promote("--accept-copy", "jax", POOL_VENN)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == f"[{POOL_VENN}] nothing to accept: jax's copy is at its recorded baseline\n"
+    assert repo.ledger_path.read_bytes() == before
+
+    repo.mirror_file("jax", VENN, b"jax's own venn, redrawn")
+    res = repo.promote("--accept-copy", "jax", POOL_VENN)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"[{POOL_VENN}] accepted: jax's copy is recorded as it is now, a different file under the "
+                          "name; the drift-check reports it again if it changes\n")
+    assert assets(repo)[POOL_VENN]["sources"][-1] == {
+        "series": "jax", "path": VENN, "digest": sha256(b"jax's own venn, redrawn"), "differs": True}
+    dc = repo.drift_check()
+    assert dc.returncode == 0
+    assert (f"[differing-copy] lectures/{POOL_VENN}: the jax copy lectures/{VENN} is a different file from the "
+            "pool's\n") in dc.stdout
 
 
 # --------------------------------------------------------------------------- #
