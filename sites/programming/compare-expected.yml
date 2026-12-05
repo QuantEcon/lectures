@@ -1,0 +1,28 @@
+# The differences programming's comparison expects beyond the shared list
+# (sites/compare-expected.yml; tools/site-compare,
+# QuantEcon/project-monorepo#26). Each entry gives its reason; a list
+# changes only by a reviewed pull request (the owner, 2026-12-03). No build
+# reads it (tools/affected-sites).
+#
+# Calibrated on 2026-12-04 against programming's own build of its main at
+# its pin e59ee9a (QuantEcon/lecture-python-programming cache.yml run
+# 46345650663) and its release publish-2026oct12, compared with the
+# monorepo's build of programming at QuantEcon/lectures 7db0fd8 (shadow.yml
+# run 47297474274).
+
+- reason: >-
+    The series builds its GPU admonition, lectures/_admonition/gpu.md, as a
+    page of its own as well as including it in its GPU lectures, since its
+    _config.yml builds every file in its source folder. The site builds
+    only the files its _toc.yml lists (only_build_toc_files, a site
+    addition every site's _config.yml carries, tools/pool-check), and the
+    pool keeps the admonition as an include,
+    _static/_shared/_admonition/gpu.md, so the monorepo's build has neither
+    the page nor its objects.inv entry. The admonition's text is in the
+    same three lectures in both builds. Nothing links to the page: no page
+    in the series' build, its release or the monorepo's build, and no
+    {doc} link in the pool or the sites (2026-12-04); only the series'
+    search index lists it. Any other label lost still blocks.
+  checks: [inventory, labels]
+  pages: [_admonition/gpu.html, objects.inv]
+  lines: '^(?:_admonition/gpu\.html|std:doc _admonition/gpu)$'

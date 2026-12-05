@@ -977,6 +977,195 @@ def test_the_shared_lists_site_pages_entry_covers_only_those_pages(tmp_path, nam
     assert (name, "source-link", cls) in classes(report), classes(report)
 
 
+@pytest.mark.parametrize("cand_path, present, defect", [
+    ("_static/_shared/x/fig.png", True, False),   # the pool's shared folder
+    ("_static/_shared/y/fig.png", True, True),    # another folder under it
+    ("_static/_shared/x/other.png", True, True),  # another file
+    ("_static/_shared/x/fig.png", False, True),   # a file the candidate lacks (targets)
+])
+def test_the_shared_lists_layout_entry_covers_the_shared_folder(tmp_path, cand_path, present, defect):
+    canon = '<link rel="canonical" href="https://python.quantecon.org/page.html" />'
+    site = "https://python.quantecon.org/"
+    ref, cand = two(tmp_path, raw_page(head=canon), raw_page(head=canon),
+                    notebooks={"page.ipynb": notebook(f"![fig]({site}_static/lecture_specific/x/fig.png)")})
+    (cand / "_notebooks" / "page.ipynb").write_text(notebook(f"![fig]({site}{cand_path})"), encoding="utf-8")
+    add_file(ref, "_static/lecture_specific/x/fig.png")
+    if present:
+        add_file(cand, cand_path)
+    res, report = run(ref, cand, tmp_path, "--expected", str(SHARED))
+    assert (res.returncode == 1) == defect, classes(report)
+
+
+# --- The sites' own lists (sites/<key>/compare-expected.yml) ---------------
+
+SITES = SHARED.parent
+
+
+def site_list(key):
+    return ("--expected", str(SHARED), "--expected", str(SITES / key / "compare-expected.yml"))
+
+
+def defects(report):
+    return sorted((d["page"], d["check"]) for d in report["differences"] if d["class"] == "defect")
+
+
+@pytest.mark.parametrize("path", sorted(SITES.glob("*/compare-expected.yml")), ids=lambda p: p.parent.name)
+def test_every_sites_list_loads_and_expects_nothing_of_two_identical_builds(tmp_path, path):
+    res, report = run(build(tmp_path / "a"), build(tmp_path / "b"), tmp_path,
+                      "--expected", str(SHARED), "--expected", str(path))
+    assert res.returncode == 0 and report["differences"] == [], res.stderr
+
+
+def test_programmings_list_expects_the_gpu_include_page_and_nothing_else_lost(tmp_path):
+    def inv(names):
+        head = b"# Sphinx inventory version 2\n# Project: x\n# Version: \n# The remainder of this file is compressed using zlib.\n"
+        return head + zlib.compress("".join(f"{n} std:doc -1 {n}.html {n}\n" for n in names).encode())
+    ref, cand = build(tmp_path / "a"), build(tmp_path / "b")
+    for name in ("_admonition/gpu.html", "_admonition/cpu.html"):
+        add_file(ref, name, page().encode())
+    (ref / "objects.inv").write_bytes(inv(["page", "other", "_admonition/gpu"]))
+    (cand / "objects.inv").write_bytes(inv(["page"]))
+    res, report = run(ref, cand, tmp_path, *site_list("programming"))
+    assert ("_admonition/gpu.html", "inventory", "expected") in classes(report)
+    assert [d["lines"] for d in report["differences"] if d["class"] == "expected" and d["check"] == "labels"] == [
+        ["-std:doc _admonition/gpu"]]
+    # Another page, or another label, lost still blocks.
+    assert defects(report) == [("_admonition/cpu.html", "inventory"), ("objects.inv", "labels")], classes(report)
+    assert res.returncode == 1
+
+
+@pytest.mark.parametrize("cand_line, defect", [
+    ('plt.savefig("_static/long_run_growth/tooze_ch1_graph.png", dpi=300,', False),
+    ('plt.savefig("_static/long_run_growth/other_graph.png", dpi=300,', True),
+    ('plt.savefig("_static/long_run_growth/tooze_ch1_graph.png", dpi=150,', True),
+])
+def test_intros_list_sets_aside_only_the_folder_of_long_run_growths_savefig(tmp_path, cand_line, defect):
+    ref_line = 'plt.savefig("./_static/lecture_specific/long_run_growth/tooze_ch1_graph.png", dpi=300,'
+
+    def make(root, line):
+        return build(root, pages={"long_run_growth.html": raw_page(f"<pre>{line}</pre>"), "other.html": page(figures=0)},
+                     notebooks={"long_run_growth.ipynb": notebook(line)})
+    res, report = run(make(tmp_path / "a", ref_line), make(tmp_path / "b", cand_line), tmp_path, *site_list("intro"))
+    want = [("_notebooks/long_run_growth.ipynb", "notebooks"), ("long_run_growth.html", "code")] if defect else []
+    assert defects(report) == want, classes(report)
+
+
+STDERR = ('<div class="cell_output"><div class="output stderr"><pre>`polytope` failed to import `cvxopt.glpk`. '
+          'will use `scipy.optimize.linprog`</pre></div></div>')
+
+
+@pytest.mark.parametrize("extra, want", [
+    ("", []),
+    ('<div class="cell_output"><pre>UserWarning: something new</pre></div>', [("chang_credible.html", "warnings")]),
+])
+def test_advanceds_list_expects_chang_credibles_lost_notice_but_not_a_new_warning(tmp_path, extra, want):
+    outputs = "".join('<div class="cell_output"><pre>[1. 2.]</pre></div>' for _ in range(5))
+    ref = build(tmp_path / "a", pages={"chang_credible.html": raw_page(outputs + STDERR), "other.html": page(figures=0)})
+    cand = build(tmp_path / "b", pages={"chang_credible.html": raw_page(outputs + extra), "other.html": page(figures=0)})
+    res, report = run(ref, cand, tmp_path, *site_list("advanced"))
+    assert defects(report) == want, classes(report)
+    assert ("chang_credible.html", "warnings", "expected") in classes(report)
+
+
+@pytest.mark.parametrize("n_outputs, notice, want", [
+    # The notice lost and one more output: a second block lost still blocks.
+    (4, False, [("chang_credible.html", "structure")]),
+    # The notice kept and a text output lost: one block lost is expected on
+    # this page, as the entry's reason says (the two lines can't be required
+    # together). Pinned so the behaviour stays visible.
+    (4, True, []),
+])
+def test_advanceds_list_takes_one_block_lost_on_chang_credible_and_no_more(tmp_path, n_outputs, notice, want):
+    def outputs(n):
+        return "".join('<div class="cell_output"><pre>[1. 2.]</pre></div>' for _ in range(n))
+    ref = build(tmp_path / "a", pages={"chang_credible.html": raw_page(outputs(5) + STDERR), "other.html": page(figures=0)})
+    cand = build(tmp_path / "b", pages={"chang_credible.html": raw_page(outputs(n_outputs) + (STDERR if notice else "")),
+                                        "other.html": page(figures=0)})
+    res, report = run(ref, cand, tmp_path, *site_list("advanced"))
+    assert defects(report) == want, classes(report)
+
+
+LRG = "_pdf/quantecon-python-intro.pdf#long_run_growth"
+TOOZE = "pltsavefigstaticlecturespecificlongrungrowthtoozechgraphpngdpi"
+
+
+@pytest.mark.parametrize("page_, ref, cand, same", [
+    (LRG, TOOZE, "pltsavefigstaticlongrungrowthtoozechgraphpngdpi", True),
+    # Another file name still differs.
+    (LRG, TOOZE, "pltsavefigstaticlongrungrowthothergraphpngdpi", False),
+    # Another file's folder, moved the same way, is not set aside: only the one file's.
+    (LRG, "pltsavefigstaticlecturespecificlongrungrowthothergraphpngdpi",
+     "pltsavefigstaticlongrungrowthothergraphpngdpi", False),
+    # Another lecture's section is not touched.
+    ("_pdf/quantecon-python-intro.pdf#lp_intro", TOOZE, "pltsavefigstaticlongrungrowthtoozechgraphpngdpi", False),
+])
+def test_intros_list_sets_aside_only_the_folder_in_long_run_growths_pdf_section(page_, ref, cand, same):
+    sc = load_tool()
+    entries = [e for e in sc.load_expected([SHARED, SITES / "intro" / "compare-expected.yml"]) if e.normalise is not None]
+
+    def n(text, ref):
+        for e in entries:
+            if e.applies(page_, "pdf"):
+                text = e.normalise.sub(e.replacement(ref), text)
+        return text
+    assert (n(ref, True) == n(cand, False)) is same
+
+
+@pytest.mark.parametrize("slug, file, cand_file, defect", [
+    ("arma", "time_series_book.pdf", "time_series_book.pdf", False),
+    ("stationary_densities", "ECTA6180.pdf", "ECTA6180.pdf", False),
+    ("arma", "time_series_book.pdf", "other.pdf", True),
+])
+def test_advanceds_list_lets_a_lectures_own_pdf_link_become_relative(tmp_path, slug, file, cand_file, defect):
+    link = '<a href={} download>this paper</a>'
+    ref = build(tmp_path / "a", pages={f"{slug}.html": raw_page(link.format(f"/_static/lecture_specific/{slug}/{file}")),
+                                       "other.html": page(figures=0)})
+    cand = build(tmp_path / "b", pages={f"{slug}.html": raw_page(link.format(f"_static/{slug}/{cand_file}")),
+                                        "other.html": page(figures=0)})
+    add_file(ref, f"_static/lecture_specific/{slug}/{file}", b"%PDF")
+    add_file(cand, f"_static/{slug}/{cand_file}", b"%PDF")
+    res, report = run(ref, cand, tmp_path, *site_list("advanced"))
+    assert defects(report) == ([(f"{slug}.html", "launch-links")] if defect else []), classes(report)
+
+
+@pytest.mark.parametrize("cand_url, defect", [
+    ("https://python-advanced.quantecon.org/_static/entropy/MyGraph5.png", False),
+    ("https://python-advanced.quantecon.org/_static/entropy/Other.png", True),
+    ("https://python-advanced.quantecon.org/_static/other/MyGraph5.png", True),
+])
+def test_advanceds_list_lets_entropys_figures_take_the_sites_address(tmp_path, cand_url, defect):
+    ref = build(tmp_path / "a", notebooks={"entropy.ipynb": notebook("![MyGraph5.png](MyGraph5.png)")})
+    cand = build(tmp_path / "b", notebooks={"entropy.ipynb": notebook(f"![{cand_url}]({cand_url})")})
+    res, report = run(ref, cand, tmp_path, *site_list("advanced"))
+    assert defects(report) == ([("_notebooks/entropy.ipynb", "notebooks")] if defect else []), classes(report)
+
+
+def test_advanceds_list_takes_only_the_warnings_fragments_in_armas_pdf_section():
+    sc = load_tool()
+    entries = sc.load_expected([SHARED, SITES / "advanced" / "compare-expected.yml"])
+    lines = ["-imaginarypartimaginarypartimaginarypart", "+part", "-Thelostsentenceabouttheimaginarypart"]
+    got = [(d["class"], d["lines"]) for d in sc.classify(
+        [{"page": "_pdf/quantecon-python-advanced.pdf#arma", "check": "pdf", "lines": lines}], entries, set())]
+    assert got == [("expected", lines[:2]), ("defect", lines[2:])]
+    # On another lecture's section the same fragments still block.
+    got = sc.classify([{"page": "_pdf/quantecon-python-advanced.pdf#estspec", "check": "pdf", "lines": lines[:2]}],
+                      entries, set())
+    assert [d["class"] for d in got] == ["defect"]
+
+
+@pytest.mark.parametrize("cand_path, defect", [
+    ("_static/schelling_python/fig/columbus.webp", False),
+    ("_static/schelling_python/fig/other.webp", True),
+    ("_static/other/fig/columbus.webp", True),
+])
+def test_jaxs_list_lets_schellings_maps_move_into_the_lectures_folder(tmp_path, cand_path, defect):
+    site = "https://jax.quantecon.org/"
+    ref = build(tmp_path / "a", notebooks={"schelling_python.ipynb": notebook(f"![map]({site}_static/fig/columbus.webp)")})
+    cand = build(tmp_path / "b", notebooks={"schelling_python.ipynb": notebook(f"![map]({site}{cand_path})")})
+    res, report = run(ref, cand, tmp_path, *site_list("jax"))
+    assert defects(report) == ([("_notebooks/schelling_python.ipynb", "notebooks")] if defect else []), classes(report)
+
+
 # --- The PDF book (pdf) ---------------------------------------------------
 
 def make_pdf(path, pages, outline=(), title="Book"):
