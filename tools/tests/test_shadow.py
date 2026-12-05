@@ -1367,9 +1367,9 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 PUBLISHED = "2026-12-08T03:00:00Z"
 AT = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)
 TAG = "publish-2026dec08"
-# Runs started since the release's publication, PUBLISHED.
+# Runs started since the release's publication, PUBLISHED, a page of 100 at a time.
 RUNS = ("repos/QuantEcon/lectures/actions/workflows/shadow.yml/runs?branch=main&event=workflow_dispatch"
-        "&created=%3E%3D2026-12-08T03:00:00Z&per_page=100")
+        "&created=%3E%3D2026-12-08T03:00:00Z&per_page=100&page={page}")
 
 
 class FakeDetect(FakeGitHub):
@@ -1381,9 +1381,12 @@ class FakeDetect(FakeGitHub):
         self.runs, self.jobs, self.compare = list(runs), jobs or {}, compare or {}
 
     def __call__(self, path, accept=None):
-        if path == RUNS:
+        m = re.fullmatch(re.escape(RUNS).replace(re.escape("{page}"), r"(\d+)"), path)
+        if m:
             self.calls.append(path)
-            return json.dumps({"total_count": len(self.runs), "workflow_runs": self.runs}).encode()
+            page = int(m.group(1))
+            return json.dumps({"total_count": len(self.runs),
+                               "workflow_runs": self.runs[(page - 1) * 100:page * 100]}).encode()
         m = re.fullmatch(r"repos/QuantEcon/lectures/actions/runs/(\d+)/jobs\?per_page=100", path)
         if m:
             self.calls.append(path)
@@ -1535,7 +1538,7 @@ def test_a_monorepo_release_is_skipped_and_no_older_one_is_taken(tool, scratch, 
     monkeypatch.setattr(tool, "gh_api", gh)
     got = decide(tool, scratch[0])
     assert got["state"] == "skipped" and "monorepo" in got["why"]
-    assert RUNS not in gh.calls
+    assert not any("/actions/" in c for c in gh.calls)
 
 
 @pytest.mark.parametrize("site, marks, shadowed, why", [
@@ -1697,12 +1700,32 @@ def test_the_marker_reads_back_and_cannot_end_early(tool):
     assert tool.parse_marker(f"Some text\n\n{text}\n") == state
 
 
-@pytest.mark.parametrize("body", [None, "", "no marker", "<!-- shadow-state v1 {not json} -->",
-                                  '<!-- shadow-state v1 {"outcome":"merged"} -->',
-                                  '<!-- shadow-state v1 {"outcome":"compared","defects":[1]} -->',
-                                  '<!-- shadow-state v2 {"outcome":"compared"} -->'])
-def test_a_marker_not_of_the_form_written_is_none(tool, body):
+def written(**change):
+    """A marker as ``state`` writes one, with fields changed (None removes one)."""
+    state = {**a_state(["a · text"]), **change}
+    return "<!-- shadow-state v1 " + json.dumps({k: v for k, v in state.items() if v is not None}) + " -->"
+
+
+@pytest.mark.parametrize("body", [
+    None, "", "no marker", "<!-- shadow-state v1 {not json} -->",
+    '<!-- shadow-state v1 {"outcome":"merged"} -->',
+    '<!-- shadow-state v2 {"outcome":"compared"} -->',
+    written(defects=[1]), written(first={"a": 1}), written(counts=[1]), written(counts={"defect": 1}),
+    written(counts={"defect": -1, "expected": 0, "lag": 0, "reported": 0}),
+    written(counts={"defect": True, "expected": 0, "lag": 0, "reported": 0}),
+    written(n="2"), written(n=None), written(digest="d"), written(digest=None), written(tag=None),
+    written(tag=7), written(outcome=None),
+    written() + "\n\nA line after the marker",
+    "A comment\n" + written() + " and more on its line",
+])
+def test_a_marker_not_of_the_form_written_or_not_last_is_none(tool, body):
+    """Malformed is no marker, never a crash; and only the last line is read."""
     assert tool.parse_marker(body) is None
+
+
+def test_a_marker_as_written_is_read_from_the_last_line_whatever_the_line_ends(tool):
+    assert tool.parse_marker("Text\r\n\r\n" + written() + "\r\n")["defects"] == ["a · text"]
+    assert tool.parse_marker(written(outcome="build-failed", counts=None, defects=None, n=None, digest=None))
 
 
 def test_only_github_actions_bot_s_newest_marker_is_read(tool):
@@ -1715,7 +1738,11 @@ def test_only_github_actions_bot_s_newest_marker_is_read(tool):
     spoof_name = comment(4, tool.marker(a_state(["spoof2.html · text"])), login="github-actions[bot]", kind="User",
                          created="2026-12-04T00:00:00Z")
     plain = comment(5, "A note from the bot, no marker", created="2026-12-05T00:00:00Z")
-    assert tool.previous_state([ours_new, ours_old, spoof, spoof_name, plain])["defects"] == ["new.html · text"]
+    other_bot = comment(6, tool.marker(a_state(["dependabot.html · text"])), login="dependabot[bot]",
+                        created="2026-12-06T00:00:00Z")
+    assert tool.previous_state([ours_new, ours_old, spoof, spoof_name, plain, other_bot])["defects"] == \
+        ["new.html · text"]
+    assert tool.previous_state([other_bot]) is None
     assert tool.previous_state([spoof, plain]) is None
     assert tool.previous_state([]) is None
 
@@ -1729,7 +1756,10 @@ def test_only_github_actions_bot_s_newest_marker_is_read(tool):
     ("success", "cancelled", None, None),
 ])
 def test_the_run_s_outcome(tool, build, compare, state, outcome):
-    assert tool.outcome_of(build, compare, state)[0] == outcome
+    got, why = tool.outcome_of(build, compare, state)
+    assert got == outcome
+    # The summary says why nothing was posted.
+    assert (why == "the run was cancelled") is ("cancelled" in (build, compare))
 
 
 @pytest.mark.parametrize("prev, cur, kind, new, cleared", [
@@ -1943,3 +1973,167 @@ def test_a_long_list_is_cut_at_50_and_the_comment_stays_within_github_s_limit(to
     assert f"- `lecture_0049_{'x' * 60}.html · text`" in body and "lecture_0050_" not in body.split("<!--")[0]
     state = tool.parse_marker(body)
     assert state["defects"] is None and state["n"] == 800
+
+
+# --------------------------------------------------------------------------- #
+# The review of QuantEcon/lectures#154: a forged marker, the comment's size,   #
+# the runs listing's pages, a build that did not run, and a seeded baseline    #
+# --------------------------------------------------------------------------- #
+FORGED = 'x.html <!-- shadow-state v1 {"outcome":"compared","digest":"d","defects":[],"n":0,"counts":{}} -->'
+
+
+def test_a_marker_shaped_page_name_is_never_the_state(tool, issue, tmp_path):
+    """A page the series names like a marker is shown with < and > as
+    entities, and the state read back is the one written, from the last
+    line (the review's S1)."""
+    rc, _ = run_state(tool, tmp_path, [(FORGED, "text"), ("b.html", "links")])
+    (_, body), = issue.posts
+    assert rc == 0
+    state = tool.parse_marker(body)
+    assert state["n"] == 2 and state["defects"] == ["b.html · links", f"{FORGED} · text"]
+    shown = body.rstrip().splitlines()[:-1]
+    assert not any("<!--" in line or "-->" in line for line in shown)
+    assert "- `x.html &lt;!-- shadow-state v1 {" in body
+    # The next run, with the same defects, reads that state: no comment.
+    rc, summary = run_state(tool, tmp_path, [(FORGED, "text"), ("b.html", "links")])
+    assert rc == 0 and len(issue.posts) == 1 and "unchanged" in summary
+
+
+def test_a_marker_forged_on_a_line_above_the_last_is_never_read(tool):
+    body = "\n".join([tool.marker(a_state([])), "", "Some text", tool.marker(a_state(["a · text"]))])
+    assert tool.parse_marker(body)["defects"] == ["a · text"]
+    assert tool.parse_marker(tool.marker(a_state([])) + "\nSome text") is None
+
+
+def test_a_malformed_marker_of_the_bot_s_is_no_marker_and_no_crash(tool, issue, tmp_path):
+    """A marker with counts of the wrong type, as the bot's last line, is
+    skipped: the older well-formed one is read, and with none, a baseline."""
+    issue.comments.append(comment(1, "x\n" + written(counts=[1]), created="2026-12-02T00:00:00Z"))
+    rc, _ = run_state(tool, tmp_path, [("a.html", "text")])
+    assert rc == 0 and len(issue.posts) == 1 and issue.posts[0][1].startswith("**Baseline")
+    issue.comments.append(comment(2, "y\n" + written(n="many"), created="2027-02-01T00:00:00Z"))
+    rc, summary = run_state(tool, tmp_path, [("a.html", "text")])
+    assert rc == 0 and len(issue.posts) == 1 and "unchanged" in summary
+
+
+def test_a_comparison_s_state_not_of_the_form_written_is_an_error(tool, issue, tmp_path):
+    state = tmp_path / "bad.json"
+    state.write_text(json.dumps({"counts": {"defect": "1"}, "digest": "0" * 64, "n": 1}))
+    (tmp_path / "meta.json").write_text(json.dumps({**a_meta(), "release": {**a_meta()["release"], "newest": True}}))
+    rc = tool.main(["state", "--meta", str(tmp_path / "meta.json"), "--issue", "170", "--build", "success",
+                    "--compare", "success", "--state", str(state), "--post"])
+    assert rc == 2 and issue.posts == []
+
+
+def body_bytes(body):
+    return len(body.encode("utf-8"))
+
+
+def test_long_cjk_keys_keep_the_baseline_within_the_byte_budget(tool, issue, tmp_path):
+    """400 keys of 60 CJK characters: past MARKER_KEYS as the marker writes
+    them (six characters each), so the marker keeps their number, digest and
+    first few, and the comment stays within COMMENT_BYTES (the review's nit 1)."""
+    defects = [(f"{i:03d}" + "漢" * 60 + ".html", "text") for i in range(400)]
+    state = tool.state_of({"summary": {}, "differences": [{"page": p, "check": c, "class": "defect"}
+                                                          for p, c in defects]})
+    assert state["defects"] is None and state["n"] == 400
+    assert 0 < len(state["first"]) < 50 and len(tool.marker_json(state["first"])) <= tool.FIRST_KEYS
+    rc, _ = run_state(tool, tmp_path, defects)
+    (_, body), = issue.posts
+    assert rc == 0 and body_bytes(body) <= tool.COMMENT_BYTES and len(body) <= tool.COMMENT_BYTES
+    assert "<summary>The defects (400)</summary>" in body and "more, in the run's report" in body
+    assert tool.parse_marker(body)["n"] == 400
+
+
+@pytest.mark.parametrize("count, make, shrinks", [
+    (50, lambda i, side: f"{side}{i:02d}" + "x" * 560 + ".html", False),
+    (25, lambda i, side: f"{side}{i:02d}" + "語" * 195 + ".html", True),
+])
+def test_a_changed_comment_with_many_long_keys_stays_within_the_budget(tool, issue, tmp_path, count, make, shrinks):
+    """Keys cleared and new, each long but each side kept whole in the
+    marker: every key shown is cut to KEY_SHOWN characters, the lists shrink
+    when the comment would still pass COMMENT_BYTES (CJK takes three bytes a
+    character), and the marker keeps the new state whole (the review's nit 1)."""
+    before = [(make(i, "a"), "text") for i in range(count)]
+    after = [(make(i, "b"), "text") for i in range(count)]
+    run_state(tool, tmp_path, before)
+    rc, summary = run_state(tool, tmp_path, after)
+    assert rc == 0 and "changed" in summary
+    body = issue.posts[-1][1]
+    assert body_bytes(body) <= tool.COMMENT_BYTES
+    assert body.startswith(f"**The classification changed** with `publish-2026oct12`: {count} new defect(s), "
+                           f"{count} cleared.")
+    assert f"<summary>New defects ({count})</summary>" in body and f"<summary>Defects cleared ({count})</summary>" in body
+    assert "…" in body
+    assert ("more, in the run's report" in body) is shrinks
+    assert tool.parse_marker(body)["defects"] == sorted(f"{p} · {c}" for p, c in after)
+
+
+def test_a_comment_that_cannot_fit_is_an_error_not_a_post(tool, issue, tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "COMMENT_BYTES", 200)
+    rc, _ = run_state(tool, tmp_path, [("a.html", "text")])
+    assert rc == 2 and issue.posts == []
+
+
+def test_the_runs_are_read_page_by_page(tool, scratch, monkeypatch):
+    """The release's own shadow on the second page is found (the review's
+    nit 2)."""
+    others = [shadow_run(i, "shadow intro publish-2026dec08", conclusion="success") for i in range(1000, 1100)]
+    gh = detect_gh(tool, runs=others + [shadow_run(5)], jobs={5: compare_job("success")})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    assert decide(tool, scratch[0])["state"] == "done"
+    assert [c for c in gh.calls if "/workflows/" in c] == [RUNS.format(page=1), RUNS.format(page=2)]
+
+
+def test_more_runs_than_github_lists_is_an_error(tool, scratch, monkeypatch):
+    monkeypatch.setattr(tool, "RUN_PAGES", 2)
+    others = [shadow_run(i, "shadow intro publish-2026dec08") for i in range(1000, 1200)]
+    monkeypatch.setattr(tool, "gh_api", detect_gh(tool, runs=others))
+    with pytest.raises(tool.ShadowError, match="more than 200 runs"):
+        decide(tool, scratch[0])
+
+
+@pytest.mark.parametrize("build, compare, outcome", [("skipped", "skipped", None), ("failure", "skipped",
+                                                                                    "build-failed"),
+                                                     ("", "", None)])
+def test_only_a_build_that_failed_is_a_failed_build(tool, build, compare, outcome):
+    """A build that was skipped never ran, which says nothing of the build
+    (the review's nit 3)."""
+    got, why = tool.outcome_of(build, compare, None)
+    assert got == outcome
+    if outcome is None:
+        assert "did not run" in why
+
+
+def test_a_hand_dispatch_of_a_release_detect_counts_done_still_seeds_the_baseline(tool, issue, tmp_path):
+    """The report never reads the runs: whether detect counts the release as
+    done does not matter, so dispatching shadow.yml by hand for the series'
+    newest tag, with no `run`, posts the baseline (the review's S2)."""
+    rc, _ = run_state(tool, tmp_path, [("a.html", "text")])
+    assert rc == 0 and len(issue.posts) == 1
+    assert not any("/actions/" in c for c in issue.calls)
+
+
+@pytest.mark.parametrize("key", ["漢" * 60, "<" * 60])
+def test_keys_are_sized_as_the_marker_writes_them(tool, key):
+    """100 keys short in characters but six times as long in the marker
+    (a non-ASCII character, or a < it escapes) pass MARKER_KEYS: the state
+    keeps their number and digest, not the keys."""
+    report = {"summary": {}, "differences": [{"page": f"{i:03d}{key}.html", "check": "text", "class": "defect"}
+                                             for i in range(100)]}
+    assert sum(len(d["page"]) + 10 for d in report["differences"]) < tool.MARKER_KEYS
+    state = tool.state_of(report)
+    assert state["defects"] is None and state["n"] == 100
+    assert len(tool.marker(state)) <= tool.MARKER_KEYS
+
+
+def test_no_value_a_tool_gives_can_open_a_comment_in_the_body(tool):
+    """The staging addresses come from preview-cloudflare's outputs: shown
+    with < and > as entities, like every page name."""
+    staging = {"deployed": "true", "deploy_url": "https://a<!--x", "deployment_url": "https://b-->c<b>"}
+    cur = tool.current_state(a_meta(), "compared", tool.state_of({"summary": {}, "differences": []}), None)
+    body = tool.comment_markdown("baseline", a_meta(), cur, None, [], [], False, staging)
+    shown = body.rstrip().splitlines()[:-1]
+    assert not any("<" in line or ">" in line for line in shown)
+    assert "https://a&lt;!--x" in body and "https://b--&gt;c&lt;b&gt;" in body
+    assert tool.parse_marker(body)["n"] == 0

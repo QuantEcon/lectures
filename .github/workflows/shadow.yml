@@ -81,10 +81,14 @@ name: shadow
 # recovering; the first shadow it records posts a baseline. Each comment
 # carries the state it reports in a hidden marker, `<!-- shadow-state v1
 # {...} -->` (the tag, the monorepo's commit, the outcome, the counts and the
-# defects as `page · check`), and the next run compares with the newest such
+# defects as `page · check`), as its last line, the only line read: the
+# defects listed above it show < and > as entities, so a page named like a
+# marker is never taken for one. The next run compares with the newest such
 # comment that github-actions[bot] wrote, so a marker anyone else writes is
-# never read; this workflow's concurrency group keeps two runs of a site from
-# reading it at once. Only a shadow of the series' newest release against
+# never read, and a marker not of the form written counts as none; this
+# workflow's concurrency group keeps two runs of a site from reading it at
+# once. A comment is kept within GitHub's limit, with fewer defects listed if
+# need be; the run's artefact has them all. Only a shadow of the series' newest release against
 # that release alone comments: one of an older tag, or one whose pages were
 # compared with the series' own build (`run`), writes its summary and
 # artefact only. A run cancelled, or whose comparison itself failed, says
