@@ -196,6 +196,13 @@ def test_a_consumers_site_stages_as_before_with_the_real_dp_site_yml(make_repo):
     }
 
 
+def test_the_five_series_sites_switch_old_paths_on_and_dp_does_not():
+    found = {p.parent.name: yaml.safe_load(p.read_text(encoding="utf-8")).get("old_paths")
+             for p in sorted(REAL_SITES.glob("*/site.yml"))}
+    assert found == {"advanced": True, "dp": None, "intermediate": True, "intro": True, "jax": True,
+                     "programming": True}
+
+
 def test_old_paths_never_overwrites_what_is_there(make_repo):
     repo = old_paths_repo(make_repo)
     outside = repo.root / "outside.png"
