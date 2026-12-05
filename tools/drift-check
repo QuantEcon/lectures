@@ -20,8 +20,13 @@ same lecture. This script compares all of that against the reconstructed
   copy was removed upstream, or a watched ``_toc.yml`` changed or lists a
   lecture the pool does not hold, or two published sites hold different
   lectures under one name, or a site's copy of its series' files no longer
-  matches them. Each becomes a GitHub issue (``--issues``) that closes itself
-  when the finding clears.
+  matches them. Each becomes a GitHub issue (``--issues``), matched by a
+  marker in its body (``<!-- drift-key: KIND:SERIES:PATH -->``, or, for an
+  issue opened before the marker, by its title), retitled when its title
+  changes (a switch renames the reference a title names), and closed when
+  the finding clears: "Resolved: the finding cleared", or, when the issue's
+  series has cut over and its copies are no longer compared, "No longer
+  compared: S was cut over on <date>".
 * ``violation`` — the POOL itself no longer equals rewrites(canonical), or a
   pool asset changed: someone edited the pool directly, which the upstream-
   first rule forbids. Exit code 2; a red run is the alarm.
@@ -73,7 +78,8 @@ The names check: a link that leaves a site resolves by lecture name, so
 names are unique across the published sites. Every canonical-eligible series'
 ``_toc.yml`` is read, whether its lectures are in the pool or not, and a name
 two of them list must be one lecture in both, by the rule above
-(``name-shared``). A consumer only republishes, so its toc is not read for it.
+(``name-shared``); a name the pool owns has the pool's lecture as its base
+(below). A consumer only republishes, so its toc is not read for it.
 
 The sites check: each series' site, ``sites/<key>/``, holds copies of the
 series' own files (``sites/README.md``), and a copy must follow its series.
@@ -119,9 +125,24 @@ series' ``sites/<key>/_toc.yml`` lists it (the refresh records it),
 otherwise a violation, and always one for a site page (promote's
 ``SITE_PAGES``), which is never pool content. ``pool-record`` and
 ``pool-unrecorded`` refresh findings are printed under a heading of their
-own, ``REFRESH (RECORDS)``: no series moved. Other series' copies of a
-pool lecture are not compared yet (QuantEcon/project-monorepo#104's
-fourth pull request).
+own, ``REFRESH (RECORDS)``: no series moved.
+
+Other series' recorded copies of a lecture or file the pool owns (the rows
+of its ``sources``) stay watched, with the pool's lecture or file as their
+reference (QuantEcon/project-monorepo#104, decision D3), as promote's
+``watched_lecture`` and ``watched_file`` judge them against the row's
+baseline (its ``digest``, and the pool as it was then: the row's ``pool``,
+else the switch's): unchanged and the pool's, nothing; unchanged while the
+pool moved on, or changed to an earlier version of the pool's (any the
+pool's git history holds, so the workflow fetches all of it),
+``stale-copy``, info; changed to the pool's text (its rewrites replayed, or
+its asset paths normalised), ``converged``, info; changed to text the pool
+never had, ``diverged`` (a
+file's, ``asset-diverged``), drift, whose issue says to port the change to
+the pool, revert it in the series, or accept it as a variant with
+``tools/promote --accept-copy``; gone, ``source-removed``, drift. A name
+the pool owns is in the names check too, with the pool's lecture as its
+base: a series that lists it, with no copy recorded, is compared with it.
 
 Every mirror the check reads must be at its pin: ``mirror/<key>/.pin``,
 written by ``tools/sync``, equals the pin in ``sync/state.yml``, or the run
@@ -848,7 +869,14 @@ def check_names(manifest: dict, consumers: set, ledger_lectures: dict, findings:
     promotion's rule (``same_lecture``). Only the series that list the name
     are compared: a canonical series that stopped listing it publishes no
     copy. Site pages are each series' own. A series the name's ledger
-    entry already records is ``check_lecture``'s."""
+    entry already records is ``check_lecture``'s (a watched copy of a pool
+    lecture, ``check_watched_lectures``').
+
+    A name the pool owns (``canonical: pool``) has the pool's lecture as
+    its base, published by the cut-over series' site: every series that
+    lists the name and is not recorded is compared with it, by promote's
+    ``same_as_pool``, one series alone included (C1-12)."""
+    promote = promote_module()
     listed = {}
     for series in manifest:
         root = mirror_lectures(series)
@@ -858,11 +886,36 @@ def check_names(manifest: dict, consumers: set, ledger_lectures: dict, findings:
             if (root / f"{slug}.md").is_file():
                 listed.setdefault(slug, []).append(series)
     for slug, holders in sorted(listed.items()):
-        if len(holders) < 2:
-            continue
         key = f"lectures/{slug}.md"
         entry = ledger_lectures.get(key) or {}
         recorded = {s.get("series") for s in (entry.get("sources") or []) + (entry.get("divergent") or [])}
+        if entry.get("canonical") == POOL:
+            pool_bytes = read_bytes(ROOT / key)
+            if pool_bytes is None:
+                continue  # pool-missing, a violation of its own
+            for series in holders:
+                if series in recorded or promote.same_as_pool(series, slug, entry):
+                    continue
+                cur = read_bytes(mirror_lectures(series) / f"{slug}.md")
+                findings.append(Finding(
+                    "drift", "name-shared", key,
+                    f"{key}: {series} publishes a lecture named {slug}, and it is a different lecture from the "
+                    f"pool's ({promote.pool_since(entry) or 'canonical in the pool'})",
+                    detail=(
+                        "Lecture names are unique across the published sites: a link that leaves a site resolves "
+                        f"by name, so two sites publishing different lectures under one name send readers to the "
+                        f"wrong one. {key} is the pool's, so the pool's text is the lecture of that name. Reconcile "
+                        f"it in {series}: rename its copy with a redirect, or bring it into step with the pool's "
+                        f"(a change the pool needs goes in by pull request); once it is the same lecture, "
+                        f"`tools/promote --toc {series}` records it as a watched copy."
+                    ),
+                    diff=unified_diff(pool_bytes, cur or b"", key, f"{series}/lectures/{slug}.md"),
+                    issue_title=f"drift({series}): lectures/{slug}.md is a different lecture from the pool's",
+                    data={"series": series},
+                ))
+            continue
+        if len(holders) < 2:
+            continue
         # The copy the others are compared with: the canonical one when its
         # series lists the name, else one the ledger records, else the first.
         canonical = entry.get("canonical")
@@ -893,13 +946,144 @@ def check_names(manifest: dict, consumers: set, ledger_lectures: dict, findings:
             ))
 
 
-def check_pool_lecture(key: str, entry: dict, uses, ledger_assets: dict, findings: list):
+def watched_rows(record, consumers):
+    """The watched copies of a record the pool owns: its ``sources`` rows,
+    less any of a consumer or a cut-over series (``consumers`` holds both:
+    a cut-over series' row is a ``cutover-record`` violation)."""
+    return [
+        s for s in record.get("sources") or []
+        if isinstance(s, dict) and s.get("series") not in consumers
+    ]
+
+
+def check_watched_lectures(key: str, entry: dict, findings: list, consumers=()):
+    """Other series' recorded copies of a lecture the pool owns, watched
+    with the pool's lecture as their reference (QuantEcon/project-monorepo
+    #104, decision D3), as promote's ``watched_lecture`` judges them:
+    ``stale-copy`` and ``converged`` are information; ``diverged`` and
+    ``source-removed`` are drift, each an issue. The pool file must be
+    there (the caller checks)."""
+    promote = promote_module()
+    slug = key[len("lectures/"):-3]
+    since = promote.pool_since(entry)
+    pool_bytes = read_bytes(ROOT / key)
+    for s in watched_rows(entry, consumers):
+        series, path = s.get("series"), str(s.get("path") or f"{slug}.md")
+        state, exact = promote.watched_lecture(slug, s, entry)
+        accept = f"`tools/promote --accept-copy {series} {slug}`"
+        if state == "removed":
+            findings.append(Finding(
+                "drift", "source-removed", key,
+                f"{key}: the {series} copy lectures/{path} was removed upstream",
+                detail=(
+                    f"{key} is the pool's ({since}), and {series}'s copy of it is watched. {series} no longer "
+                    f"carries the lecture, so its site's _toc.yml will need a decision. If that is deliberate, {accept} "
+                    "stops watching it."
+                ),
+                issue_title=f"drift({series}): lectures/{path} removed upstream",
+                data={"series": series, "path": path},
+            ))
+        elif state == "stale":
+            findings.append(Finding(
+                "info", "stale-copy", key,
+                f"{key}: the {series} copy is not the pool's lecture as it stands (it is unchanged, or at an earlier "
+                f"version of the pool's lecture, while the pool moved on) — {series} is stale",
+                data={"series": series, "path": path},
+            ))
+        elif state == "converged":
+            findings.append(Finding(
+                "info", "converged", key,
+                f"{key}: the {series} copy changed and now matches the pool's lecture"
+                + (" exactly" if exact else " up to asset path spelling")
+                + f"; {accept} records it as the copy's baseline",
+                data={"series": series, "path": path, "exact": exact},
+            ))
+        elif state == "diverged":
+            cur = read_bytes(mirror_lectures(series) / path) or b""
+            findings.append(Finding(
+                "drift", "diverged", key,
+                f"{key}: the {series} copy lectures/{path} no longer matches the pool's lecture",
+                detail=(
+                    f"{key} is the pool's ({since}): the pool is its source of truth, and {series}'s copy is "
+                    f"watched against it. The copy was recorded as the same lecture and has since changed to text "
+                    f"the pool's lecture has never had: it was edited on its own. Port the change to the pool by pull request, revert it in {series}, or accept it as a "
+                    f"variant with {accept} (at {series}'s own cutover a variant is dropped, and its site publishes "
+                    "the pool's text)."
+                ),
+                diff=unified_diff(pool_bytes or b"", cur, key, f"{series}/lectures/{path}"),
+                issue_title=f"drift({series}): lectures/{path} differs from the pool's lecture",
+                data={"series": series, "path": path},
+            ))
+
+
+def check_watched_files(pool_rel: str, meta: dict, findings: list, consumers=()):
+    """Other series' recorded copies of a file the pool owns, watched with
+    the pool's file as their reference, as promote's ``watched_file`` judges
+    them: as ``check_watched_lectures``, with ``asset-diverged`` for a copy
+    that diverged and ``differing-copy`` (information) for one recorded as
+    a different file. The pool file must be there (the caller checks)."""
+    promote = promote_module()
+    pool_bytes = read_bytes(ROOT / "lectures" / pool_rel)
+    for s in watched_rows(meta, consumers):
+        series, path = s.get("series"), str(s.get("path"))
+        state, changed = promote.watched_file(pool_rel, s, meta)
+        accept = f"`tools/promote --accept-copy {series} {pool_rel}`"
+        if state == "removed":
+            findings.append(Finding(
+                "drift", "source-removed", pool_rel,
+                f"lectures/{pool_rel}: the {series} copy lectures/{path} was removed upstream",
+                detail=(
+                    f"lectures/{pool_rel} is the pool's, and {series}'s copy of it is watched. If {series} dropped "
+                    f"it deliberately, {accept} stops watching it."
+                ),
+                issue_title=f"drift({series}): lectures/{path} removed upstream",
+                data={"series": series, "path": path},
+            ))
+        elif state == "differs":
+            findings.append(Finding(
+                "info", "differing-copy", pool_rel,
+                f"lectures/{pool_rel}: the {series} copy lectures/{path} is a different file from the pool's"
+                + (", and has changed" if changed else ""),
+                data={"series": series, "path": path},
+            ))
+        elif state == "stale":
+            findings.append(Finding(
+                "info", "stale-copy", pool_rel,
+                f"lectures/{pool_rel}: the {series} copy is not the pool's file as it stands (it is unchanged, or "
+                f"at an earlier version of the pool's file, while the pool moved on) — {series} is stale",
+                data={"series": series, "path": path},
+            ))
+        elif state == "converged":
+            findings.append(Finding(
+                "info", "converged", pool_rel,
+                f"lectures/{pool_rel}: the {series} copy changed and now matches the pool's file; {accept} records "
+                "it as the copy's baseline",
+                data={"series": series, "path": path, "exact": True},
+            ))
+        elif state == "diverged":
+            cur = read_bytes(mirror_lectures(series) / path) or b""
+            findings.append(Finding(
+                "drift", "asset-diverged", pool_rel,
+                f"lectures/{pool_rel}: the {series} copy lectures/{path} no longer matches the pool's file",
+                detail=(
+                    f"lectures/{pool_rel} is the pool's: the pool is its source of truth, and {series}'s copy is "
+                    f"watched against it. The copy has changed to bytes the pool's file has never had. Port the change to the pool by pull "
+                    f"request, revert it in {series}, or accept it as a variant with {accept}."
+                ),
+                diff=unified_diff(pool_bytes or b"", cur, f"lectures/{pool_rel}", f"{series}/lectures/{path}"),
+                issue_title=f"drift({series}): lectures/{path} differs from the pool's file",
+                data={"series": series, "path": path, "asset_of": pool_rel},
+            ))
+
+
+def check_pool_lecture(key: str, entry: dict, uses, ledger_assets: dict, findings: list, consumers=()):
     """A lecture the pool owns (``canonical: pool``): people edit it, so no
     series' copy is its reference. Its file must be there (``pool-missing``,
     a violation: no series holds it for a refresh to restore), and its
     record must list what its text uses (``uses``, read by promote's
     ``pool_text_assets``), each file recorded: otherwise ``pool-record``, a
-    refresh finding the refresh clears (records follow the pool)."""
+    refresh finding the refresh clears (records follow the pool). Other
+    series' copies of it are watched (``check_watched_lectures``)."""
     slug = key[len("lectures/"):-3]
     if read_bytes(ROOT / key) is None:
         findings.append(Finding(
@@ -911,6 +1095,7 @@ def check_pool_lecture(key: str, entry: dict, uses, ledger_assets: dict, finding
             ),
         ))
         return
+    check_watched_lectures(key, entry, findings, consumers)
     recorded = list(entry.get("assets") or [])
     added = [a for a in uses if a not in recorded]
     dropped = [a for a in recorded if a not in uses]
@@ -931,13 +1116,14 @@ def check_pool_lecture(key: str, entry: dict, uses, ledger_assets: dict, finding
     ))
 
 
-def check_pool_asset(pool_rel: str, meta: dict, users, guarded, findings: list):
+def check_pool_asset(pool_rel: str, meta: dict, users, guarded, findings: list, consumers=()):
     """A file the pool owns (``canonical: pool``): people edit it, so its
     bytes are not compared with its record. A lecture from a series may not
     use it: one whose record lists it is a violation, ``regime`` (promote
     never writes that). Its file must be there while a lecture uses it
     (``asset-missing``); a record whose file is gone and that no lecture
-    uses is ``pool-record``, which the refresh clears by dropping it."""
+    uses is ``pool-record``, which the refresh clears by dropping it. Other
+    series' copies of it are watched (``check_watched_files``)."""
     if guarded:
         findings.append(Finding(
             "violation", "regime", pool_rel,
@@ -946,6 +1132,7 @@ def check_pool_asset(pool_rel: str, meta: dict, users, guarded, findings: list):
             + ", a lecture from a series, lists it: promote never writes that. Restore sync/ledger.yml from git",
         ))
     if read_bytes(ROOT / "lectures" / pool_rel) is not None:
+        check_watched_files(pool_rel, meta, findings, consumers)
         return
     if users:
         findings.append(Finding(
@@ -1205,16 +1392,90 @@ def run_url():
     return None
 
 
+# An issue's identity: a marker, ``<!-- drift-key: KIND:SERIES:PATH -->`` (the
+# finding's kind, the series whose copy it is about, and the path), which a
+# title does not give: titles name the canonical series, and a switch changes
+# it (QuantEcon/project-monorepo#104, C2-6 and C2-9). The marker is the body's
+# last line, where ``issue_body`` always writes it, and that line alone is
+# read: the lines above it show what a series' copy holds (its diff, its
+# paths), so a marker-shaped line there never passes for one. The key is
+# written with its backslashes, its line and control characters, and its <
+# and > escaped (``marker_key``), so it stays on that line and cannot end the
+# comment; a marker is compared in that form. Marker-shaped text in what a
+# body quotes is shown with its ``<`` as ``&lt;`` (``quoted``).
+DRIFT_KEY_LINE = re.compile(r"<!-- drift-key: ([^<>\r\n]+) -->")
+QUOTED_MARKER_RE = re.compile(r"<(?=!-- drift-key:)")
+TITLE_SERIES_RE = re.compile(r"^drift\(([^)]*)\)")
+# The characters a key shows escaped: str.splitlines breaks a line at each of
+# the control ones, and < and > could open or end a comment.
+MARKER_ESCAPED = frozenset("\\<>\x7f\x85\u2028\u2029") | frozenset(chr(c) for c in range(0x20))
+
+
+def drift_key(f: Finding) -> str:
+    """The identity of the issue a drift finding keeps open."""
+    return f"{f.kind}:{f.data.get('series') or ''}:{f.data.get('path') or f.subject}"
+
+
+def marker_key(key: str) -> str:
+    """A key as the marker writes it, and as a read marker is compared."""
+    return "".join(f"\\u{ord(ch):04x}" if ch in MARKER_ESCAPED else ch for ch in key)
+
+
+def marker_of(body):
+    """The key in an issue body's marker, as written, or None: the marker is
+    the body's last line, and no other line is read."""
+    lines = str(body or "").rstrip().splitlines()
+    found = DRIFT_KEY_LINE.fullmatch(lines[-1].strip()) if lines else None
+    return found.group(1) if found else None
+
+
+def quoted(text: str) -> str:
+    """Text a body shows from a series or a finding, with marker-shaped text
+    neutralised: its ``<`` as ``&lt;``, so it is never a marker nor an HTML
+    comment that hides what follows."""
+    return QUOTED_MARKER_RE.sub("&lt;", text)
+
+
+def close_note(issue: dict, marks: dict, url, home=None) -> str:
+    """Why an open issue whose finding is gone is closed: its subject is
+    still compared and clean ("Resolved: the finding cleared"), or its
+    series has cut over, so its copies are no longer compared ("No longer
+    compared: …"). An issue opened before the marker (none is open today)
+    is read by its title, ``drift(SERIES): …``. ``home``, given for an issue
+    whose finding persists in another issue (two issues with one key, or
+    one title), names that issue: a duplicate, not resolved."""
+    run = f" ([run]({url}))" if url else ""
+    if home:
+        return (f"Duplicate: this finding is tracked in {home}{run}. This closes the duplicate; it does not say the "
+                "finding cleared.")
+    found = marker_of(issue.get("body"))
+    if found is not None:
+        kind, series = (found.split(":", 2) + ["", ""])[:2]
+    else:
+        title = issue.get("title") or ""
+        named = TITLE_SERIES_RE.match(title)
+        series = named.group(1) if named else ""
+        kind = "cutover-pin" if title.endswith("pin moved after its cutover") else ""
+    mark = (marks or {}).get(series)
+    if mark and kind != "cutover-pin":
+        return (
+            f"No longer compared: {series} was cut over on {mark['date']} (`cutover:` in sync/manifest.yml), so "
+            f"`tools/drift-check` no longer reads its copies{run}. This closes the issue; it does not say the "
+            "finding cleared."
+        )
+    return f"Resolved: the finding cleared{run}."
+
+
 def issue_body(f: Finding, pins: dict) -> str:
-    parts = [f"**{f.summary}**", ""]
+    parts = [f"**{quoted(f.summary)}**", ""]
     if f.detail:
-        parts += [f.detail, ""]
+        parts += [quoted(f.detail), ""]
     if f.diff:
         lines = f.diff.splitlines(keepends=True)
         capped = "".join(lines[:DIFF_LINE_CAP])
         if len(lines) > DIFF_LINE_CAP:
             capped += f"… ({len(lines) - DIFF_LINE_CAP} more lines; run `tools/drift-check` locally for the full diff)\n"
-        parts += ["```diff", capped.rstrip("\n"), "```", ""]
+        parts += ["```diff", quoted(capped.rstrip("\n")), "```", ""]
     pin_lines = []
     for s in sorted({f.data.get("series"), f.data.get("canonical")} - {None}):
         sha = (pins.get(s) or {}).get("sha") or ""
@@ -1228,53 +1489,83 @@ def issue_body(f: Finding, pins: dict) -> str:
         stamp,
         "",
         "_Opened by `tools/drift-check` after the daily sync; it updates this body while the finding persists and closes the issue when the finding clears. The live series stay read-only until cutover (posture rule 1): this issue records the divergence, it does not edit anything._",
+        "",
+        f"<!-- drift-key: {marker_key(drift_key(f))} -->",
     ]
     return "\n".join(parts)
 
 
-def sync_issues(findings, pins, repo: str):
+def sync_issues(findings, pins, repo: str, marks=None):
+    """Open, update and close ``drift`` issues to match the findings. An
+    issue is matched by its marker (``marker_of``); one with no marker, or
+    with a marker no finding has, is matched by its title, so an issue
+    opened before the marker, or one whose finding changed kind, is kept. A
+    matched issue whose title changed (a switch renames the canonical
+    series) is retitled, not closed and opened again. Two issues for one
+    finding: the older (the lower number) is kept and the other closed as a
+    duplicate. An issue whose finding is gone is closed with
+    ``close_note``'s reason."""
     if shutil.which("gh") is None:
         raise DriftError("--issues needs the GitHub CLI (`gh`) on PATH")
-    wanted = {f.issue_title: f for f in findings if f.severity == "drift" and f.issue_title}
+    wanted = {}
+    for f in findings:
+        if f.severity == "drift" and f.issue_title:
+            wanted.setdefault(marker_key(drift_key(f)), f)
 
     gh(["label", "create", DRIFT_LABEL, "--repo", repo, "--force",
         "--color", "D93F0B",
         "--description", "Opened by tools/drift-check: a copy diverged from its canonical home"])
 
     existing = json.loads(gh(["issue", "list", "--repo", repo, "--label", DRIFT_LABEL, "--state", "open",
-                              "--limit", "500", "--json", "number,title"]))
-    by_title = {}
+                              "--limit", "500", "--json", "number,title,body"]))
+    existing.sort(key=lambda it: it["number"])  # oldest first: the older of two keeps the finding
+    by_key, by_title = {}, {}
     for it in existing:
-        by_title.setdefault(it["title"], it["number"])
+        key = marker_of(it.get("body"))
+        if key is not None:
+            by_key.setdefault(key, it)
+        if key is None or key not in wanted:
+            by_title.setdefault(it["title"], it)
 
-    opened, updated, closed = [], [], []
-    for title, f in wanted.items():
+    opened, updated, retitled, closed = [], [], [], []
+    matched, home = set(), {}
+    for key, f in wanted.items():
         body = issue_body(f, pins)
-        if title in by_title:
-            n = by_title[title]
-            gh(["issue", "edit", str(n), "--repo", repo, "--body-file", "-"], input_text=body)
-            updated.append(n)
+        it = by_key.get(key) or by_title.get(f.issue_title)
+        if it is not None and it["number"] not in matched:
+            matched.add(it["number"])
+            args = ["issue", "edit", str(it["number"]), "--repo", repo, "--body-file", "-"]
+            if it["title"] != f.issue_title:
+                args += ["--title", f.issue_title]
+                retitled.append(it["number"])
+            gh(args, input_text=body)
+            updated.append(it["number"])
+            where = f"#{it['number']}"
         else:
-            out = gh(["issue", "create", "--repo", repo, "--title", title, "--label", DRIFT_LABEL, "--body-file", "-"],
-                     input_text=body)
+            out = gh(["issue", "create", "--repo", repo, "--title", f.issue_title, "--label", DRIFT_LABEL,
+                      "--body-file", "-"], input_text=body)
             opened.append(out.strip())
+            where = out.strip()
+        home.setdefault(("key", key), where)
+        home.setdefault(("title", f.issue_title), where)
 
     url = run_url()
-    for title, n in by_title.items():
-        if title in wanted:
+    for it in existing:
+        if it["number"] in matched:
             continue
-        note = "Resolved: `tools/drift-check` no longer detects this divergence" + (f" ([run]({url}))" if url else "") + "."
-        gh(["issue", "close", str(n), "--repo", repo, "--comment", note])
-        closed.append(n)
+        key = marker_of(it.get("body"))
+        dup = home.get(("key", key)) if key in wanted else home.get(("title", it["title"]))
+        gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment", close_note(it, marks, url, dup)])
+        closed.append(it["number"])
 
     print(f"issues: {len(opened)} opened, {len(updated)} updated, {len(closed)} closed")
     for o in opened:
         print(f"  opened  {o}")
     for n in updated:
-        print(f"  updated #{n}")
+        print(f"  updated #{n}" + (" (retitled)" if n in retitled else ""))
     for n in closed:
         print(f"  closed  #{n}")
-    return {"opened": opened, "updated": updated, "closed": closed}
+    return {"opened": opened, "updated": updated, "retitled": retitled, "closed": closed}
 
 
 def default_repo():
@@ -1412,6 +1703,7 @@ def run(argv=None):
         # uses (promote's ``pool_text_assets``), since people edit it; any
         # other's are its record's. A pool lecture whose file is gone keeps
         # its record's.
+        unread = set(consumers) | set(marks)  # series whose copies are never compared
         uses, owned = {}, set()
         for key, entry in ledger_lectures.items():
             found = None
@@ -1421,7 +1713,7 @@ def run(argv=None):
             uses[key] = found if found is not None else list(entry.get("assets") or [])
         for key in sorted(ledger_lectures):
             if key in owned:
-                check_pool_lecture(key, ledger_lectures[key], uses[key], ledger_assets, findings)
+                check_pool_lecture(key, ledger_lectures[key], uses[key], ledger_assets, findings, unread)
             else:
                 check_lecture(key, ledger_lectures[key], manifest, consumers, findings, marks)
         for pool_rel in sorted(ledger_assets):
@@ -1429,7 +1721,7 @@ def run(argv=None):
             users = sorted(k for k in ledger_lectures if pool_rel in uses[k])
             if meta.get("canonical") == POOL:
                 guarded = [k for k in users if k not in owned]
-                check_pool_asset(pool_rel, meta, users, guarded, findings)
+                check_pool_asset(pool_rel, meta, users, guarded, findings, unread)
                 continue
             # As promote's ``users_series``: a user's canonical series, and
             # each recorded source whose copy is still at its recorded digest.
@@ -1464,7 +1756,11 @@ def run(argv=None):
         issues = None
         if args.print_issues:
             print()
-            drift = [f for f in findings if f.severity == "drift" and f.issue_title]
+            keyed = {}
+            for f in findings:
+                if f.severity == "drift" and f.issue_title:
+                    keyed.setdefault(drift_key(f), f)
+            drift = list(keyed.values())
             print(f"--issues would keep {len(drift)} issue(s) open:")
             for f in drift:
                 print()
@@ -1475,7 +1771,7 @@ def run(argv=None):
             if not repo:
                 raise DriftError("--issues: could not determine the repository; pass --repo owner/repo")
             print()
-            issues = sync_issues(findings, pins, repo)
+            issues = sync_issues(findings, pins, repo, marks)
 
         if args.json:
             report = {
