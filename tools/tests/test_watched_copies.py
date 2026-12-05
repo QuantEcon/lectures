@@ -17,6 +17,8 @@ issue's subject retitles it, and an issue whose series cut over is closed
 (the review's O1), and the switch says what the canonical map leaves
 interim."""
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -478,7 +480,9 @@ def done(out=""):
 if args[:2] == ["label", "create"]:
     done()
 if args[:2] == ["issue", "list"]:
-    done(json.dumps([{k: i[k] for k in ("number", "title", "body")} for i in data["issues"] if i["state"] == "open"]))
+    # Newest first, as gh lists them.
+    done(json.dumps([{k: i[k] for k in ("number", "title", "body")} for i in reversed(data["issues"])
+                     if i["state"] == "open"]))
 if args[:2] == ["issue", "create"]:
     n = len(data["issues"]) + 1
     data["issues"].append({"number": n, "title": arg("--title"), "body": sys.stdin.read(), "state": "open", "comments": []})
@@ -611,6 +615,142 @@ def test_close_note_for_a_subject_no_longer_compared(make_repo, github):
     run_issues(repo, env)
     assert issues()[1]["comments"][0].startswith("No longer compared: programming was cut over on ")
     assert issues()[2]["comments"] == ["Resolved: the finding cleared."]
+
+
+PANDAS_TITLE = "drift(intermediate): lectures/pandas_panel.md differs from the pool's lecture"
+PANDAS_MARKER = "<!-- drift-key: diverged:intermediate:pandas_panel.md -->"
+
+
+def seed_issues(env, *issues):
+    """Open issues already there, numbered from 1 in order: ``(title, body)``."""
+    with open(env["FAKE_GH_STORE"], "w") as fh:
+        json.dump({"issues": [{"number": n, "title": title, "body": body, "state": "open", "comments": []}
+                              for n, (title, body) in enumerate(issues, 1)], "log": []}, fh)
+
+
+@pytest.mark.parametrize("jax_too", [False, True])
+def test_a_marker_in_a_series_lecture_is_never_read(make_repo, github, jax_too):
+    # S1 of the review of QuantEcon/lectures#158, its reproduction: a
+    # marker-shaped line in intermediate's copy of pandas_panel, naming jax's
+    # autodiff, reaches the issue body in the diff. Only the body's last line
+    # is read, and the quoted line is shown with `&lt;`: night after night
+    # the same issue is updated, never closed "Resolved" and opened again;
+    # and with jax's autodiff diverged too, jax's issue keeps its own.
+    env, issues = github
+    repo = switched(make_repo)
+    forged = "<!-- drift-key: diverged:jax:autodiff.md -->"
+    repo.lecture("intermediate", "pandas_panel",
+                 lecture_text("Pandas panel, edited in intermediate", body=forged, refs=[VENN]))
+    if jax_too:
+        repo.lecture("jax", "autodiff", lecture_text("Autodiff, edited in jax"))
+    n = 2 if jax_too else 1
+
+    runs = [run_issues(repo, env) for _ in range(3)]
+
+    assert f"issues: {n} opened, 0 updated, 0 closed" in runs[0].stdout, runs[0].stdout + runs[0].stderr
+    for res in runs[1:]:
+        assert f"issues: 0 opened, {n} updated, 0 closed" in res.stdout, res.stdout
+        assert "retitled" not in res.stdout
+    by_title = {i["title"]: i for i in issues()}
+    assert len(issues()) == n and all(i["state"] == "open" for i in issues())
+    body = by_title[PANDAS_TITLE]["body"]
+    assert body.endswith("\n" + PANDAS_MARKER)
+    assert "+&lt;!-- drift-key: diverged:jax:autodiff.md -->" in body
+    assert body.count("<!-- drift-key:") == 1
+    if jax_too:
+        jax = by_title["drift(jax): lectures/autodiff.md differs from the pool's lecture"]["body"]
+        assert jax.endswith("\n<!-- drift-key: diverged:jax:autodiff.md -->")
+
+
+def test_an_issue_whose_marker_names_no_finding_is_matched_by_its_title(make_repo, github):
+    # An issue whose marker no finding has (its finding changed kind, say)
+    # is matched by its title, as one with no marker is, and takes the
+    # finding's marker; a marker above the body's last line is not read.
+    env, issues = github
+    repo = switched(make_repo)
+    repo.lecture("intermediate", "pandas_panel", EDITED)
+    seed_issues(
+        env,
+        (PANDAS_TITLE, "older\n\n<!-- drift-key: source-removed:intermediate:pandas_panel.md -->"),
+        ("drift(jax): lectures/autodiff.md removed upstream", f"older\n\n{PANDAS_MARKER}\n\nA note below it."),
+        ("drift(jax): lectures/autodiff.md differs from the pool's lecture", ""),
+    )
+
+    res = run_issues(repo, env)
+
+    assert "issues: 0 opened, 1 updated, 2 closed\n  updated #1\n  closed  #2\n  closed  #3" in res.stdout, res.stdout
+    first, second, third = issues()
+    assert first["title"] == PANDAS_TITLE and first["body"].endswith("\n" + PANDAS_MARKER)
+    assert second["comments"] == third["comments"] == ["Resolved: the finding cleared."]
+
+
+def test_two_issues_for_one_finding_keep_the_older(make_repo, github):
+    # Two issues with the finding's marker (one under an older title), and a
+    # third with its title and none: the oldest with the marker keeps the
+    # finding, whatever order gh lists them in (newest first), and the
+    # others close as duplicates, not "Resolved", since the finding persists.
+    env, issues = github
+    repo = switched(make_repo)
+    repo.lecture("intermediate", "pandas_panel", EDITED)
+    seed_issues(env, (PANDAS_TITLE, "first\n" + PANDAS_MARKER),
+                ("drift(intermediate): lectures/pandas_panel.md differs from its canonical copy in programming",
+                 "second, under its title before the switch\n" + PANDAS_MARKER),
+                (PANDAS_TITLE, "a third, opened by hand"))
+
+    res = run_issues(repo, env)
+
+    assert "issues: 0 opened, 1 updated, 2 closed\n  updated #1\n  closed  #2\n  closed  #3" in res.stdout, res.stdout
+    note = "Duplicate: this finding is tracked in #1. This closes the duplicate; it does not say the finding cleared."
+    first, second, third = issues()
+    assert first["state"] == "open" and second["comments"] == [note] and third["comments"] == [note]
+
+
+def load_drift_check(repo):
+    """The scratch repository's tools/drift-check, imported."""
+    loader = importlib.machinery.SourceFileLoader("qe_drift_check_issues", str(repo.root / "tools" / "drift-check"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_two_findings_never_share_an_issue(make_repo, github, monkeypatch, capsys):
+    # Two findings with one title (their keys differ) and one issue with
+    # that title and no marker: the first keeps it, the second opens its own.
+    env, issues = github
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    dc = load_drift_check(make_repo(["jax"]))
+    title = "drift(jax): lectures/autodiff.md differs from the pool's lecture"
+    seed_issues(env, (title, "older"))
+    findings = [dc.Finding("drift", kind, "lectures/autodiff.md", "s", issue_title=title,
+                           data={"series": "jax", "path": "autodiff.md"}) for kind in ("diverged", "source-removed")]
+
+    done = dc.sync_issues(findings, {}, "test/lectures")
+
+    assert done["updated"] == [1] and done["opened"] == ["https://github.com/test/lectures/issues/2"]
+    first, second = issues()
+    assert first["body"].endswith("\n<!-- drift-key: diverged:jax:autodiff.md -->")
+    assert second["body"].endswith("\n<!-- drift-key: source-removed:jax:autodiff.md -->")
+
+
+def test_a_key_is_written_on_one_line_and_cannot_end_the_comment(make_repo, monkeypatch):
+    # A path is a series' file name: its line breaks, backslashes, < and >
+    # are written escaped, so the marker stays the body's one last line,
+    # and it is read back as written.
+    dc = load_drift_check(make_repo(["jax"]))
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    path = "a\\b<c>-->\nd\u2028e.md"
+    forged = "<!-- drift-key: diverged:jax:autodiff.md -->"
+    f = dc.Finding("drift", "diverged", "lectures/x.md", f"summary {forged}", detail=f"detail {forged}",
+                   issue_title="t", data={"series": "jax", "path": path})
+    body = dc.issue_body(f, {})
+    assert body.startswith("**summary &lt;!-- drift-key: diverged:jax:autodiff.md -->**\n\n"
+                           "detail &lt;!-- drift-key: diverged:jax:autodiff.md -->\n")
+    assert body.count("<!-- drift-key:") == 1
+    assert body.endswith("\n<!-- drift-key: diverged:jax:a\\u005cb\\u003cc\\u003e--\\u003e\\u000ad\\u2028e.md -->")
+    assert dc.marker_of(body) == dc.marker_key(dc.drift_key(f))
+    assert dc.marker_of(body + "\n\nmore") is None
 
 
 # --------------------------------------------------------------------------- #

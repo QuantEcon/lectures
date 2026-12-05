@@ -1390,12 +1390,23 @@ def run_url():
     return None
 
 
-# An issue's identity: a marker in its body, ``<!-- drift-key: KIND:SERIES:PATH
-# -->`` (the finding's kind, the series whose copy it is about, and the path),
-# which a title does not give: titles name the canonical series, and a switch
-# changes it (QuantEcon/project-monorepo#104, C2-6 and C2-9).
-DRIFT_KEY_RE = re.compile(r"<!-- drift-key: (.+?) -->")
+# An issue's identity: a marker, ``<!-- drift-key: KIND:SERIES:PATH -->`` (the
+# finding's kind, the series whose copy it is about, and the path), which a
+# title does not give: titles name the canonical series, and a switch changes
+# it (QuantEcon/project-monorepo#104, C2-6 and C2-9). The marker is the body's
+# last line, where ``issue_body`` always writes it, and that line alone is
+# read: the lines above it show what a series' copy holds (its diff, its
+# paths), so a marker-shaped line there never passes for one. The key is
+# written with its backslashes, its line and control characters, and its <
+# and > escaped (``marker_key``), so it stays on that line and cannot end the
+# comment; a marker is compared in that form. Marker-shaped text in what a
+# body quotes is shown with its ``<`` as ``&lt;`` (``quoted``).
+DRIFT_KEY_LINE = re.compile(r"<!-- drift-key: ([^<>\r\n]+) -->")
+QUOTED_MARKER_RE = re.compile(r"<(?=!-- drift-key:)")
 TITLE_SERIES_RE = re.compile(r"^drift\(([^)]*)\)")
+# The characters a key shows escaped: str.splitlines breaks a line at each of
+# the control ones, and < and > could open or end a comment.
+MARKER_ESCAPED = frozenset("\\<>\x7f\x85\u2028\u2029") | frozenset(chr(c) for c in range(0x20))
 
 
 def drift_key(f: Finding) -> str:
@@ -1403,21 +1414,46 @@ def drift_key(f: Finding) -> str:
     return f"{f.kind}:{f.data.get('series') or ''}:{f.data.get('path') or f.subject}"
 
 
-def close_note(issue: dict, marks: dict, url) -> str:
+def marker_key(key: str) -> str:
+    """A key as the marker writes it, and as a read marker is compared."""
+    return "".join(f"\\u{ord(ch):04x}" if ch in MARKER_ESCAPED else ch for ch in key)
+
+
+def marker_of(body):
+    """The key in an issue body's marker, as written, or None: the marker is
+    the body's last line, and no other line is read."""
+    lines = str(body or "").rstrip().splitlines()
+    found = DRIFT_KEY_LINE.fullmatch(lines[-1].strip()) if lines else None
+    return found.group(1) if found else None
+
+
+def quoted(text: str) -> str:
+    """Text a body shows from a series or a finding, with marker-shaped text
+    neutralised: its ``<`` as ``&lt;``, so it is never a marker nor an HTML
+    comment that hides what follows."""
+    return QUOTED_MARKER_RE.sub("&lt;", text)
+
+
+def close_note(issue: dict, marks: dict, url, home=None) -> str:
     """Why an open issue whose finding is gone is closed: its subject is
     still compared and clean ("Resolved: the finding cleared"), or its
     series has cut over, so its copies are no longer compared ("No longer
     compared: …"). An issue opened before the marker (none is open today)
-    is read by its title, ``drift(SERIES): …``."""
-    found = DRIFT_KEY_RE.search(issue.get("body") or "")
-    if found:
-        kind, series = (found.group(1).split(":", 2) + ["", ""])[:2]
+    is read by its title, ``drift(SERIES): …``. ``home``, given for an issue
+    whose finding persists in another issue (two issues with one key, or
+    one title), names that issue: a duplicate, not resolved."""
+    run = f" ([run]({url}))" if url else ""
+    if home:
+        return (f"Duplicate: this finding is tracked in {home}{run}. This closes the duplicate; it does not say the "
+                "finding cleared.")
+    found = marker_of(issue.get("body"))
+    if found is not None:
+        kind, series = (found.split(":", 2) + ["", ""])[:2]
     else:
         title = issue.get("title") or ""
         named = TITLE_SERIES_RE.match(title)
         series = named.group(1) if named else ""
         kind = "cutover-pin" if title.endswith("pin moved after its cutover") else ""
-    run = f" ([run]({url}))" if url else ""
     mark = (marks or {}).get(series)
     if mark and kind != "cutover-pin":
         return (
@@ -1429,15 +1465,15 @@ def close_note(issue: dict, marks: dict, url) -> str:
 
 
 def issue_body(f: Finding, pins: dict) -> str:
-    parts = [f"**{f.summary}**", ""]
+    parts = [f"**{quoted(f.summary)}**", ""]
     if f.detail:
-        parts += [f.detail, ""]
+        parts += [quoted(f.detail), ""]
     if f.diff:
         lines = f.diff.splitlines(keepends=True)
         capped = "".join(lines[:DIFF_LINE_CAP])
         if len(lines) > DIFF_LINE_CAP:
             capped += f"… ({len(lines) - DIFF_LINE_CAP} more lines; run `tools/drift-check` locally for the full diff)\n"
-        parts += ["```diff", capped.rstrip("\n"), "```", ""]
+        parts += ["```diff", quoted(capped.rstrip("\n")), "```", ""]
     pin_lines = []
     for s in sorted({f.data.get("series"), f.data.get("canonical")} - {None}):
         sha = (pins.get(s) or {}).get("sha") or ""
@@ -1452,24 +1488,27 @@ def issue_body(f: Finding, pins: dict) -> str:
         "",
         "_Opened by `tools/drift-check` after the daily sync; it updates this body while the finding persists and closes the issue when the finding clears. The live series stay read-only until cutover (posture rule 1): this issue records the divergence, it does not edit anything._",
         "",
-        f"<!-- drift-key: {drift_key(f)} -->",
+        f"<!-- drift-key: {marker_key(drift_key(f))} -->",
     ]
     return "\n".join(parts)
 
 
 def sync_issues(findings, pins, repo: str, marks=None):
     """Open, update and close ``drift`` issues to match the findings. An
-    issue is matched by the marker in its body (``drift_key``), or, for one
-    opened before the marker, by its title; a matched issue whose title
-    changed (a switch renames the canonical series) is retitled, not closed
-    and opened again. An issue whose finding is gone is closed with
+    issue is matched by its marker (``marker_of``); one with no marker, or
+    with a marker no finding has, is matched by its title, so an issue
+    opened before the marker, or one whose finding changed kind, is kept. A
+    matched issue whose title changed (a switch renames the canonical
+    series) is retitled, not closed and opened again. Two issues for one
+    finding: the older (the lower number) is kept and the other closed as a
+    duplicate. An issue whose finding is gone is closed with
     ``close_note``'s reason."""
     if shutil.which("gh") is None:
         raise DriftError("--issues needs the GitHub CLI (`gh`) on PATH")
     wanted = {}
     for f in findings:
         if f.severity == "drift" and f.issue_title:
-            wanted.setdefault(drift_key(f), f)
+            wanted.setdefault(marker_key(drift_key(f)), f)
 
     gh(["label", "create", DRIFT_LABEL, "--repo", repo, "--force",
         "--color", "D93F0B",
@@ -1477,16 +1516,17 @@ def sync_issues(findings, pins, repo: str, marks=None):
 
     existing = json.loads(gh(["issue", "list", "--repo", repo, "--label", DRIFT_LABEL, "--state", "open",
                               "--limit", "500", "--json", "number,title,body"]))
+    existing.sort(key=lambda it: it["number"])  # oldest first: the older of two keeps the finding
     by_key, by_title = {}, {}
     for it in existing:
-        found = DRIFT_KEY_RE.search(it.get("body") or "")
-        if found:
-            by_key.setdefault(found.group(1), it)
-        else:
+        key = marker_of(it.get("body"))
+        if key is not None:
+            by_key.setdefault(key, it)
+        if key is None or key not in wanted:
             by_title.setdefault(it["title"], it)
 
     opened, updated, retitled, closed = [], [], [], []
-    matched = set()
+    matched, home = set(), {}
     for key, f in wanted.items():
         body = issue_body(f, pins)
         it = by_key.get(key) or by_title.get(f.issue_title)
@@ -1498,16 +1538,22 @@ def sync_issues(findings, pins, repo: str, marks=None):
                 retitled.append(it["number"])
             gh(args, input_text=body)
             updated.append(it["number"])
+            where = f"#{it['number']}"
         else:
             out = gh(["issue", "create", "--repo", repo, "--title", f.issue_title, "--label", DRIFT_LABEL,
                       "--body-file", "-"], input_text=body)
             opened.append(out.strip())
+            where = out.strip()
+        home.setdefault(("key", key), where)
+        home.setdefault(("title", f.issue_title), where)
 
     url = run_url()
     for it in existing:
         if it["number"] in matched:
             continue
-        gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment", close_note(it, marks, url)])
+        key = marker_of(it.get("body"))
+        dup = home.get(("key", key)) if key in wanted else home.get(("title", it["title"]))
+        gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment", close_note(it, marks, url, dup)])
         closed.append(it["number"])
 
     print(f"issues: {len(opened)} opened, {len(updated)} updated, {len(closed)} closed")
