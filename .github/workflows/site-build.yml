@@ -288,13 +288,19 @@ on:
   schedule:
     - cron: '17 5 * * 1,4'
   # publish.yml builds the site it publishes with this workflow, named in
-  # `sites` (QuantEcon/project-monorepo#78).
+  # `sites` (QuantEcon/project-monorepo#78), and so does shadow.yml the site
+  # it shadows (QuantEcon/project-monorepo#80), with `purpose: shadow`.
   workflow_call:
     inputs:
       sites:
         description: The sites to build, by folder under sites/, separated by spaces
         type: string
         required: true
+      purpose:
+        description: What the build is for, which names its concurrency group (publish, or shadow for shadow.yml)
+        type: string
+        required: false
+        default: publish
 
 permissions:
   contents: read
@@ -307,11 +313,16 @@ permissions:
 # pushes to main, the first builds, the second is cancelled while it waits,
 # and the third builds when the first has finished. The third takes in the
 # second's change, since a push is compared with the last build that
-# succeeded, not with the commit before it. A call from publish.yml has a
-# group of its own, named for its sites, so it neither waits on nor
-# displaces a push's build of main.
+# succeeded, not with the commit before it. A call has a group of its own,
+# named for its purpose and its sites, so it neither waits on nor displaces a
+# push's build of main: publish.yml's call takes the default, `publish`
+# (site-build-refs/heads/main-publish-dp, as before the input existed), and
+# shadow.yml's `shadow`, so a shadow never cancels a publish of the same site
+# waiting for its group (QuantEcon/project-monorepo#80). A push, a pull
+# request, the schedule and a manual run have no inputs, so their groups are
+# unchanged.
 concurrency:
-  group: site-build-${{ github.ref }}${{ inputs.sites && format('-publish-{0}', inputs.sites) || '' }}
+  group: site-build-${{ github.ref }}${{ inputs.sites && format('-{0}-{1}', inputs.purpose, inputs.sites) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -364,11 +375,11 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "${sha:-none can be read}"
 
-      # A call from publish.yml builds the sites it names, whatever changed
-      # (its event is the caller's). Otherwise a pull request is compared with
-      # its base, a push with the build found above. The schedule and a
-      # manual run take every site, and so does a base that cannot be found or
-      # fetched. The diff is of two trees, so only
+      # A call (publish.yml's or shadow.yml's) builds the sites it names,
+      # whatever changed (its event is the caller's). Otherwise a pull
+      # request is compared with its base, a push with the build found
+      # above. The schedule and a manual run take every site, and so does a
+      # base that cannot be found or fetched. The diff is of two trees, so only
       # the base is fetched, with no history. --no-renames lists a renamed
       # file's old path as well as its new one, and -z keeps a name git
       # would otherwise quote. A change to the rule itself (the tool or this
@@ -380,6 +391,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           LAST_GOOD: ${{ steps.last.outputs.sha }}
           CALLED_SITES: ${{ inputs.sites }}
+          PURPOSE: ${{ inputs.purpose }}
         run: |
           read -ra all <<< "$SITES"
           keys="${all[*]}"
@@ -390,7 +402,7 @@ jobs:
           fi
           case "$EVENT" in
             workflow_call)
-              why="the sites publish.yml names" ;;
+              why="the sites the caller names (purpose: ${PURPOSE:-publish})" ;;
             pull_request)
               base=$PR_BASE
               why="every site: the pull request has no base" ;;
