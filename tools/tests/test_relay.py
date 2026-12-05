@@ -8,8 +8,11 @@ ledger by hand, to reach a guard promote never lets happen."""
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import shutil
+import tarfile
 import pytest
 import yaml
 
@@ -18,10 +21,10 @@ from conftest import GIT_ID, TOOLS_DIR, git, lecture_text
 SERIES = ("intro", "programming", "intermediate", "dp", "jax")
 CONFIG = (
     "title: A series\n"
+    "bibtex_bibfiles:\n"
+    "  - _static/quant-econ.bib\n"
     "sphinx:\n"
     "  config:\n"
-    "    bibtex_bibfiles:\n"
-    "      - _static/quant-econ.bib\n"
     "    intersphinx_mapping:\n"
     "      intro:\n"
     "        - https://intro.quantecon.org/\n"
@@ -248,6 +251,7 @@ def test_two_spellings_of_one_path_follow_the_series_copy(make_repo):
     res, report = diff(repo, "intro")
 
     assert res.returncode == 0, res.stdout
+    assert report["guided"] == ["growth"] and "Guided: the series' own copy chose the spellings in growth" in res.stdout
     RELAY = load_relay()
     pool = repo.pool("growth.md").read_text(encoding="utf-8")
     series = (repo.root / "mirror" / "intro" / "lectures" / "growth.md").read_text(encoding="utf-8")
@@ -741,6 +745,9 @@ def test_base_at_reads_the_series_at_the_commit_a_delivery_was_made_from(make_re
     assert res.returncode == 1, res.stdout
     assert classes(report) == [("asset", "lectures/_static/quant-econ.bib")]
     assert report["base_commit"] == delivered and f"the base read at {delivered[:7]}" in res.stdout
+    # --delivered reads the base the same way, so the stray edit is a bypass.
+    res, report = diff(repo, "intro", "--against", str(series), "--delivered", delivered)
+    assert res.returncode == 1 and classes(report) == [("asset", "lectures/_static/quant-econ.bib")]
     out = repo.root / "out"
     assert relay(repo, "transform", "intro", "--out", str(out), "--base", str(series), "--base-at", "HEAD~1").returncode == 0
     assert (out / "lectures" / "_static" / "quant-econ.bib").read_text(encoding="utf-8") == own
@@ -757,3 +764,374 @@ def test_the_patterns_are_the_other_tools(make_repo):
     for tool, name in (("bib-merge", "CITE_RE"), ("drift-check", "SITE_ADDITION_RE")):
         text = (TOOLS_DIR / tool).read_text(encoding="utf-8")
         assert f'{name} = re.compile(r"{getattr(RELAY, name).pattern}")' in text
+
+
+# --------------------------------------------------------------------------- #
+# After a delivery: nothing is excused (the code review's SF1)                #
+# --------------------------------------------------------------------------- #
+def delivered_checkout(repo, key):
+    """The series' checkout as a delivery leaves it: its tree at the pin,
+    committed (the commit the delivery is made from), then the relay's tree
+    overlaid and committed (the delivery). Returns (checkout, made from)."""
+    series = repo.root / f"{key}-main"
+    shutil.copytree(repo.root / "mirror" / key, series)
+    (series / ".pin").unlink(missing_ok=True)
+    git(series, "init", "-q", "-b", "main")
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "-m", "the series at its cutover")
+    made_from = git(series, "rev-parse", "HEAD").strip()
+    for rel, data in tree(transformed(repo, key, "--base", str(series))).items():
+        (series / "lectures" / rel).parent.mkdir(parents=True, exist_ok=True)
+        (series / "lectures" / rel).write_bytes(data)
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "a delivery")
+    return series, made_from
+
+
+def consumer_repo(make_repo):
+    repo = relay_repo(make_repo)
+    repo.lecture("intermediate", "kalman", lecture_text("Kalman", "![k](/_static/lecture_specific/kalman/k.png)"))
+    repo.lecture("intermediate", "lqcontrol", lecture_text("LQ", "See {doc}`kalman`.\n\nNew text."))
+    repo.mirror_file("intermediate", "_static/lecture_specific/kalman/k.png", FIG2)
+    repo.lecture("dp", "kalman", lecture_text("Kalman", "![k](/_static/lecture_specific/kalman/k.png)"))
+    repo.mirror_file("dp", "_static/lecture_specific/kalman/k.png", FIG)
+    repo.lecture("dp", "lqcontrol", lecture_text("LQ", "See {doc}`intermediate:kalman`.\n\nOld text."))
+    site(repo, "intermediate", ["kalman", "lqcontrol"])
+    site(repo, "dp", ["kalman", "lqcontrol"], local_links=True)
+    promoted(repo, "intermediate", "dp")
+    return repo
+
+
+def test_after_a_delivery_a_consumer_s_bypass_commit_fails(make_repo):
+    """The review's first case: a commit to a consumer's lecture or file that
+    did not come through the relay reads as lag against the frozen series,
+    but after a delivery of the tree it is never excused."""
+    repo = consumer_repo(make_repo)
+    series, made_from = delivered_checkout(repo, "dp")
+    res, report = diff(repo, "dp", "--against", str(series), "--delivered", made_from, "--strict")
+    assert res.returncode == 0 and report["differences"] == [], res.stdout
+
+    with open(series / "lectures" / "lqcontrol.md", "a", encoding="utf-8") as fh:
+        fh.write("\nA line no delivery wrote.\n")
+    (series / "lectures" / "_static" / "lecture_specific" / "kalman" / "k.png").write_bytes(b"junk")
+    git(series, *GIT_ID, "commit", "-q", "-am", "a bypass")
+
+    # Read as a preview against a checkout, the old excuses hold.
+    res, report = diff(repo, "dp", "--against", str(series), "--base", str(series))
+    assert res.returncode == 0
+    assert {c for c, _ in classes(report)} == {"lag"}
+    # After the delivery they don't.
+    res, report = diff(repo, "dp", "--against", str(series), "--delivered", made_from)
+    assert res.returncode == 1, res.stdout
+    assert classes(report) == [("bypassed", "lectures/_static/lecture_specific/kalman/k.png"),
+                               ("bypassed", "lectures/lqcontrol.md")]
+    assert "which would otherwise read as lag" in res.stdout
+    assert report["delivered"] == made_from and report["base_commit"] == made_from
+
+
+def test_after_a_delivery_a_listed_copy_s_bypass_commit_fails(make_repo):
+    """The review's second case: intermediate's copy of programming's
+    pandas_panel, edited after a delivery, is not copy-lag."""
+    repo = relay_repo(make_repo)
+    text = lecture_text("Pandas panel")
+    for key in ("programming", "intermediate"):
+        repo.lecture(key, "pandas_panel", text)
+    site(repo, "programming", ["pandas_panel"])
+    site(repo, "intermediate", ["pandas_panel"])
+    promoted(repo, "programming", "intermediate")
+    series, made_from = delivered_checkout(repo, "intermediate")
+    (series / "lectures" / "pandas_panel.md").write_text(text + "\nA bypass.\n", encoding="utf-8")
+    git(series, *GIT_ID, "commit", "-q", "-am", "a bypass")
+
+    res, report = diff(repo, "intermediate", "--against", str(series), "--base", str(series))
+    assert res.returncode == 0 and classes(report) == [("copy-lag", "lectures/pandas_panel.md")]
+    res, report = diff(repo, "intermediate", "--against", str(series), "--delivered", made_from)
+    assert res.returncode == 1 and classes(report) == [("bypassed", "lectures/pandas_panel.md")]
+
+
+def test_delivered_needs_against_and_takes_no_base(make_repo):
+    repo = consumer_repo(make_repo)
+    series, made_from = delivered_checkout(repo, "dp")
+    res = relay(repo, "diff", "dp", "--delivered", made_from)
+    assert res.returncode == 2 and "--delivered checks a series' checkout after a delivery" in res.stderr
+    res = relay(repo, "diff", "dp", "--against", str(series), "--base", str(series), "--delivered", made_from)
+    assert res.returncode == 2 and "takes no --base or --base-at" in res.stderr
+
+
+# --------------------------------------------------------------------------- #
+# The input side (SF2)                                                        #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("to", ["/tmp/outside.png", "../outside.png", "_static/a/../../../outside.png"])
+def test_a_ledger_path_outside_the_pool_stops_the_run(make_repo, to):
+    repo = relay_repo(make_repo)
+    site(repo, "intro", ["a"])
+    hand_pool(repo, "intro", {"a": (f"![x]({to})\n", [{"from": "/_static/lecture_specific/a/f.png", "to": to}])}, {})
+
+    res = relay(repo, "transform", "intro", "--out", str(repo.root / "o"))
+
+    assert res.returncode == 2
+    assert "is not a relative path inside its folder" in res.stderr
+
+
+def test_a_ledger_path_outside_the_pool_stops_the_run_at_a_commit(make_repo):
+    repo = relay_repo(make_repo)
+    site(repo, "intro", ["a"])
+    hand_pool(repo, "intro", {"a": ("![x](/tmp/outside.png)\n",
+                                    [{"from": "/_static/lecture_specific/a/f.png", "to": "/tmp/outside.png"}])}, {})
+    commit_all(repo)
+
+    res = relay(repo, "transform", "intro", "--out", str(repo.root / "o"), "--at", "HEAD")
+
+    assert res.returncode == 2 and "is not a relative path inside its folder" in res.stderr
+
+
+def commit_all(repo):
+    (repo.root / ".gitignore").write_text("mirror/\n", encoding="utf-8")
+    git(repo.root, "init", "-q", "-b", "main")
+    git(repo.root, "add", "-A")
+    git(repo.root, *GIT_ID, "commit", "-q", "-m", "the pool")
+
+
+def linked_repo(make_repo):
+    repo = relay_repo(make_repo)
+    repo.lecture("intro", "lec", lecture_text("L", "![a](/_static/lecture_specific/lec/fig.png)"))
+    repo.mirror_file("intro", "_static/lecture_specific/lec/fig.png", FIG)
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    outside = repo.root.parent / f"{repo.root.name}-outside.png"
+    outside.write_bytes(b"not the repository's")
+    return repo, outside
+
+
+@pytest.mark.parametrize("where", ["a pool file", "a pool lecture", "a site file"])
+def test_a_link_in_the_working_tree_stops_the_run(make_repo, where):
+    repo, outside = linked_repo(make_repo)
+    path = {"a pool file": repo.pool("_static/lec/fig.png"), "a pool lecture": repo.pool("lec.md"),
+            "a site file": repo.root / "sites" / "intro" / "_static" / "qe-logo.png"}[where]
+    if where == "a pool lecture":
+        outside.write_bytes(path.read_bytes())
+    path.unlink()
+    os.symlink(outside, path)
+
+    res = relay(repo, "transform", "intro", "--out", str(repo.root / "o"))
+
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert "is a link, or is reached through one" in res.stderr
+
+
+def test_at_refuses_an_archive_that_holds_a_link(make_repo):
+    repo, _ = linked_repo(make_repo)
+    fig = repo.pool("_static/lec/fig.png")
+    fig.unlink()
+    os.symlink("other.png", fig)
+    repo.pool("_static/lec/other.png").write_bytes(FIG)
+    commit_all(repo)
+
+    res = relay(repo, "transform", "intro", "--out", str(repo.root / "o"), "--at", "HEAD")
+
+    assert res.returncode == 2
+    assert "the archive of HEAD holds 'lectures/_static/lec/fig.png'" in res.stderr
+
+
+def test_extraction_refuses_a_link_out_whatever_the_member_check_lets_through(tmp_path):
+    RELAY = load_relay()
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as tar:
+        link = tarfile.TarInfo("lectures/out")
+        link.type, link.linkname = tarfile.SYMTYPE, "../../../outside"
+        tar.addfile(link)
+    for check in (RELAY.refuse_members, lambda tar, what: RELAY.extract_members(tar, tmp_path / "x", what)):
+        data.seek(0)
+        with tarfile.open(fileobj=data) as tar, pytest.raises(RELAY.RelayError, match="a test"):
+            check(tar, "a test")
+    assert not (tmp_path / "x" / "lectures" / "out").exists()
+
+
+# --------------------------------------------------------------------------- #
+# The bibliography's path (SF3)                                               #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("config, path", [
+    ("title: T\nbibtex_bibfiles:\n  - _static/refs.bib\n", "_static/refs.bib"),
+    ("title: T\nsphinx:\n  config:\n    bibtex_bibfiles:\n      - _static/other.bib\n", "_static/other.bib"),
+    ("title: T\nbibtex_bibfiles: _static/one.bib\nsphinx:\n  config:\n    bibtex_bibfiles: [_static/two.bib]\n",
+     "_static/one.bib"),
+    ("title: T\n", "_static/quant-econ.bib"),
+])
+def test_the_bibliography_is_the_file_the_configuration_names(make_repo, config, path):
+    """Jupyter Book 1's top-level bibtex_bibfiles, as every series sets it,
+    then the key passed to Sphinx, then the default."""
+    repo = relay_repo(make_repo)
+    own = "@book{alpha,\n  title={Series alpha}\n}\n"
+    repo.mirror_file("intro", path, own)
+    repo.lecture("intro", "lec", lecture_text("L", "See {cite}`alpha` and {cite}`beta`."))
+    site(repo, "intro", ["lec"], config=config)
+    promoted(repo, "intro")
+    pool_bib(repo, "alpha", "beta")
+
+    out = tree(transformed(repo, "intro"))
+
+    assert out[path].decode("utf-8").startswith(own) and "@article{beta," in out[path].decode("utf-8")
+    assert [rel for rel in out if rel.endswith(".bib")] == [path]
+    res, report = diff(repo, "intro")
+    assert res.returncode == 0 and classes(report) == [("bib-append", f"lectures/{path}")]
+
+
+# --------------------------------------------------------------------------- #
+# The review's other unpinned guards (SF4) and nits                           #
+# --------------------------------------------------------------------------- #
+def test_the_contents_are_a_site_addition_only_when_otherwise_the_series(make_repo):
+    repo = relay_repo(make_repo)
+    for slug in ("mccall_model", "mccall_risk", "odu"):
+        repo.lecture("intermediate", slug, lecture_text(slug))
+    repo.lecture("dp", "mccall_model", lecture_text("mccall_model"))
+    repo.lecture("dp", "odu", lecture_text("odu"))
+    site(repo, "intermediate", ["mccall_model", "mccall_risk", "odu"])
+    site(repo, "dp", ["mccall_model", "odu"], added=["mccall_risk"], local_links=True)
+    promoted(repo, "intermediate", "dp")
+    toc = repo.root / "sites" / "dp" / "_toc.yml"
+    toc.write_text(toc.read_text(encoding="utf-8").replace("  - file: odu\n", ""), encoding="utf-8")
+
+    res, report = diff(repo, "dp")
+
+    assert res.returncode == 1
+    assert ("toc", "lectures/_toc.yml") in classes(report)
+
+
+def test_against_a_checkout_the_pool_lagging_is_content(make_repo):
+    """pool-lag is a fact about the mirror and its pin; against a checkout it
+    excuses nothing."""
+    repo = relay_repo(make_repo)
+    repo.lecture("intro", "lec", lecture_text("L", "Text."))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    repo.move_pin("intro")
+    repo.lecture("intro", "lec", lecture_text("L", "Newer text."))
+    series = repo.root / "series"
+    shutil.copytree(repo.root / "mirror" / "intro", series)
+
+    res, report = diff(repo, "intro", "--against", str(series), "--base", str(series))
+
+    assert res.returncode == 1 and classes(report) == [("content", "lectures/lec.md")]
+
+
+def test_a_lecture_written_in_the_pool_is_the_series_own(make_repo):
+    repo = relay_repo(make_repo)
+    site(repo, "intro", ["a"])
+    repo.lecture("intro", "a", lecture_text("A", "Old."))
+    hand_pool(repo, "intro", {"a": (lecture_text("A", "New."), [])}, {})
+    ledger = repo.ledger()
+    ledger["lectures/a.md"] = {"canonical": "pool", "added_at": {"date": "2027-01-20"}, "sources": [], "assets": [],
+                               "rewrites": []}
+    repo.ledger_path.write_text(yaml.safe_dump(ledger), encoding="utf-8")
+
+    res, report = diff(repo, "intro")
+
+    assert res.returncode == 1 and classes(report) == [("content", "lectures/a.md")]
+
+
+def test_diff_with_a_base_still_checks_the_mirror_it_compares_with(make_repo):
+    repo = relay_repo(make_repo)
+    repo.lecture("intro", "lec", lecture_text("L"))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    base = repo.root / "base"
+    shutil.copytree(repo.root / "mirror" / "intro", base)
+    repo.move_pin("intro", mirror=False)
+
+    res, _ = diff(repo, "intro", "--base", str(base))
+
+    assert res.returncode == 2 and "mirror/intro is at" in res.stderr
+
+
+def test_appended_entries_explain_only_a_file_that_starts_as_the_base(make_repo):
+    """bib-append holds where the series' file is its base with entries after
+    it; a series file that is something else is unexplained."""
+    repo = relay_repo(make_repo)
+    own = "@book{alpha,\n  title={Series alpha}\n}\n"
+    repo.bib("intro", own)
+    repo.lecture("intro", "lec", lecture_text("L", "See {cite}`alpha` and {cite}`beta`."))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    pool_bib(repo, "alpha", "beta")
+    series = repo.root / "series"
+    shutil.copytree(repo.root / "mirror" / "intro", series)
+    git(series, "init", "-q", "-b", "main")
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "-m", "the base")
+    (series / "lectures" / "_static" / "quant-econ.bib").write_text("@book{alpha,\n  title={Changed}\n}\n",
+                                                                     encoding="utf-8")
+    git(series, *GIT_ID, "commit", "-q", "-am", "changed")
+
+    res, report = diff(repo, "intro", "--against", str(series), "--base", str(series), "--base-at", "HEAD~1")
+
+    assert res.returncode == 1 and classes(report) == [("asset", "lectures/_static/quant-econ.bib")]
+
+
+def test_a_crash_is_an_error_not_a_difference(make_repo):
+    repo = relay_repo(make_repo)
+    repo.lecture("intro", "lec", lecture_text("L"))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    (repo.root / "sites" / "intro" / "_config.yml").write_text("title: [unclosed\n", encoding="utf-8")
+
+    res, _ = diff(repo, "intro")
+
+    assert res.returncode == 2 and "relay diff intro: error:" in res.stderr
+
+
+def test_a_dot_slash_is_an_asset_path_s_spelling(make_repo):
+    repo = relay_repo(make_repo)
+    site(repo, "intro", ["a"])
+    repo.lecture("intro", "a", "![x](./_static/a/f.png)\n")
+    repo.mirror_file("intro", "_static/a/f.png", FIG)
+    hand_pool(repo, "intro", {"a": ("![x](_static/a/f.png)\n", [])}, {"_static/a/f.png": FIG})
+
+    res, report = diff(repo, "intro")
+
+    assert res.returncode == 1 and classes(report) == [("spelling", "lectures/a.md")]
+
+
+def test_a_link_form_is_the_lecture_s_home_prefix(make_repo):
+    """A consumer's prefixed link counts as written another way only when the
+    prefix is the series that holds the lecture it names."""
+    repo = consumer_repo(make_repo)
+    repo.lecture("dp", "lqcontrol", lecture_text("LQ", "See {doc}`intro:kalman`.\n\nNew text."))
+    res, report = diff(repo, "dp")
+    assert ("lag", "lectures/lqcontrol.md") in classes(report)
+    assert ("link-form", "lectures/lqcontrol.md") not in classes(report)
+
+    repo.lecture("dp", "lqcontrol", lecture_text("LQ", "See {doc}`intermediate:kalman`.\n\nNew text."))
+    res, report = diff(repo, "dp")
+    assert classes(report) == [("lag", "lectures/_static/lecture_specific/kalman/k.png"),
+                               ("link-form", "lectures/lqcontrol.md")]
+
+
+@pytest.mark.parametrize("host, form", [("https://python.quantecon.org/", "link-form"), ("https://example.org/", "lag")])
+def test_a_link_form_is_an_address_the_site_maps(make_repo, host, form):
+    """An address link counts as the link to the file --local-links makes of it
+    only at an address the site maps (or its own, or one that forwards)."""
+    repo = relay_repo(make_repo)
+    home = lecture_text("LQ", "See [it](https://python.quantecon.org/kalman.html).")
+    for key in ("intermediate", "dp"):
+        repo.lecture(key, "kalman", lecture_text("Kalman"))
+    repo.lecture("intermediate", "lqcontrol", home)
+    repo.lecture("dp", "lqcontrol", home.replace("https://python.quantecon.org/", host))
+    site(repo, "intermediate", ["kalman", "lqcontrol"])
+    site(repo, "dp", ["kalman", "lqcontrol"], local_links=True)
+    promoted(repo, "intermediate", "dp")
+    assert tree(transformed(repo, "dp"))["lqcontrol.md"].decode("utf-8").endswith("See [it](kalman.md).\n")
+
+    res, report = diff(repo, "dp")
+
+    assert classes(report) == [(form, "lectures/lqcontrol.md")]
+
+
+@pytest.mark.parametrize("entry", ["../sites/dp/intro", "sub/lec", ".hidden"])
+def test_a_contents_entry_that_is_no_plain_name_stops_the_run(make_repo, entry):
+    repo = relay_repo(make_repo)
+    site(repo, "intro", [entry])
+    hand_pool(repo, "intro", {}, {})
+
+    res = relay(repo, "transform", "intro", "--out", str(repo.root / "o"))
+
+    assert res.returncode == 2 and "which is not a plain lecture name" in res.stderr
