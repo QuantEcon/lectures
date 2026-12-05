@@ -13,7 +13,8 @@ from test_sites import config, make_site, problems, site_yml, stage_site_module,
 
 PROG_URL = "https://python-programming.quantecon.org/"
 OLD = "_static/lecture_specific"
-REAL_SITES = Path(__file__).resolve().parent.parent.parent / "sites"
+REAL = Path(__file__).resolve().parent.parent.parent
+REAL_SITES = REAL / "sites"
 
 
 def sha(data):
@@ -116,9 +117,18 @@ def test_old_paths_copies_each_moved_file_the_site_lists_and_clean_removes_them(
     repo = old_paths_repo(make_repo)
     before = staged(repo)
 
-    res = repo.stage_site("programming")
+    step_summary = repo.root / "step-summary.md"
+
+    res = repo.run("stage-site", "programming", env={"GITHUB_STEP_SUMMARY": str(step_summary)})
 
     assert res.returncode == 0, res.stdout + res.stderr
+    # The counts and each warning in the step's summary too, under Actions.
+    assert step_summary.read_text() == (
+        "#### Old paths (`tools/stage-site programming`)\n\n"
+        "3 file(s) copied to the series' old paths, 0 skipped as already present, 1 missing\n\n"
+        f"- `[missing] lectures/{OLD}/numba/gone.png: the ledger records it as moved to lectures/_static/numba/gone.png, "
+        "which is not there to copy`\n\n"
+    )
     assert res.stdout.splitlines() == [
         "stage-site programming: 7 file(s) copied into lectures/ (recorded in _build/stage-site.json)",
         f"  [missing] lectures/{OLD}/numba/gone.png: the ledger records it as moved to lectures/_static/numba/gone.png, "
@@ -154,8 +164,9 @@ def test_old_paths_copies_each_moved_file_the_site_lists_and_clean_removes_them(
 def test_old_paths_is_off_without_the_field_and_unless_true(make_repo):
     for old_paths in (None, False, "yes"):
         repo = old_paths_repo(make_repo, old_paths=old_paths)
+        step_summary = repo.root / "step-summary.md"
 
-        res = repo.stage_site("programming")
+        res = repo.run("stage-site", "programming", env={"GITHUB_STEP_SUMMARY": str(step_summary)})
 
         assert res.returncode == 0, res.stdout + res.stderr
         # What staging printed before the field existed, and nothing more.
@@ -165,6 +176,7 @@ def test_old_paths_is_off_without_the_field_and_unless_true(make_repo):
         assert sorted(p.name for p in repo.pool(OLD).rglob("*") if p.is_file()) == ["launch.png"]
         record = json.loads((repo.root / "_build" / "stage-site.json").read_text())
         assert all("from" not in f for f in record["files"])
+        assert not step_summary.exists()
 
 
 def test_a_consumers_site_stages_as_before_with_the_real_dp_site_yml(make_repo):
@@ -180,9 +192,12 @@ def test_a_consumers_site_stages_as_before_with_the_real_dp_site_yml(make_repo):
     make_site(repo, key="dp", toc=("intro", "about_py", "numba"), cfg=config("dp", mapping={"intro": [PROG_URL, None]}),
               meta=(REAL_SITES / "dp" / "site.yml").read_text(encoding="utf-8"))
 
-    res = repo.stage_site("dp")
+    step_summary = repo.root / "step-summary.md"
+
+    res = repo.run("stage-site", "dp", env={"GITHUB_STEP_SUMMARY": str(step_summary)})
 
     assert res.returncode == 0, res.stdout + res.stderr
+    assert not step_summary.exists()
     assert res.stdout.splitlines() == ["stage-site dp: 6 file(s) copied into lectures/ (recorded in _build/stage-site.json)"]
     assert not repo.pool(OLD).exists()
     record = json.loads((repo.root / "_build" / "stage-site.json").read_text())
@@ -307,8 +322,11 @@ def test_the_map_is_the_ledgers_record_for_the_series_and_the_lectures_listed(ma
     # A lecture listed but recorded nowhere, and a path that would leave
     # lectures/_static/.
     assert listed_map(repo, listed=("cobweb",)) == {}
-    write_ledger(repo, assets={**ASSETS, "_static/numba/notes.pdf": [source("programming", f"{OLD}/../../../notes.pdf")]})
-    assert f"{OLD}/numba/notes.pdf" not in listed_map(repo) and len(listed_map(repo)) == 3
+    for odd in (f"{OLD}/../../../notes.pdf", f"{OLD}//numba/notes.pdf", f"{OLD}/./numba/notes.pdf"):
+        # A path that leaves lectures/_static/, or one a path library reads
+        # as another path (so two old paths could name one file).
+        write_ledger(repo, assets={**ASSETS, "_static/numba/notes.pdf": [source("programming", odd)]})
+        assert sorted(listed_map(repo)) == [f"{OLD}/about_py/fig.png", f"{OLD}/numba/gone.png", f"{OLD}/sci/shared.png"]
     # A ledger with no assets map.
     repo.ledger_path.write_text("lectures/about_py.md: {assets: [_static/about_py/fig.png]}\n", encoding="utf-8")
     assert listed_map(repo) == {}
@@ -372,3 +390,198 @@ def test_site_yml_old_paths_is_true_or_false_and_not_a_consumers(make_repo):
     write(repo.root / "sites" / "dp" / "site.yml", site_yml(old_paths=False))
     res = repo.pool_check()
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def extra_rows(repo, rows):
+    """The fixture's ledger with more files: ``{pool path: (user lecture,
+    programming's old path, bytes or None)}``; a file with bytes is written to
+    the pool."""
+    assets, uses = dict(ASSETS), {k: list(v) for k, v in USES.items()}
+    for new, (slug, old, data) in rows.items():
+        assets[new] = [source("programming", old)]
+        uses[slug].append(new)
+        if data is not None:
+            write(repo.pool(new), data)
+    write_ledger(repo, assets=assets, uses=uses)
+
+
+def not_copied(res, kind):
+    return [line for line in res.stdout.splitlines() if line.startswith(f"  [{kind}]")]
+
+
+def test_old_paths_that_differ_only_in_case_are_not_copied(make_repo):
+    # A disk that ignores case (macOS) takes them for one file, so neither is
+    # copied; nor is one that differs only in case from a file the site's own
+    # _static/ stages.
+    repo = old_paths_repo(make_repo)
+    extra_rows(repo, {"_static/about_py/upper.png": ("about_py", f"{OLD}/about_py/FIG.png", "upper"),
+                      "_static/about_py/site.png": ("about_py", f"{OLD}/troubleshooting/LAUNCH.png", "the pool's")})
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not_copied(res, "blocked") == [
+        f"  [blocked] lectures/{OLD}/about_py/FIG.png: lectures/{OLD}/about_py/fig.png differs from it only in case, "
+        "so neither is copied",
+        f"  [blocked] lectures/{OLD}/about_py/fig.png: lectures/{OLD}/about_py/FIG.png differs from it only in case, "
+        "so neither is copied",
+    ]
+    assert not_copied(res, "present") == [
+        f"  [present] lectures/{OLD}/troubleshooting/LAUNCH.png: left as it is, never overwritten"]
+    assert summary(res)[-1].endswith("2 file(s) copied to the series' old paths, 1 skipped as already present, "
+                                     "1 missing, 2 blocked")
+    assert not repo.pool(f"{OLD}/about_py").exists()
+    assert repo.pool(f"{OLD}/troubleshooting/launch.png").read_text() == "the site's own launch.png"
+    assert sorted(p.name for p in repo.pool(f"{OLD}/troubleshooting").iterdir()) == ["launch.png"]
+
+
+def test_an_old_path_that_would_be_a_file_and_a_folder_at_once_is_not_copied(make_repo):
+    # Two old paths where one is the other's folder, and old paths at a folder
+    # of, or under, a file the site's own _static/ stages: listed, and staging
+    # goes on.
+    repo = old_paths_repo(make_repo)
+    extra_rows(repo, {"_static/numba/x.png": ("numba", f"{OLD}/numba/x.png", "x"),
+                      "_static/numba/inner.png": ("numba", f"{OLD}/numba/x.png/inner.png", "inner"),
+                      "_static/about_py/under.png": ("about_py", f"{OLD}/troubleshooting/launch.png/under.png", "u"),
+                      "_static/about_py/folder.png": ("about_py", f"{OLD}/troubleshooting", "f")})
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    under, way = ("another file staging writes lies under it, so it would be a file and a folder at once",
+                  "a folder on its way is another file staging writes, so it would be a file and a folder at once")
+    assert not_copied(res, "blocked") == [
+        f"  [blocked] lectures/{OLD}/numba/x.png: {under}",
+        f"  [blocked] lectures/{OLD}/numba/x.png/inner.png: {way}",
+        f"  [blocked] lectures/{OLD}/troubleshooting: {under}",
+        f"  [blocked] lectures/{OLD}/troubleshooting/launch.png/under.png: {way}",
+    ]
+    assert not repo.pool(f"{OLD}/numba/x.png").exists()
+    assert repo.pool(f"{OLD}/troubleshooting/launch.png").read_text() == "the site's own launch.png"
+    assert repo.pool(f"{OLD}/numba/notes.pdf").read_bytes() == b"notes"
+    assert repo.stage_site("--clean", "programming").returncode == 0
+
+
+def test_staging_never_writes_through_a_linked_folder_or_over_a_file_on_the_way(make_repo):
+    repo = old_paths_repo(make_repo)
+    outside = repo.root / "outside"
+    outside.mkdir()
+    repo.pool(OLD).mkdir(parents=True)
+    repo.pool(f"{OLD}/about_py").symlink_to(outside, target_is_directory=True)
+    write(repo.pool(f"{OLD}/numba"), "a file where a folder goes")
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not_copied(res, "blocked") == [
+        f"  [blocked] lectures/{OLD}/about_py/fig.png: lectures/{OLD}/about_py is a link, and staging never writes "
+        "through a link or over a file",
+        f"  [blocked] lectures/{OLD}/numba/gone.png: lectures/{OLD}/numba is a file, and staging never writes "
+        "through a link or over a file",
+        f"  [blocked] lectures/{OLD}/numba/notes.pdf: lectures/{OLD}/numba is a file, and staging never writes "
+        "through a link or over a file",
+    ]
+    assert list(outside.iterdir()) == []
+    assert repo.pool(f"{OLD}/numba").read_text() == "a file where a folder goes"
+    assert repo.pool(f"{OLD}/sci/shared.png").read_bytes() == b"shared"
+    assert summary(res)[-1].endswith("1 file(s) copied to the series' old paths, 0 skipped as already present, "
+                                     "0 missing, 3 blocked")
+
+
+def test_a_malformed_site_yml_toc_or_ledger_is_a_clear_error_and_nothing_is_copied(make_repo):
+    for name in ("sites/programming/site.yml", "sites/programming/_toc.yml", "sync/ledger.yml"):
+        repo = old_paths_repo(make_repo)
+        before = staged(repo)
+        write(repo.root / name, "old_paths: [true\n")
+
+        res = repo.stage_site("programming")
+
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert res.stderr.startswith(f"error: {name} could not be read as YAML: "), res.stderr
+        assert "Traceback" not in res.stderr
+        assert staged(repo) == before
+        assert not (repo.root / "_build" / "stage-site.json").exists()
+
+
+def test_a_missing_ledger_is_a_warning(make_repo):
+    repo = old_paths_repo(make_repo)
+    repo.ledger_path.unlink()
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert res.stdout.splitlines()[1:] == [
+        "  [no ledger] sync/ledger.yml is not there, so nothing records a move and nothing is copied",
+        "stage-site programming: old paths (site.yml old_paths): 0 file(s) copied to the series' old paths, 0 skipped "
+        "as already present, 0 missing",
+    ]
+
+
+# How many old paths each site's build copies, from the real ledger, sites and
+# pool (5 December 2026).
+REAL_MAP_SIZES = {"programming": 51, "intro": 16, "intermediate": 26, "advanced": 46, "jax": 9}
+
+
+def real_map(tool, key, ledger):
+    site = REAL_SITES / key
+    url = yaml.safe_load((site / "site.yml").read_text(encoding="utf-8"))["url"]
+    return tool.old_path_map(key, url, tool.listed_lectures(site, tool.read_yaml(site / "_toc.yml")), ledger)
+
+
+def test_each_sites_old_path_map_on_the_real_ledger_is_the_size_pinned_here():
+    """A map that shrinks is silent at build time (the copies just stop), so
+    the real sizes are pinned here. This test fails when a change to
+    sync/ledger.yml, a site's _toc.yml or tools/stage-site changes how many
+    old paths a site's build copies; tests.yml runs on all three.
+
+    When it fails, see what came or went: compare `tools/stage-site <key>`'s
+    old-paths line (then `--clean`) on main and on the branch, or diff the
+    two maps with `old_path_map`. If a lecture or a file was added, promoted
+    or retired upstream and the change is meant, update the number in
+    REAL_MAP_SIZES in the same pull request, saying why in its body. If an
+    old path a reader may hold was dropped (a release's notebook names it;
+    a switch, tools/promote --switch, drops the old path of a watched copy's
+    file), stop and have it decided first: sites/README.md, "Files at the
+    series' old paths"."""
+    tool = stage_site_module()
+    ledger = yaml.safe_load((REAL / "sync" / "ledger.yml").read_text(encoding="utf-8"))
+    on = {p.parent.name for p in REAL_SITES.glob("*/site.yml")
+          if yaml.safe_load(p.read_text(encoding="utf-8")).get("old_paths") is True}
+    assert on == set(REAL_MAP_SIZES)
+    assert {key: len(real_map(tool, key, ledger)) for key in REAL_MAP_SIZES} == REAL_MAP_SIZES
+
+
+def test_on_the_real_ledger_each_series_switch_keeps_its_map_but_one_file(make_repo):
+    """Each series switched alone, as conftest's hand_switch writes it, on a
+    copy of the real ledger: the switch keeps the two fields stage-site reads
+    after it (each switched lecture's `rewrites`, unchanged, and
+    `switched_at.series`), and each site's map is unchanged, but for
+    intermediate's `pandas_panel/venn_diag.png`, which intermediate publishes
+    as a watched copy of programming's lecture: its switch drops that row, and
+    nothing then records intermediate's path (a decision for
+    QuantEcon/lectures#152, before it merges).
+
+    hand_switch stands in for tools/promote's switch_source, which
+    QuantEcon/lectures#152 adds; once it merges, run the real switch here."""
+    tool = stage_site_module()
+    manifest = yaml.safe_load((REAL / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
+    repo = make_repo(list(manifest), consumers=[k for k, v in manifest.items() if v.get("class") == "consumer"])
+    for lecture in (REAL / "lectures").glob("*.md"):
+        write(repo.pool(lecture.name), lecture.read_bytes())
+    real_text = (REAL / "sync" / "ledger.yml").read_text(encoding="utf-8")
+    real = yaml.safe_load(real_text)
+    lost, kept = {}, {}
+    for key in REAL_MAP_SIZES:
+        repo.ledger_path.write_text(real_text, encoding="utf-8")
+        repo.hand_switch(key)
+        after = repo.ledger()
+        owned = [k for k, e in real.items() if k != "assets" and e.get("canonical") == key]
+        kept[key] = all(after[k]["switched_at"]["series"] == key and after[k]["rewrites"] == real[k]["rewrites"]
+                        for k in owned) and bool(owned)
+        assert all(i["series"] != key for meta in after["assets"].values() for i in meta.get("sources") or [])
+        before_map, after_map = real_map(tool, key, real), real_map(tool, key, after)
+        assert set(after_map) <= set(before_map) and all(after_map[o] == before_map[o] for o in after_map), key
+        lost[key] = sorted(set(before_map) - set(after_map))
+    assert kept == dict.fromkeys(REAL_MAP_SIZES, True)
+    assert lost == {"programming": [], "intro": [], "intermediate": [f"{OLD}/pandas_panel/venn_diag.png"],
+                    "advanced": [], "jax": []}

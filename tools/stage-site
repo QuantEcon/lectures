@@ -88,14 +88,25 @@ that are pool lectures:
   series out of those records, each of the lecture's ``rewrites``, for a
   lecture switched from the series (``switched_at``): its ``from``, read as
   a path at the site (root-relative, ``./`` or the site's own address), to
-  its ``to``.
+  its ``to``. The switch keeps no ``differs`` mark, so that rule holds
+  before the switch only, and it keeps no row of a lecture the site
+  publishes as a watched copy of another series' lecture, whose files are
+  then not copied.
 
-Only a path under ``_static/`` is an old path the site served. A copy never
-overwrites: a destination that exists (a pool file, a file the site's own
-``_static/`` stages, anything left there) is skipped and listed. A pool file
-that is not there to copy is listed as missing, a warning and not a failure,
-and so is an old path recorded as moved to two files that differ. Each copy
-is recorded like the site's files, so ``--clean`` removes it the same way.
+Only a plain path under ``_static/`` is an old path the site served. A copy
+never overwrites: a destination that exists (a pool file, a file the site's
+own ``_static/`` stages, anything left there, compared without case, as a
+disk that ignores case compares them) is skipped and listed. These are
+listed too, as warnings, and staging goes on: a pool file that is not there
+to copy; an old path recorded as moved to two files that differ; and an old
+path blocked, since another differs from it only in case, or it and another
+file staging writes would be a file and a folder at once, or a folder on its
+way is a link (never written through) or a file. So is a ledger that is not
+there. The counts and the warnings are printed, and, under GitHub Actions,
+written to the step's summary (``$GITHUB_STEP_SUMMARY``) as well. A
+``site.yml``, ``_toc.yml`` or ledger that is not YAML is an error (exit 2),
+before anything is copied. Each copy is recorded like the site's files, so
+``--clean`` removes it the same way.
 
 Usage
 -----
@@ -117,6 +128,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -429,41 +441,111 @@ def old_path_map(key: str, url, listed, ledger):
     return found
 
 
-def old_path_plan(key: str, site: Path, staged):
-    """``None`` unless the site's ``site.yml`` sets ``old_paths: true``; else
-    ``(copies, present, missing, ambiguous)``: ``[(source, destination)]`` for
-    each file to copy to its old path, and the old paths skipped since
-    something is there (``staged``, the destinations of the site's own files,
-    or anything in ``lectures/``), whose pool file is not there, or which the
-    ledger records as moved to files that differ."""
+def read_yaml(path: Path):
+    """``path`` read as YAML, or a ValueError that names it."""
     try:
         import yaml
     except ImportError:
-        raise ValueError("stage-site reads the site's site.yml with PyYAML, which this Python does not have") from None
-    site_yml = yaml.safe_load((site / "site.yml").read_text(encoding="utf-8")) or {}
+        raise ValueError(f"stage-site reads {shown(path)} with PyYAML, which this Python does not have") from None
+    try:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (yaml.YAMLError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{shown(path)} could not be read as YAML: {exc}") from None
+
+
+def listed_lectures(site: Path, toc):
+    """The pool lectures the site's ``_toc.yml`` (read as ``toc``) lists, as
+    ``--local-links`` reads them: not the site's own pages."""
+    own = {p.stem for p in site.glob("*.md")}
+    lectures = {p.stem for p in POOL_DIR.iterdir() if p.suffix == ".md" and p.is_file() and not p.is_symlink()}
+    return {f for f in toc_files(toc) if f not in own and f in lectures}
+
+
+def folders_of(rel: str):
+    """Each folder on the way to the relative path ``rel``, outermost first."""
+    parts = rel.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+# What an old path not copied is listed as, in the order the lines print.
+NOT_COPIED = ("present", "missing", "ambiguous", "blocked")
+
+
+def old_path_plan(key: str, site: Path, staged):
+    """``None`` unless the site's ``site.yml`` sets ``old_paths: true``; else
+    ``(copies, warnings, counts)``: ``[(source, destination)]`` for each file
+    to copy to its old path, a line for each old path not copied (and for a
+    ledger that is not there), and how many are not copied, by ``NOT_COPIED``:
+    present (``staged``, the destinations of the site's own files, or
+    anything in ``lectures/``), missing (its pool file is not there),
+    ambiguous (recorded as moved to files that differ) or blocked (another old
+    path differs from it only in case, it and another file staging writes
+    would be a file and a folder at once, or a folder on its way is a link or
+    a file). Paths are compared without case, as a disk that ignores case
+    (macOS) compares them."""
+    site_yml = read_yaml(site / "site.yml") or {}
     if not (isinstance(site_yml, dict) and site_yml.get("old_paths") is True):
         return None
-    ledger = yaml.safe_load(LEDGER_PATH.read_text(encoding="utf-8")) if LEDGER_PATH.is_file() else {}
-    toc = yaml.safe_load((site / "_toc.yml").read_text(encoding="utf-8"))
-    own = {p.stem for p in site.glob("*.md")}
-    # The site's pool lectures, as --local-links reads them.
-    lectures = {p.stem for p in POOL_DIR.iterdir() if p.suffix == ".md" and p.is_file() and not p.is_symlink()}
-    listed = {f for f in toc_files(toc) if f not in own and f in lectures}
-    copies, present, missing, ambiguous = [], [], [], []
-    for old, news in sorted(old_path_map(key, site_yml.get("url"), listed, ledger).items()):
-        dst = POOL_DIR / old
-        if dst in staged or dst.exists() or dst.is_symlink():
-            present.append(old)
-            continue
-        sources = [POOL_DIR / new for new in sorted(news)]
-        gone = [shown(s) for s in sources if s.is_symlink() or not s.is_file()]
-        if gone:
-            missing.append((old, gone))
-        elif len({digest(s) for s in sources}) > 1:
-            ambiguous.append((old, [shown(s) for s in sources]))
+    notes, lines = [], {kind: [] for kind in NOT_COPIED}
+    if LEDGER_PATH.is_file():
+        ledger = read_yaml(LEDGER_PATH)
+    else:
+        ledger = {}
+        notes.append(f"  [no ledger] {shown(LEDGER_PATH)} is not there, so nothing records a move and nothing is copied")
+    found = old_path_map(key, site_yml.get("url"), listed_lectures(site, read_yaml(site / "_toc.yml")), ledger)
+    staged_files = {p.relative_to(POOL_DIR).as_posix().casefold() for p in staged}
+    by_case = {}
+    for old in found:
+        by_case.setdefault(old.casefold(), []).append(old)
+    # Every file staging writes, and every folder on the way to one.
+    files = staged_files | set(by_case)
+    folders = {f for rel in files for f in folders_of(rel)}
+    copies = []
+    for old, news in sorted(found.items()):
+        dst, folded = POOL_DIR / old, old.casefold()
+        blocker = next((POOL_DIR / f for f in folders_of(old)
+                        if (POOL_DIR / f).is_symlink() or ((POOL_DIR / f).exists() and not (POOL_DIR / f).is_dir())), None)
+        if len(by_case[folded]) > 1:
+            others = " and ".join(f"lectures/{o}" for o in sorted(by_case[folded]) if o != old)
+            lines["blocked"].append(f"  [blocked] lectures/{old}: {others} differs from it only in case, so neither "
+                                    "is copied")
+        elif folded in staged_files or dst.exists() or dst.is_symlink():
+            lines["present"].append(f"  [present] lectures/{old}: left as it is, never overwritten")
+        elif folded in folders:
+            lines["blocked"].append(f"  [blocked] lectures/{old}: another file staging writes lies under it, so it "
+                                    "would be a file and a folder at once")
+        elif any(f in files for f in folders_of(folded)):
+            lines["blocked"].append(f"  [blocked] lectures/{old}: a folder on its way is another file staging writes, "
+                                    "so it would be a file and a folder at once")
+        elif blocker is not None:
+            what = "a link" if blocker.is_symlink() else "a file"
+            lines["blocked"].append(f"  [blocked] lectures/{old}: {shown(blocker)} is {what}, and staging never "
+                                    "writes through a link or over a file")
         else:
-            copies.append((sources[0], dst))
-    return copies, present, missing, ambiguous
+            sources = [POOL_DIR / new for new in sorted(news)]
+            gone = [shown(s) for s in sources if s.is_symlink() or not s.is_file()]
+            if gone:
+                lines["missing"].append(f"  [missing] lectures/{old}: the ledger records it as moved to "
+                                        f"{' and '.join(gone)}, which is not there to copy")
+            elif len({digest(s) for s in sources}) > 1:
+                lines["ambiguous"].append(f"  [ambiguous] lectures/{old}: the ledger records it as moved to "
+                                          f"{' and '.join(shown(s) for s in sources)}, which differ, so neither is copied")
+            else:
+                copies.append((sources[0], dst))
+    return copies, notes + [line for kind in NOT_COPIED for line in lines[kind]], {k: len(lines[k]) for k in NOT_COPIED}
+
+
+def write_step_summary(key: str, summary: str, warnings):
+    """Under GitHub Actions, the old paths' counts and each warning in the
+    step's summary as well, where a map that shrank is seen."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    text = f"#### Old paths (`tools/stage-site {key}`)\n\n{summary}\n"
+    if warnings:
+        text += "\n" + "".join(f"- `{line.strip()}`\n" for line in warnings)
+    with open(path, "a", encoding="utf-8") as out:
+        out.write(text + "\n")
 
 
 def read_record():
@@ -584,18 +666,14 @@ def stage(key: str, site: Path, local_links: bool = False) -> int:
         print(f"stage-site {key}: {sum(n for _, _, n in plan)} link(s) in {len(plan)} lecture(s) rewritten to "
               "lectures within the site")
     if old_paths:
-        _, present, missing, ambiguous = old_paths
-        for old in present:
-            print(f"  [present] lectures/{old}: left as it is, never overwritten")
-        for old, gone in missing:
-            print(f"  [missing] lectures/{old}: the ledger records it as moved to {' and '.join(gone)}, which is not "
-                  "there to copy")
-        for old, sources in ambiguous:
-            print(f"  [ambiguous] lectures/{old}: the ledger records it as moved to {' and '.join(sources)}, "
-                  "which differ, so neither is copied")
-        print(f"stage-site {key}: old paths (site.yml old_paths): {len(copies)} file(s) copied to the series' old "
-              f"paths, {len(present)} skipped as already present, {len(missing)} missing"
-              + (f", {len(ambiguous)} ambiguous" if ambiguous else ""))
+        _, warnings, counts = old_paths
+        for line in warnings:
+            print(line)
+        summary = (f"{len(copies)} file(s) copied to the series' old paths, {counts['present']} skipped as already "
+                   f"present, {counts['missing']} missing"
+                   + "".join(f", {counts[k]} {k}" for k in ("ambiguous", "blocked") if counts[k]))
+        print(f"stage-site {key}: old paths (site.yml old_paths): {summary}")
+        write_step_summary(key, summary, warnings)
     return 0
 
 
