@@ -293,12 +293,14 @@ def test_a_copy_of_another_series_lecture_is_delivered_as_the_site_lists_it(make
     for key in ("programming", "intermediate"):
         repo.lecture(key, "pandas_panel", text)
         repo.mirror_file(key, "_static/lecture_specific/pandas_panel/venn.png", FIG)
+    repo.lecture("programming", "numba", lecture_text("Numba"))
     repo.lecture("intermediate", "own", lecture_text("Own"))
     repo.lecture("intermediate", "unlisted", lecture_text("Unlisted"))
-    site(repo, "programming", ["pandas_panel"])
+    site(repo, "programming", ["numba", "pandas_panel"])
     site(repo, "intermediate", ["own", "pandas_panel"])
     promoted(repo, "programming", "intermediate")
     assert repo.entry("pandas_panel")["canonical"] == "programming"
+    assert repo.pool("numba.md").is_file()
 
     res, report = diff(repo, "intermediate")
 
@@ -306,7 +308,7 @@ def test_a_copy_of_another_series_lecture_is_delivered_as_the_site_lists_it(make
     assert classes(report) == [("unlisted", "lectures/unlisted.md")]
     out = tree(transformed(repo, "intermediate"))
     assert out["pandas_panel.md"] == text.encode("utf-8")
-    assert "unlisted.md" not in out
+    assert "unlisted.md" not in out and "numba.md" not in out
 
     # intermediate's copy lags programming's: a watched copy, explained.
     repo.lecture("intermediate", "pandas_panel", text + "\nAn older paragraph.\n")
@@ -615,6 +617,16 @@ def test_two_different_files_for_one_series_path_stop_the_run(make_repo):
 
     assert res.returncode == 2
     assert "two different files for lectures/_static/lecture_specific/f.png" in res.stderr
+
+
+def test_the_tree_holds_no_path_outside_lectures():
+    RELAY = load_relay()
+    tree = RELAY.Tree("intro")
+    for rel in ("../x.png", "/x.png", "a/../../x.png", ""):
+        with pytest.raises(RELAY.RelayError, match="is not a path inside lectures/"):
+            tree.put(rel, b"x", "file", "a test")
+    tree.put("_static/x.png", b"x", "file", "a test")
+    assert tree.files == {"_static/x.png": b"x"}
 
 
 def test_a_reference_that_leaves_the_lectures_folder_stops_the_run(make_repo):

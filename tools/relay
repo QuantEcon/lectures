@@ -269,8 +269,8 @@ def series_path(written: str, kind: str = ""):
 def used_files(text: str, rewrites, pool: Path, where=""):
     """``{series path: pool path}`` for each file the series' ``text`` uses:
     a path the rewrites took to the pool's layout goes back to where it
-    was; any other reference to a pool file under ``_static/``, or to an
-    include, is at the same path in both."""
+    was; any other reference to a pool file under ``_static/`` (where the
+    pool keeps every file) is at the same path in both."""
     moved = {}
     for r in rewrites or []:
         src = series_path(r["from"])
@@ -292,7 +292,7 @@ def used_files(text: str, rewrites, pool: Path, where=""):
             dest = moved[src]
             if not (pool / dest).is_file():
                 raise RelayError(f"{where}: the pool has no {dest}, which the ledger's rewrites name for {written!r}")
-        elif (pool / src).is_file() and (src.startswith("_static/") or kind == "include"):
+        elif src.startswith("_static/") and (pool / src).is_file():
             dest = src
         else:
             continue
