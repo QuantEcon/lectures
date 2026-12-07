@@ -1,10 +1,10 @@
 # QuantEcon Lectures — monorepo
 
-> **Status: being prepared — nothing here is published yet.** The QuantEcon lectures still live at their individual series sites, linked below: read and cite those. This repository holds a shared pool of lectures mirrored from those series, and the tooling that keeps the pool faithful to them, while the move into this repository is prepared one series at a time.
+> **Status: one series published from here.** Since 8 December 2026, *Dynamic Programming with Python* (`dp`) is built and published from this repository, at https://dynamic-programming.quantecon.org. The other five series still live at their own sites, linked below: read and cite those. This repository holds a shared pool of lectures mirrored from those series, and the tooling that keeps the pool faithful to them, while the move into this repository goes on one series at a time.
 
 This repository is the future single source of truth for the QuantEcon lecture series. The goal is to hold every canonical lecture **exactly once** in a shared pool, and to build each published series or course from a thin configuration that selects and orders pool lectures — never from a copy.
 
-It sits **downstream** of six live lecture repositories until each one deliberately cuts over. What exists today:
+It sits **downstream** of the live lecture repositories until each one deliberately cuts over; `dp` was the first, on 8 December 2026 (QuantEcon/project-monorepo#85). What exists today:
 
 - **The pool:** 338 lectures in `lectures/`, promoted from the series together with the figures and files they use, each with its provenance recorded in [`sync/ledger.yml`](sync/ledger.yml).
 - **The mirror:** every series' lectures, reconstructed on demand from commits pinned in [`sync/state.yml`](sync/state.yml), which a daily job keeps current.
@@ -18,7 +18,7 @@ See [The plan](#the-plan) for what comes next.
 
 ## Where the lectures actually live (for now)
 
-Until each series is deliberately cut over, the live sites below remain authoritative. Read and cite those, not this repository.
+Until each series is deliberately cut over, the live sites below remain authoritative. Read and cite those, not this repository. `dp` has cut over: its site is built here.
 
 | Key | Live site | Source series |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Until each series is deliberately cut over, the live sites below remain authorit
 | `programming` | https://python-programming.quantecon.org | QuantEcon/lecture-python-programming |
 | `intermediate` | https://python.quantecon.org | QuantEcon/lecture-python.myst |
 | `advanced` | https://python-advanced.quantecon.org | QuantEcon/lecture-python-advanced.myst |
-| `dp` | https://quantecon.github.io/lecture-dp/ (a custom address to be discussed: QuantEcon/lecture-dp#2) | QuantEcon/lecture-dp |
+| `dp` | https://dynamic-programming.quantecon.org (published from this repository since 8 December 2026; the earlier https://quantecon.github.io/lecture-dp/ forwards) | QuantEcon/lecture-dp, which holds its releases |
 | `jax` | https://jax.quantecon.org | QuantEcon/lecture-jax |
 
 ## The four posture rules
