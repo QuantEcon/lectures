@@ -152,13 +152,8 @@ lectures/amss.md:
   - series: advanced
     path: amss.md
     digest: 46836498cff50a5772f65ad7ff7c1e11837a1665f605a041cdb59a3457488718
-  superseded:
-  - series: dp
-    path: amss.md
-    digest: 46836498cff50a5772f65ad7ff7c1e11837a1665f605a041cdb59a3457488718
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/opt_tax_recur/crra_utility.py
   - _static/_shared/opt_tax_recur/log_utility.py
@@ -179,13 +174,8 @@ lectures/amss2.md:
   - series: advanced
     path: amss2.md
     digest: d3225771017d3e0c9abee817d1b54ac3599e9fd7d7437dbecff2fbe06a50b9b8
-  superseded:
-  - series: dp
-    path: amss2.md
-    digest: d3225771017d3e0c9abee817d1b54ac3599e9fd7d7437dbecff2fbe06a50b9b8
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/amss2/crra_utility.py
   - _static/_shared/amss2/recursive_allocation.py
@@ -206,13 +196,8 @@ lectures/amss3.md:
   - series: advanced
     path: amss3.md
     digest: 3fb41d643cdd0759865fd4ebb9fc29808e725f5464bc05c46e617822723c5362
-  superseded:
-  - series: dp
-    path: amss3.md
-    digest: 3fb41d643cdd0759865fd4ebb9fc29808e725f5464bc05c46e617822723c5362
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/amss2/crra_utility.py
   - _static/_shared/amss2/recursive_allocation.py
@@ -501,13 +486,8 @@ lectures/calvo.md:
   - series: advanced
     path: calvo.md
     digest: f076950abd583dca03273c1a7f66dccf80b9ed38adca4ae66b1ce10afd641179
-  superseded:
-  - series: dp
-    path: calvo.md
-    digest: f076950abd583dca03273c1a7f66dccf80b9ed38adca4ae66b1ce10afd641179
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/calvo_abreu.md:
@@ -516,13 +496,8 @@ lectures/calvo_abreu.md:
   - series: advanced
     path: calvo_abreu.md
     digest: bde279393b197cbae9148ca443d92b743c6d8f066f2dcb0a8169b22282796a7b
-  superseded:
-  - series: dp
-    path: calvo_abreu.md
-    digest: bde279393b197cbae9148ca443d92b743c6d8f066f2dcb0a8169b22282796a7b
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/calvo_machine_learn.md:
@@ -531,13 +506,8 @@ lectures/calvo_machine_learn.md:
   - series: advanced
     path: calvo_machine_learn.md
     digest: 382f8b5b7048b2bf741ff0f729e80d1963e2f7f60512e2646c80f52d8eacb64a
-  superseded:
-  - series: dp
-    path: calvo_machine_learn.md
-    digest: 382f8b5b7048b2bf741ff0f729e80d1963e2f7f60512e2646c80f52d8eacb64a
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/career.md:
@@ -546,13 +516,8 @@ lectures/career.md:
   - series: intermediate
     path: career.md
     digest: ada259685f814573d4cb0f1550c411e37f1f3c0d2e8ba9fa2362718adc7e8535
-  superseded:
-  - series: dp
-    path: career.md
-    digest: f76621615f2331f0cfb38ee10d80f667f805b9fd5b4e7b73a75cd216889f16c2
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   - _static/career/career_solutions_ex1_py.png
@@ -617,13 +582,8 @@ lectures/chang_credible.md:
   - series: advanced
     path: chang_credible.md
     digest: 22a7a4e97ecb144e4e3fbec3001785c87d76743ac007438f46a7958f1a5436a2
-  superseded:
-  - series: dp
-    path: chang_credible.md
-    digest: 22a7a4e97ecb144e4e3fbec3001785c87d76743ac007438f46a7958f1a5436a2
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/chang_credible/changecon.py
   rewrites:
@@ -635,13 +595,8 @@ lectures/chang_ramsey.md:
   - series: advanced
     path: chang_ramsey.md
     digest: c92ef6f9ebc6c9bb0d5c04a45be8597c4b1b3f7bcf126eaddf7852825d8ca7a8
-  superseded:
-  - series: dp
-    path: chang_ramsey.md
-    digest: c92ef6f9ebc6c9bb0d5c04a45be8597c4b1b3f7bcf126eaddf7852825d8ca7a8
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/chang_credible/changecon.py
   rewrites:
@@ -732,13 +687,8 @@ lectures/cons_news.md:
   - series: advanced
     path: cons_news.md
     digest: e348acd0c50531f75b65282f23d2495e74faf13d4fd419d2e579a2286c383798
-  superseded:
-  - series: dp
-    path: cons_news.md
-    digest: 769229079040f9fd93f53d55d5b1219741a9a6aea0a348c7d0ef5a20e332da31
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/cons_smooth.md:
@@ -757,13 +707,8 @@ lectures/cross_product_trick.md:
   - series: intermediate
     path: cross_product_trick.md
     digest: 339e589d226f673ae5ec8d5da902778d4340fb5fe683b782b2ddc11495b92237
-  superseded:
-  - series: dp
-    path: cross_product_trick.md
-    digest: 339e589d226f673ae5ec8d5da902778d4340fb5fe683b782b2ddc11495b92237
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/debugging.md:
@@ -782,13 +727,8 @@ lectures/discrete_dp.md:
   - series: advanced
     path: discrete_dp.md
     digest: 40713b731d5bef142c49390cd004ed4890258166a0d4c393a825ede6f9899b8e
-  superseded:
-  - series: dp
-    path: discrete_dp.md
-    digest: 40713b731d5bef142c49390cd004ed4890258166a0d4c393a825ede6f9899b8e
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/discrete_dp/finite_dp_simple_og.png
   - _static/discrete_dp/finite_dp_simple_og2.png
@@ -833,13 +773,8 @@ lectures/dyn_stack.md:
   - series: advanced
     path: dyn_stack.md
     digest: 5c228df0a5e6f18aad5b2642f64c31c1c10df28910af434aef1a30f6b99d2b9f
-  superseded:
-  - series: dp
-    path: dyn_stack.md
-    digest: 5c228df0a5e6f18aad5b2642f64c31c1c10df28910af434aef1a30f6b99d2b9f
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/eig_circulant.md:
@@ -1316,13 +1251,8 @@ lectures/ifp_advanced.md:
   - series: intermediate
     path: ifp_advanced.md
     digest: 46107f290587bf6ce7d2a6a8c60db424c83fb45f0978295d04b1a8cd75993da1
-  superseded:
-  - series: dp
-    path: ifp_advanced.md
-    digest: 609edbee0503f199f0bfddd5cae27dfe602bedcce8a57ac1e397dc42009f5a4d
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -1334,13 +1264,8 @@ lectures/ifp_discrete.md:
   - series: intermediate
     path: ifp_discrete.md
     digest: f682b80bc0b0d2d57e6b803ed078c5b8f118e780b4e897fa5aac30b8448c9da6
-  superseded:
-  - series: dp
-    path: ifp_discrete.md
-    digest: f682b80bc0b0d2d57e6b803ed078c5b8f118e780b4e897fa5aac30b8448c9da6
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -1365,13 +1290,8 @@ lectures/ifp_egm.md:
   - series: intermediate
     path: ifp_egm.md
     digest: 743c023b0801d0f4b1cabd6f63368035c7fce11a1f038a30c7db550d5e1f36b0
-  superseded:
-  - series: dp
-    path: ifp_egm.md
-    digest: 55caf3340fb40ef5299d7fc440985172ec94e9c495552ab50c74b38a8dbf9f11
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -1396,13 +1316,8 @@ lectures/ifp_egm_transient_shocks.md:
   - series: intermediate
     path: ifp_egm_transient_shocks.md
     digest: 901acde648b4b471391d1fd73a4f0ae080b29974eed04cde59c6ac7313cf64da
-  superseded:
-  - series: dp
-    path: ifp_egm_transient_shocks.md
-    digest: a8df3aa52e6e2a9eeb123da30c6af849def7a425a43f38d73e7bd7fe50a118d8
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -1414,13 +1329,8 @@ lectures/ifp_opi.md:
   - series: intermediate
     path: ifp_opi.md
     digest: 6d065237901c8cc4b37e13396d66467c5f76a576a17e20b3a4e281d133e18925
-  superseded:
-  - series: dp
-    path: ifp_opi.md
-    digest: 6d065237901c8cc4b37e13396d66467c5f76a576a17e20b3a4e281d133e18925
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -1568,13 +1478,8 @@ lectures/inventory_q.md:
   - series: intermediate
     path: inventory_q.md
     digest: a6d622fbd14671daf3101a25b1d202ecd9e23ad572a77daeba4e9edbbddce022
-  superseded:
-  - series: dp
-    path: inventory_q.md
-    digest: a4a1789b0aebba6692f25c9483f68b1de809f6734b5a416f5a037c98ee75e4fb
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/inventory_ssd.md:
@@ -1658,13 +1563,8 @@ lectures/jv.md:
   - series: intermediate
     path: jv.md
     digest: 1a5c73c392d5fc108913ef756797cc2975908c87617aa404707ca417b42a0ec2
-  superseded:
-  - series: dp
-    path: jv.md
-    digest: 251f24c59118ea6220df9e31ae07119f92f6fda2df3ce85c573e7e1361a8b858
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -1768,13 +1668,8 @@ lectures/lagrangian_lqdp.md:
   - series: intermediate
     path: lagrangian_lqdp.md
     digest: a0435e3185b1fa81ff2f0e1030f84344c49ed705a2f1f47f9f6d97a72d42fe80
-  superseded:
-  - series: dp
-    path: lagrangian_lqdp.md
-    digest: 47517fbe0a5eec1d5e288af19743dbcaeb28755c86cf9bfe158ec5ed31f26f01
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/lake_model.md:
@@ -1960,13 +1855,8 @@ lectures/lq_inventories.md:
   - series: intermediate
     path: lq_inventories.md
     digest: 63cd01cf845cc3b5b4c28e863f587cf16d8a7f7b45e18950c9e8c90e5779bded
-  superseded:
-  - series: dp
-    path: lq_inventories.md
-    digest: 63cd01cf845cc3b5b4c28e863f587cf16d8a7f7b45e18950c9e8c90e5779bded
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/lq_mean_field_games.md:
@@ -2025,13 +1915,8 @@ lectures/lqcontrol.md:
   - series: intermediate
     path: lqcontrol.md
     digest: 4fcebb9b55ef08af05cb053dbad47e0b9e05b6fc7f8a559ead663fc61ef3c465
-  superseded:
-  - series: dp
-    path: lqcontrol.md
-    digest: d19f4ae70585f9fc122e755537a54fb280dfc9f87a5443a06958ef63cf469a42
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/lqcontrol/solution_lqc_ex1.png
   - _static/lqcontrol/solution_lqc_ex2.png
@@ -2055,13 +1940,8 @@ lectures/lqramsey.md:
   - series: advanced
     path: lqramsey.md
     digest: d873ea79ba364dd24cdb0e4401f7e75c1897c7c3e8339622fcc8f7d369bee9bf
-  superseded:
-  - series: dp
-    path: lqramsey.md
-    digest: d873ea79ba364dd24cdb0e4401f7e75c1897c7c3e8339622fcc8f7d369bee9bf
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/lqramsey/firenze.pdf
   rewrites:
@@ -2230,13 +2110,8 @@ lectures/markov_jump_lq.md:
   - series: advanced
     path: markov_jump_lq.md
     digest: af544e5cbbe2ca4bc6ee7e61937f4beb0f09ec12e88bbd1874c393a4eec43b51
-  superseded:
-  - series: dp
-    path: markov_jump_lq.md
-    digest: 0646b5ecfcb9e4edd41c298f8e082415f90a335065d68c58ad9d3468e255ed1f
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/markov_perf.md:
@@ -2306,13 +2181,8 @@ lectures/mccall_fitted_vfi.md:
   - series: intermediate
     path: mccall_fitted_vfi.md
     digest: f233d0a11b20263e0caf532021e565bbd8cecdefd303368e34bc0593d733d68d
-  superseded:
-  - series: dp
-    path: mccall_fitted_vfi.md
-    digest: e3de90c73a8770896c1a35fe0bfc8f2e98f2e05828d26180617715277f5bbd08
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -2324,13 +2194,8 @@ lectures/mccall_model.md:
   - series: intermediate
     path: mccall_model.md
     digest: a2752f6e58d15a399e2e611531e2b075d4e889947f904a41520c15e26f2a0160
-  superseded:
-  - series: dp
-    path: mccall_model.md
-    digest: 513e33f31e047312131de0983a3e06a500b5768b2f5900fcbad799651c5f9fb7
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -2342,13 +2207,8 @@ lectures/mccall_model_with_sep_markov.md:
   - series: intermediate
     path: mccall_model_with_sep_markov.md
     digest: ccb7530f8b60fb371f835ac1073e82a9500686367983e90e6d7b045359e413b8
-  superseded:
-  - series: dp
-    path: mccall_model_with_sep_markov.md
-    digest: 34f5ae674492de541b78cf586daf88851d6ed231c56b64ffa05a28377189a6c9
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -2360,13 +2220,8 @@ lectures/mccall_model_with_separation.md:
   - series: intermediate
     path: mccall_model_with_separation.md
     digest: 25f9cd2f157ea94cb3ef0f69ab6fde6fd2beb2a04d4026f876739b0349b194d1
-  superseded:
-  - series: dp
-    path: mccall_model_with_separation.md
-    digest: a7e57bf7d78a21e31acfb138b2536e244a9bfebd5bc512fea0f87ca45ac1094a
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -2378,13 +2233,8 @@ lectures/mccall_persist_trans.md:
   - series: intermediate
     path: mccall_persist_trans.md
     digest: 99da12637572735806c45842fa1190a0eedbdea78211a1abc542effe61000efb
-  superseded:
-  - series: dp
-    path: mccall_persist_trans.md
-    digest: 01aaa2b9476da6e045a19ebd785245acb3f77bb8c26c9163c16d21a612164ba3
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -2396,13 +2246,8 @@ lectures/mccall_q.md:
   - series: intermediate
     path: mccall_q.md
     digest: 96dc46004295622ebb07bc784943109c00d9768cdc58f564a24b359f870429e5
-  superseded:
-  - series: dp
-    path: mccall_q.md
-    digest: 1d74fa2d4ee18a28e1022e076d2bc2822b608254fd1a38bcac0dc4242d912bc5
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/mccall_risk.md:
@@ -2769,13 +2614,8 @@ lectures/odu.md:
   - series: intermediate
     path: odu.md
     digest: 95015586259d5a002aafcec3ef00c288bff8968cdf6f1b46af840326fd21d0bf
-  superseded:
-  - series: dp
-    path: odu.md
-    digest: e359251ed2a9c906e5956890f53f37efac4ba3237ec04a1d372f14951ea3632c
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/olg.md:
@@ -2863,13 +2703,8 @@ lectures/opt_tax_recur.md:
   - series: advanced
     path: opt_tax_recur.md
     digest: ba28f382aebedbc88011956ff477ae46ebcdaea7f9969b32578e07c5327f8fbe
-  superseded:
-  - series: dp
-    path: opt_tax_recur.md
-    digest: 53b9d7f1ab6950090229482165753ad4e171ea5a9bd3341d92730556d266f2ea
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/opt_tax_recur/crra_utility.py
   - _static/_shared/opt_tax_recur/log_utility.py
@@ -2961,13 +2796,8 @@ lectures/os.md:
   - series: intermediate
     path: os.md
     digest: 4b48ab4e73770d12c29a9dc32c05d84a114e803263c50a1b462e566e69a4757d
-  superseded:
-  - series: dp
-    path: os.md
-    digest: 5a267a10de911fabcb0155ee2a332753b0106c6fc9b8d3ae031e972d44b03e0c
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/os_egm.md:
@@ -2976,13 +2806,8 @@ lectures/os_egm.md:
   - series: intermediate
     path: os_egm.md
     digest: 98e8079178e9c5499b9b455c73e43fecdf60ef97c1c8ae47385a0cbede8e84d3
-  superseded:
-  - series: dp
-    path: os_egm.md
-    digest: ad4435c7eca7288b8216d0968a1720e9a347285e31f0d39a7df6d366a0f358f1
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/os_egm_jax.md:
@@ -2991,13 +2816,8 @@ lectures/os_egm_jax.md:
   - series: intermediate
     path: os_egm_jax.md
     digest: 44a03a37cfbed936a2088330c4275680da0370ad14a4380c89a75b744eb3c4ff
-  superseded:
-  - series: dp
-    path: os_egm_jax.md
-    digest: 06b6e18a3296e978b978503ca8e1c809ec0386f33e8878d3e3e699f5139db0c8
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets:
   - _static/_shared/_admonition/gpu.md
   rewrites:
@@ -3009,13 +2829,8 @@ lectures/os_numerical.md:
   - series: intermediate
     path: os_numerical.md
     digest: 7037f0003d74dda30773a4425ebd724871aa052c3f4ffa8294256c49f53b6283
-  superseded:
-  - series: dp
-    path: os_numerical.md
-    digest: 7037f0003d74dda30773a4425ebd724871aa052c3f4ffa8294256c49f53b6283
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/os_stochastic.md:
@@ -3024,13 +2839,8 @@ lectures/os_stochastic.md:
   - series: intermediate
     path: os_stochastic.md
     digest: 3ed430247f0bd1154b258555fb9f0981031886d69d9708ed41b80669b31faa3f
-  superseded:
-  - series: dp
-    path: os_stochastic.md
-    digest: c4eec8485da3931391d0c7b2f42c904da4e81e50deb80045f85eb317810d3319
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/os_time_iter.md:
@@ -3039,13 +2849,8 @@ lectures/os_time_iter.md:
   - series: intermediate
     path: os_time_iter.md
     digest: 44ebdf94f5d4260da014296bc45c0f85789955ff392a2dc6feddc8c0c8df4161
-  superseded:
-  - series: dp
-    path: os_time_iter.md
-    digest: d27b7af1e2dd2a8c2d92f37bf2af09d7d1bd565d3b2583c02c0b11cc131058ec
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/overborrowing.md:
@@ -3103,13 +2908,8 @@ lectures/perm_income.md:
   - series: intermediate
     path: perm_income.md
     digest: f3d103c352803d552997d9e2376db8bc9fc116ac362efc544c3be609f690642d
-  superseded:
-  - series: dp
-    path: perm_income.md
-    digest: 6c524d72ca25a4fd8d8a5593bae85d3018da70fee9474820b6405fbc8fe348f4
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/perm_income_cons.md:
@@ -3118,13 +2918,8 @@ lectures/perm_income_cons.md:
   - series: intermediate
     path: perm_income_cons.md
     digest: d2024dfba39a5dec505bb7fe07fd48111cda47c004a330a187cf881162bbb8aa
-  superseded:
-  - series: dp
-    path: perm_income_cons.md
-    digest: edfeca33dc3aaa0a04c57f2de5bf53e915d7960fd32b97f7acb0534ffd47e810
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/permanent_income_dles.md:
@@ -3587,13 +3382,8 @@ lectures/rs_inventory_q.md:
   - series: intermediate
     path: rs_inventory_q.md
     digest: adc8397196a13e59c35cab1d8c7af786a40cec5aaddec162e63f5ed5784890f4
-  superseded:
-  - series: dp
-    path: rs_inventory_q.md
-    digest: 697dd978247aa755bd450db25b2ee1d8e905087b9a51811e071935fc6b9d71ed
   promoted_at:
     intermediate: cc3b8563583c26f2385cdfc0db878d575ad628ca
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/samuelson.md:
@@ -3717,13 +3507,8 @@ lectures/short_path.md:
   - series: intro
     path: short_path.md
     digest: 1f128140aa71e0d62a9a9556ebe5db39bde1583b2bed5e6a1879f4018cc31671
-  superseded:
-  - series: dp
-    path: short_path.md
-    digest: 1f128140aa71e0d62a9a9556ebe5db39bde1583b2bed5e6a1879f4018cc31671
   promoted_at:
     intro: aeef79689098fa071399003fcddcf8b669698e4d
-    dp: 7bc75d37c8acf2a014cd6bb99a937ce0f5e20e88
   assets:
   - _static/short_path/graph.png
   - _static/short_path/graph2.png
@@ -3777,13 +3562,8 @@ lectures/smoothing.md:
   - series: advanced
     path: smoothing.md
     digest: 00a3434ea71f980fc8ef8ed16cb8ab6f6902cdfe6d1e83efa7d9af993a288c20
-  superseded:
-  - series: dp
-    path: smoothing.md
-    digest: 00a3434ea71f980fc8ef8ed16cb8ab6f6902cdfe6d1e83efa7d9af993a288c20
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/smoothing_tax.md:
@@ -3792,13 +3572,8 @@ lectures/smoothing_tax.md:
   - series: advanced
     path: smoothing_tax.md
     digest: 40c8d1199d75557091cd3c6c264e02611bf6837cd9af09f11498d6073da02989
-  superseded:
-  - series: dp
-    path: smoothing_tax.md
-    digest: 40c8d1199d75557091cd3c6c264e02611bf6837cd9af09f11498d6073da02989
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/social_security_depletion.md:
@@ -3946,13 +3721,8 @@ lectures/tax_smoothing_1.md:
   - series: advanced
     path: tax_smoothing_1.md
     digest: 895af81dafed7b08541ef03011b95fe0dc4f66d7895b43eb8f7f4f5b36f4a05b
-  superseded:
-  - series: dp
-    path: tax_smoothing_1.md
-    digest: 895af81dafed7b08541ef03011b95fe0dc4f66d7895b43eb8f7f4f5b36f4a05b
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/tax_smoothing_2.md:
@@ -3961,13 +3731,8 @@ lectures/tax_smoothing_2.md:
   - series: advanced
     path: tax_smoothing_2.md
     digest: 31e8ca45c229a7ca67c5401b5722d490be765c1421ebe5f13d970410d12459fa
-  superseded:
-  - series: dp
-    path: tax_smoothing_2.md
-    digest: 31e8ca45c229a7ca67c5401b5722d490be765c1421ebe5f13d970410d12459fa
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/tax_smoothing_3.md:
@@ -3976,13 +3741,8 @@ lectures/tax_smoothing_3.md:
   - series: advanced
     path: tax_smoothing_3.md
     digest: bf622f50aa43b2b58b15fa2ac1014f5793dda1286e8707376f4d0d03d016621f
-  superseded:
-  - series: dp
-    path: tax_smoothing_3.md
-    digest: bf622f50aa43b2b58b15fa2ac1014f5793dda1286e8707376f4d0d03d016621f
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/temptation_self_control.md:
@@ -4074,13 +3834,8 @@ lectures/un_insure.md:
   - series: advanced
     path: un_insure.md
     digest: f2fe2ea8750a374ea597637194b9e001ffa6dfdb86860e9e1aa8ef3e7e33a80f
-  superseded:
-  - series: dp
-    path: un_insure.md
-    digest: f2fe2ea8750a374ea597637194b9e001ffa6dfdb86860e9e1aa8ef3e7e33a80f
   promoted_at:
     advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
-    dp: afb26eabaf2d668a9b0a0476ef84119e5acefe12
   assets: []
   rewrites: []
 lectures/uncertainty_traps.md:
