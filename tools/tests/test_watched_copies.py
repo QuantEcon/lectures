@@ -29,7 +29,7 @@ import yaml
 
 from conftest import GIT_ID, TOOLS_DIR as TOOLS, git, lecture_text
 from test_switch_source import (
-    CASES, COMMON, EDITED, GPU_V1, POOL_VENN, SHARED_GPU, VENN, assets, estate, files, gpu_lecture, names_series,
+    CASES, COMMON, EDITED, GPU_V1, OWN, POOL_VENN, SHARED_GPU, VENN, assets, estate, files, gpu_lecture, names_series,
     promoted, sha256, today,
 )
 
@@ -329,6 +329,61 @@ def test_a_copy_taken_from_the_pool_with_the_pools_paths(make_repo, history):
     dc = repo.drift_check()
     assert dc.returncode == 0, dc.stdout
     assert jax_copy(dc) == []
+
+
+SHARED_VENN = "_static/_shared/pandas_panel/venn_diag.png"
+
+
+def test_a_copy_spelling_a_shared_figures_path_from_the_root(make_repo):
+    # Copilot's review of QuantEcon/lectures#158 (comment 4813809548): names
+    # uses pandas_panel's figure too, so the pool holds it in _shared/, under
+    # pandas_panel's name. intermediate's watched copy of pandas_panel takes
+    # the pool's edit, spelling the figure's path from the root. Its rewrites
+    # replayed leave that `/`; normalised for pandas_panel alone, the figure
+    # takes the lecture's own path, `_static/pandas_panel/`. Resolved to the
+    # path the entry's rewrites record for the file, it is the pool's text:
+    # `converged`, and `stale-copy` once the pool moves on. A copy that
+    # differs, spelt so, is still `diverged`.
+    repo = estate(make_repo)
+    repo.lecture("programming", "names", lecture_text("Names", refs=[OWN, COMMON, VENN]))
+    promoted(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert repo.entry("pandas_panel")["rewrites"] == [{"from": VENN, "to": SHARED_VENN}]
+    assert assets(repo)[SHARED_VENN]["sources"] == [{"series": "intermediate", "path": VENN}]
+    assert repo.drift_check().returncode == 0
+    commit_pool(repo, "programming's switch")
+
+    pool_edit(repo, "pandas_panel.md", "# Pandas panel", "# Pandas panel, edit A")
+    commit_pool(repo, "edit A")
+    repo.lecture("intermediate", "pandas_panel", lecture_text("Pandas panel, edit A", refs=["/" + VENN]))
+    dc = repo.drift_check()
+    assert dc.returncode == 0, dc.stdout
+    assert ("[converged] lectures/pandas_panel.md: the intermediate copy changed and now matches the pool's lecture "
+            "up to asset path spelling") in dc.stdout
+
+    pool_edit(repo, "pandas_panel.md", "edit A", "edit B")
+    commit_pool(repo, "edit B")
+    dc = repo.drift_check()
+    assert dc.returncode == 0, dc.stdout
+    assert "[stale-copy] lectures/pandas_panel.md: the intermediate copy" in dc.stdout
+
+    repo.lecture("intermediate", "pandas_panel",
+                 lecture_text("Pandas panel, edited in intermediate", refs=["/" + VENN]))
+    dc = repo.drift_check()
+    assert dc.returncode == 1
+    assert "[diverged] lectures/pandas_panel.md: the intermediate copy" in dc.stdout
+
+    # The rewrites are read as replay_rewrites reads them: a row that is no
+    # pair of strings, or whose `from` leaves the lectures tree, names no file.
+    loader = importlib.machinery.SourceFileLoader("qe_promote_recorded", str(repo.root / "tools" / "promote"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    promote = importlib.util.module_from_spec(spec)
+    loader.exec_module(promote)
+    assert promote.recorded_destinations({"rewrites": [
+        {"from": "/" + VENN, "to": SHARED_VENN}, "a row", {"from": 1, "to": "_static/one.png"},
+        {"from": "_static/none.png", "to": None}, {"from": "../outside.png", "to": "_static/outside.png"},
+    ]}) == {VENN: SHARED_VENN}
 
 
 def test_a_pool_file_that_is_gone_is_reported_and_its_copies_are_not_judged(make_repo):

@@ -867,7 +867,7 @@ class Plan:
         self.assets = []  # pool-relative destinations (sorted)
 
 
-def normalised_text(series: str, slug: str) -> str:
+def normalised_text(series: str, slug: str, recorded=None) -> str:
     """A copy's text with each local asset reference replaced by the pool
     path promotion would give it — the form two copies are COMPARED in.
 
@@ -877,6 +877,11 @@ def normalised_text(series: str, slug: str) -> str:
     copies that differ only there are one lecture. Comparison only: the pool
     text is always built by ``build_rewrites`` from the canonical copy. A
     reference that resolves to no file stays as written.
+
+    The path is the one this lecture alone would give the file, unless
+    ``recorded`` (``recorded_destinations``) names the file: then it is the
+    pool path the ledger records for it, ``_shared/`` when other lectures
+    use it too, which the copy cannot show.
     """
     root = mirror_lectures(series)
     text = read_text_exact(root / f"{slug}.md")
@@ -895,10 +900,27 @@ def normalised_text(series: str, slug: str) -> str:
         if kind == "link" and src_rel.endswith(".md"):
             continue
         if (root / src_rel).is_file():
-            pairs[literal] = plan_destination(src_rel, [slug])
+            pairs[literal] = (recorded or {}).get(src_rel) or plan_destination(src_rel, [slug])
     for frm, to in sorted(pairs.items(), key=lambda kv: (-len(kv[0]), kv[0])):
         text = text.replace(frm, to)
     return text
+
+
+def recorded_destinations(entry) -> dict:
+    """``{src_rel: pool path}``: the pool path a ledger entry's ``rewrites``
+    gave each file the copy the pool took refers to, keyed by the file
+    (``to_src_rel`` of the ``from``, as ``normalised_text`` resolves a
+    reference), so every spelling of a reference to it, from the root or
+    not, resolves to the recorded path. A hardcoded URL's ``from`` keys no
+    path a reference resolves to."""
+    found = {}
+    for r in entry.get("rewrites") or []:
+        if isinstance(r, dict) and isinstance(r.get("from"), str) and isinstance(r.get("to"), str):
+            try:
+                found[to_src_rel(r["from"])] = r["to"]
+            except PromoteError:
+                continue
+    return found
 
 
 def retire_remedy(slug: str, canonical) -> str:
@@ -2401,13 +2423,18 @@ def watched_lecture(slug: str, row, entry):
         rewritten = replay_rewrites(data.decode("utf-8"), entry.get("rewrites")).encode("utf-8")
     except UnicodeDecodeError:
         rewritten = None
-    exact = pool_bytes in (data, rewritten)
-    same = exact
-    if not same and rewritten is not None:
+    # Its asset paths normalised, each file the entry's rewrites name taking
+    # the pool path recorded for it, for the comparison and the history
+    # lookup alike: a figure the pool shares, spelt from the root, is then
+    # at its _shared/ path, not the path the lecture alone would give it.
+    normalised = None
+    if rewritten is not None:
         try:
-            same = normalised_text(series, slug) == pool_bytes.decode("utf-8")
+            normalised = normalised_text(series, slug, recorded_destinations(entry)).encode("utf-8")
         except (OSError, UnicodeDecodeError):
-            same = False
+            pass
+    exact = pool_bytes in (data, rewritten)
+    same = exact or normalised == pool_bytes
     digest = hashlib.sha256(data).hexdigest()
     pool_digest = hashlib.sha256(pool_bytes).hexdigest()
     accepted = row.get("pool")
@@ -2427,13 +2454,7 @@ def watched_lecture(slug: str, row, entry):
     # At any other version the pool's lecture has had (as it is, with its
     # rewrites replayed, or with its asset paths normalised): behind it, as
     # above.
-    texts = [data]
-    if rewritten is not None:
-        texts.append(rewritten)
-        try:
-            texts.append(normalised_text(series, slug).encode("utf-8"))
-        except (OSError, UnicodeDecodeError):
-            pass
+    texts = [t for t in (data, rewritten, normalised) if t is not None]
     if any(in_pool_history(f"{slug}.md", t) for t in texts):
         return "stale", False
     return "diverged", False
