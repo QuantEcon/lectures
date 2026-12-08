@@ -5,8 +5,8 @@ people edit it by pull request, and promote never writes its text or its
 bytes. Its records follow the pool (the nightly refresh keeps them current),
 its references are read from its text wherever a file's users are counted,
 and no check compares it with a series. The records here are made by
-``ScratchRepo.hand_switch``, as the switch for a series that owns lectures
-will write them.
+``ScratchRepo.hand_switch``, as ``tools/promote --switch`` writes them for a
+series that owns lectures (``test_switch_source.py`` holds the two equal).
 """
 
 import shutil
