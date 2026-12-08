@@ -251,6 +251,86 @@ def test_the_pools_history_is_its_branchs_not_a_pull_requests(make_repo):
     assert checkout["with"]["fetch-depth"] == 0
 
 
+@pytest.mark.parametrize("history", [True, False])
+def test_a_copy_taken_from_the_pool_with_the_pools_paths(make_repo, history):
+    # Copilot's review of QuantEcon/lectures#158 (comment 4813809522): jax's
+    # watched copy of numba takes the pool's text as it is, with the pool's
+    # path for the GPU admonition, and jax holds the file there, as its own
+    # site needs. Replaying the entry's rewrites spoils that path (the
+    # include's `from` is inside its `to`, so it gains `_static/_shared/`
+    # twice), and normalising moves it; read as it is, the copy is the pool's
+    # lecture: `converged`, and `stale-copy` once the pool moves on (at the
+    # row's baseline, with or without the pool's history; at a later
+    # version, from the history). A copy that differs in that spelling is
+    # still `diverged`; and an accepted variant the pool then takes as it is
+    # is current, not stale.
+    repo = switched(make_repo)
+    repo.lecture("jax", "numba", gpu_lecture("Numba"))
+    repo.toc("jax", ["kesten", "autodiff", "numba"])
+    assert repo.drift_check("--accept-toc", "jax").returncode == 0
+    res = repo.promote("--toc", "jax")
+    assert res.returncode == 0, res.stderr
+    assert repo.entry("numba")["rewrites"] == [{"from": "_admonition/gpu.md", "to": SHARED_GPU}]
+    repo.mirror_file("jax", SHARED_GPU, GPU_V1)
+
+    def commit(message):
+        if history:
+            commit_pool(repo, message)
+
+    def take_the_pools():
+        text = repo.pool("numba.md").read_text(encoding="utf-8")
+        assert f"{{include}} {SHARED_GPU}\n" in text
+        repo.lecture("jax", "numba", text)
+
+    def jax_copy(dc):
+        return [line for line in dc.stdout.splitlines() if "lectures/numba.md: the jax copy" in line]
+
+    commit("programming's switch")
+    take_the_pools()  # the pool's text at the row's baseline
+    dc = repo.drift_check()
+    assert dc.returncode == 0, dc.stdout
+    assert jax_copy(dc) == [
+        "  [converged] lectures/numba.md: the jax copy changed and now matches the pool's lecture exactly; "
+        "`tools/promote --accept-copy jax numba` records it as the copy's baseline"]
+
+    pool_edit(repo, "numba.md", "# Numba", "# Numba, edit A")
+    commit("edit A")
+    dc = repo.drift_check()
+    assert dc.returncode == 0, dc.stdout
+    assert [line.split(":")[0] for line in jax_copy(dc)] == ["  [stale-copy] lectures/numba.md"]
+
+    take_the_pools()  # edit A
+    dc = repo.drift_check()
+    assert dc.returncode == 0, dc.stdout
+    assert [line.split(":")[0] for line in jax_copy(dc)] == ["  [converged] lectures/numba.md"]
+    assert "matches the pool's lecture exactly" in jax_copy(dc)[0]
+
+    pool_edit(repo, "numba.md", "edit A", "edit B")
+    commit("edit B")
+    dc = repo.drift_check()
+    if history:
+        assert dc.returncode == 0, dc.stdout
+        assert [line.split(":")[0] for line in jax_copy(dc)] == ["  [stale-copy] lectures/numba.md"]
+    else:  # edit A is no baseline, and only the history holds it
+        assert [line.split(":")[0] for line in jax_copy(dc)] == ["  [diverged] lectures/numba.md"]
+
+    # jax's own edit, in the pool's spelling: drift.
+    variant = repo.pool("numba.md").read_text(encoding="utf-8").replace("# Numba, edit B", "# Numba, jax's own")
+    repo.lecture("jax", "numba", variant)
+    dc = repo.drift_check()
+    assert dc.returncode == 1
+    assert [line.split(":")[0] for line in jax_copy(dc)] == ["  [diverged] lectures/numba.md"]
+
+    # Accepted as a variant, then taken into the pool as it is: the copy,
+    # unchanged, is the pool's lecture as it stands, so current (nothing).
+    res = repo.promote("--accept-copy", "jax", "numba")
+    assert res.returncode == 0, res.stderr
+    repo.pool("numba.md").write_text(variant, encoding="utf-8")
+    dc = repo.drift_check()
+    assert dc.returncode == 0, dc.stdout
+    assert jax_copy(dc) == []
+
+
 def test_a_pool_file_that_is_gone_is_reported_and_its_copies_are_not_judged(make_repo):
     # A pool lecture or file that is gone is a violation of its own; the
     # names check and the watched copies of the file do not read it (S3 of

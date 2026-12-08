@@ -135,10 +135,10 @@ baseline (its ``digest``, and the pool as it was then: the row's ``pool``,
 else the switch's): unchanged and the pool's, nothing; unchanged while the
 pool moved on, or changed to an earlier version of the pool's (any the
 pool's git history holds, so the workflow fetches all of it),
-``stale-copy``, info; changed to the pool's text (its rewrites replayed, or
-its asset paths normalised), ``converged``, info; changed to text the pool
-never had, ``diverged`` (a
-file's, ``asset-diverged``), drift, whose issue says to port the change to
+``stale-copy``, info; changed to the pool's text (as it is, its rewrites
+replayed, or its asset paths normalised), ``converged``, info; changed
+to text the pool never had, ``diverged`` (a file's, ``asset-diverged``),
+drift, whose issue says to port the change to
 the pool, revert it in the series, or accept it as a variant with
 ``tools/promote --accept-copy``; gone, ``source-removed``, drift. A name
 the pool owns is in the names check too, with the pool's lecture as its

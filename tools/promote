@@ -2371,15 +2371,25 @@ def watched_lecture(slug: str, row, entry):
     (``row``, a row of ``entry``'s ``sources``), its pool file there:
 
     * ``current``: unchanged since it was recorded, and the pool's lecture
-      as it stands (``rewrites`` replayed, or its asset paths normalised), or
-      at a baseline accepted later (the row's ``pool``) that still holds;
+      as it stands (as it is, ``rewrites`` replayed, or its asset paths
+      normalised), or at a baseline accepted later (the row's ``pool``) that
+      still holds;
     * ``stale``: unchanged, while the pool's lecture is past it; or changed
       to an earlier version of the pool's lecture (as it was at its baseline,
       or any version in ``pool_history``), while the pool moved on;
-    * ``converged``: changed, and now the pool's lecture (``exact`` when the
-      rewrites alone make it so);
+    * ``converged``: changed, and now the pool's lecture (``exact`` when it
+      is the pool's text byte for byte, as it is or with the rewrites
+      replayed);
     * ``diverged``: changed to text the pool's lecture has never had;
-    * ``removed``: gone upstream."""
+    * ``removed``: gone upstream.
+
+    The copy is read as it is as well as with the rewrites replayed: one
+    taken from the pool already has the pool's paths, which replaying can
+    spoil (an ``_admonition/`` include's ``from`` is inside its own ``to``,
+    so it gains ``_static/_shared/`` twice) and normalising can move. One
+    test of being the pool's lecture serves both cases: a changed copy that
+    passes it is ``converged``, and an unchanged one ``current``, never
+    ``stale`` (Copilot's review of QuantEcon/lectures#158)."""
     series = str(row.get("series"))
     try:
         data = (mirror_lectures(series) / str(row.get("path") or f"{slug}.md")).read_bytes()
@@ -2391,7 +2401,7 @@ def watched_lecture(slug: str, row, entry):
         rewritten = replay_rewrites(data.decode("utf-8"), entry.get("rewrites")).encode("utf-8")
     except UnicodeDecodeError:
         rewritten = None
-    exact = rewritten == pool_bytes
+    exact = pool_bytes in (data, rewritten)
     same = exact
     if not same and rewritten is not None:
         try:
@@ -2408,21 +2418,24 @@ def watched_lecture(slug: str, row, entry):
     if same:
         return "converged", exact
     # Back at the pool's text as it was at its baseline (the switch's text,
-    # replayed, is the pool file then), while the pool moved on: stale.
+    # replayed, is the pool file then; a copy taken from the pool is it as
+    # it is), while the pool moved on: stale.
     baseline = accepted or switched.get("pool")
-    if baseline and pool_digest != baseline and rewritten is not None and (
-        hashlib.sha256(rewritten).hexdigest() == baseline
-    ):
+    replayed = hashlib.sha256(rewritten).hexdigest() if rewritten is not None else None
+    if baseline and pool_digest != baseline and baseline in (digest, replayed):
         return "stale", False
-    # At any other version the pool's lecture has had (as it is, or with its
-    # asset paths normalised): behind it, as above.
+    # At any other version the pool's lecture has had (as it is, with its
+    # rewrites replayed, or with its asset paths normalised): behind it, as
+    # above.
+    texts = [data]
     if rewritten is not None:
+        texts.append(rewritten)
         try:
-            texts = (rewritten, normalised_text(series, slug).encode("utf-8"))
+            texts.append(normalised_text(series, slug).encode("utf-8"))
         except (OSError, UnicodeDecodeError):
-            texts = (rewritten,)
-        if any(in_pool_history(f"{slug}.md", t) for t in texts):
-            return "stale", False
+            pass
+    if any(in_pool_history(f"{slug}.md", t) for t in texts):
+        return "stale", False
     return "diverged", False
 
 
