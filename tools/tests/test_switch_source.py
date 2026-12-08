@@ -1527,6 +1527,72 @@ def test_the_re_run_refuses_a_canonical_map_line_naming_the_series(make_repo):
     assert repo.drift_check().returncode == 0
 
 
+def last_source(make_repo):
+    """intro and programming own lectures, and dp republishes programming's
+    numba. intro is cut over, so programming is the last series that owns
+    lectures: once it is marked, no series is canonical-eligible."""
+    repo = make_repo(["intro", "programming", "dp"], consumers=("dp",))
+    repo.lecture("intro", "lake", lecture_text("Lake"))
+    for series in ("programming", "dp"):
+        repo.lecture(series, "numba", lecture_text("Numba"))
+    repo.lecture("programming", "names", lecture_text("Names"))
+    repo.toc("intro", ["lake"])
+    repo.toc("programming", ["numba", "names"])
+    repo.toc("dp", ["numba"])
+    for series in repo.order:
+        res = repo.promote("--toc", series)
+        assert res.returncode == 0, res.stdout + res.stderr
+    assert repo.drift_check("--accept-toc", *repo.order).returncode == 0
+    assert repo.promote("--switch", "intro").returncode == 0
+    return repo
+
+
+def test_the_last_series_to_cut_over_switches_again(make_repo):
+    # Once programming, the last series that owns lectures, is marked, no
+    # series is left to promote from. A promotion run says so (a usage
+    # error), as before; the switch is not a promotion run. It completes a
+    # mark written by hand, re-runs and takes --accept-pin for the last
+    # series as for any other, and a consumer still switches after it.
+    repo = last_source(make_repo)
+    pin = repo.pin("programming")
+    path = repo.root / "sync" / "manifest.yml"
+    stanza = "  programming:\n    repo: test/programming\n"
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        stanza, stanza + f"    cutover: {{date: '2026-12-10', pin: {pin}}}\n"), encoding="utf-8")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.endswith(f"cut over at {pin} (2026-12-10), the mark written by hand; no file in lectures/ "
+                               "changed\n")
+    assert repo.entry("numba")["canonical"] == "pool" and names_series(repo, "programming") == []
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"programming: already cut over at {pin} (2026-12-10), at its pin; no file in lectures/ "
+                          "changed\n")
+
+    repo.lecture("programming", "numba", lecture_text("Numba, revised after the switch"))
+    repo.move_pin("programming")
+    moved = repo.pin("programming")
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert "and 1 switched lecture changed in programming since" in res.stderr
+    res = repo.promote("--switch", "programming", "--accept-pin")
+    assert res.returncode == 0, res.stderr
+    marks = yaml.safe_load(path.read_text(encoding="utf-8"))["series"]
+    assert marks["programming"]["cutover"] == {
+        "date": "2026-12-10", "pin": pin, "accepted": {"pin": moved, "date": today()},
+    }
+
+    for args in (["--refresh"], ["numba"], ["--toc", "dp"]):
+        res = repo.promote(*args)
+        assert res.returncode == 2
+        assert "every canonical-eligible series is excluded — nothing can be promoted." in res.stderr
+    res = repo.promote("--switch", "dp")
+    assert res.returncode == 0, res.stderr
+    assert repo.drift_check().returncode == 0
+
+
 def test_a_hand_written_mark_completes_the_switch(make_repo):
     # A stanza the switch cannot edit: it writes nothing and prints the line;
     # written by hand, at the pin, the re-run completes the switch and leaves

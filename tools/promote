@@ -3134,7 +3134,11 @@ def main(argv=None):
     live = [s for s in order if s not in marks]
     considered = [s for s in live if s not in excluded]
     eligible = [s for s in considered if s not in consumers]
-    if not eligible:
+    # A promotion run needs a series to promote from; the switch does not
+    # (it reads the series it switches, `read` below), so it still runs once
+    # the last series that owns lectures is cut over: a re-run, --accept-pin,
+    # or the completion of a mark written by hand.
+    if not eligible and not args.switch:
         parser.error(
             "every canonical-eligible series is excluded — nothing can be promoted."
         )
