@@ -1426,6 +1426,60 @@ def test_the_re_run_says_what_it_did_not_compare(make_repo):
     assert repo.ledger_path.read_bytes() == ledger
 
 
+def test_the_re_run_refuses_a_canonical_map_line_naming_the_series(make_repo):
+    # A sync/canonical.yml line naming programming, back after its switch (a
+    # pull request from before the cutover, merged after it, say): the
+    # records disagree with the mark (the drift-check's `cutover-record`), and
+    # the refresh sends the operator to the switch. The re-run refuses it, as
+    # R2 does at the switch, before its own path and before the records-back
+    # refusal, with the remedy for a cut-over series: remove the line.
+    repo = promoted(estate(make_repo))
+    stale = repo.ledger()["lectures/numba.md"]
+    assert repo.promote("--switch", "programming").returncode == 0
+    pin = repo.pin("programming")
+    switched = repo.ledger_path.read_bytes()
+    repo.write_canonical_map({"numba": "programming"})
+    res = repo.drift_check()
+    assert res.returncode == 2 and "[cutover-record]" in res.stdout
+    assert ("sync/canonical.yml names programming for numba, and programming is cut over: run `tools/promote "
+            "--switch programming`") in res.stdout
+    res = repo.promote("--refresh")
+    assert res.returncode == 1 and "For programming, run `tools/promote --switch programming`.\n" in res.stderr
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    refused = (
+        "error: programming is cut over (`cutover:` in sync/manifest.yml), but sync/canonical.yml names it:\n"
+        "       [sync/canonical.yml] names programming for numba\n"
+        "       Remove the line: a cut-over series' lectures are the pool's and no run reads its copies, so a line "
+        "naming it settles no collision. Then run `tools/promote --switch programming` again.\n"
+    )
+    assert res.stderr == refused + "       Nothing was written.\n"
+    assert files(repo) == before
+
+    # Beside records that came back too: both are said, each with its remedy.
+    restored = yaml.safe_load(switched)
+    restored["lectures/numba.md"] = stale
+    repo.ledger_path.write_text(yaml.safe_dump(restored, sort_keys=False), encoding="utf-8")
+    before = files(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr.startswith(refused + "error: programming is cut over (`cutover:` in sync/manifest.yml), and 3 "
+                                 "lectures switched from it are the pool's, but programming's records are back")
+    assert res.stderr.count("Nothing was written.") == 1 and "Revert its merge commit" in res.stderr
+    assert files(repo) == before
+
+    repo.ledger_path.write_bytes(switched)
+    (repo.root / "sync" / "canonical.yml").unlink()
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"programming: already cut over at {pin} ({today()}), at its pin; no file in lectures/ "
+                          "changed\n")
+    assert repo.drift_check().returncode == 0
+
+
 def test_a_hand_written_mark_completes_the_switch(make_repo):
     # A stanza the switch cannot edit: it writes nothing and prints the line;
     # written by hand, at the pin, the re-run completes the switch and leaves

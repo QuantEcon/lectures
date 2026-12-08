@@ -2368,7 +2368,9 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     their files, and lectures the series added since, are not compared, and
     every accepted pin says so, with the diff to read. The mark's ``pin``
     and the ``switched_at`` records never change: the page-history boundary
-    stays where it is."""
+    stays where it is. A ``sync/canonical.yml`` line naming the series is
+    refused on a re-run too, and beside records that came back, with the
+    remedy for a cut-over series: remove the line."""
     pin = ((state.get(series) or {}).get("sha") or "").strip()
     if not pin:
         sys.stderr.write(f"error: no pinned SHA for '{series}' in {STATE_PATH.name}: the mark records it; run `tools/sync --update {series}` first.\n")
@@ -2410,7 +2412,32 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             "mark could move the page-history boundary. Nothing was written.\n"
         )
         return 1
-    if mark is not None and (owned or rows or pins or files or watched):
+    records = bool(owned or rows or pins or files or watched)
+    # A cut-over series (marked, its lectures switched or its records gone)
+    # is named by no sync/canonical.yml line: `main` leaves the series' own
+    # mark problems to the switch, so it checks them here, before the re-run
+    # and the records-back refusal below, neither of which reaches R2. The
+    # first switch (no mark, or a mark written by hand beside the records)
+    # meets the line at R2, with R2's remedy.
+    if mark is not None and (switched_before or not records):
+        map_lines = [slug for slug, named in sorted(canonical_map.items()) if named == series]
+        if map_lines:
+            sys.stderr.write(
+                f"error: {series} is cut over (`{CUTOVER_FIELD}:` in sync/manifest.yml), but "
+                f"{CANONICAL_MAP_PATH.relative_to(REPO_ROOT).as_posix()} names it:\n"
+            )
+            for slug in map_lines:
+                sys.stderr.write(f"       [{CANONICAL_MAP_PATH.relative_to(REPO_ROOT).as_posix()}] names {series} for {slug}\n")
+            sys.stderr.write(
+                f"       Remove {'the line' if len(map_lines) == 1 else 'each line'}: a cut-over series' lectures are "
+                "the pool's and no run reads its copies, so a line naming it settles no collision. Then run "
+                f"`tools/promote --switch {series}` again.\n"
+            )
+            if not (switched_before and records):
+                sys.stderr.write("       Nothing was written.\n")
+                return 1
+            # The records are back too: the refusal below says so, and how.
+    if mark is not None and records:
         held = []
         counts = [
             plural(len(owned), "lecture") + f" canonical in {series}" if owned else "",
@@ -2441,7 +2468,7 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                 "the mark's pin, the boundary, alone.\n",
             ))
             return 1
-    if mark is not None and not (owned or rows or pins or files or watched):
+    if mark is not None and not records:
         return switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, accept_pin)
     if accept_pin:
         sys.stderr.write(
