@@ -917,15 +917,14 @@ def test_switch_refuses_a_shared_file_no_other_series_holds_at_the_pools_version
     assert assets(repo)[SHARED_GPU]["sources"] == [stale[1], {"series": "jax", "path": "_admonition/gpu.md"}]
 
 
-def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
-    # R4 with a copy recorded as a different file under the name (`differs`):
-    # intermediate holds programming's growth, with its own figure under the
-    # figure's name, and jax's growth_jax uses programming's figure.
-    # programming redraws it (jax's copy falls behind), and intermediate then
-    # takes the redrawn figure. Its copy is at the pool's version, which
-    # promote judges afresh each run (the drift-check's `asset-caught-up`);
-    # the switch does too, before the refresh records it, so the file moves to
-    # intermediate, its row recorded as current.
+def differs_caught_up(make_repo):
+    """R4 with a copy recorded as a different file under the name
+    (`differs`): intermediate holds programming's growth, with its own figure
+    under the figure's name, and jax's growth_jax uses programming's figure.
+    programming redraws it (jax's copy falls behind), and intermediate then
+    takes the redrawn figure, before the refresh records it. Returns the
+    repo, the figure's path in the series and in the pool, and the file's
+    rows as the refresh left them."""
     fig = "_static/lecture_specific/growth/fig.png"
     shared = "_static/_shared/growth/fig.png"
     repo = promoted(estate(make_repo))
@@ -949,6 +948,16 @@ def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
     repo.move_pin("intermediate")
     assert (f"[asset-caught-up] lectures/{shared}: the intermediate copy now matches the pool's version"
             in repo.drift_check().stdout)
+    return repo, fig, shared, stale
+
+
+def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
+    # intermediate's copy, recorded as a different file under the name, is at
+    # the pool's version, which promote judges afresh each run (the
+    # drift-check's `asset-caught-up`); the switch does too, before the
+    # refresh records it, so the file moves to intermediate, its row recorded
+    # as current.
+    repo, fig, shared, stale = differs_caught_up(make_repo)
 
     res = repo.promote("--switch", "programming")
 
@@ -962,6 +971,28 @@ def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
     assert record["sources"] == [{"series": "intermediate", "path": fig}, stale[2]]
     assert names_series(repo, "programming") == []
     assert repo.drift_check().returncode == 0
+
+
+def test_a_caught_up_different_file_in_a_series_left_out_is_not_read(make_repo):
+    # The same copy, with intermediate left out of the run (`--exclude`): the
+    # run does not read it, so it is not taken, and the refusal says so,
+    # rather than that intermediate holds a different file, whose remedy (a
+    # copy brought up to the pool's version upstream) is already met. Run
+    # without the exclusion, the switch takes it (above).
+    repo, _, shared, _ = differs_caught_up(make_repo)
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming", "--exclude", "intermediate")
+
+    assert res.returncode == 1
+    assert (f"       [lectures/{shared}] is canonical in programming and still used by growth_jax from other "
+            "series, and no other series it is recorded in holds the pool's version (intermediate's copy is not read "
+            "in this run; jax's copy is not the pool's version): bring a copy up to the pool's version upstream, so "
+            "the file has a source once programming is no longer read\n") in res.stderr
+    assert "holds a different file under the name" not in res.stderr
+    assert files(repo) == before
+    assert repo.promote("--switch", "programming").returncode == 0
+    assert assets(repo)[shared]["canonical"] == "intermediate"
 
 
 def test_switch_lists_what_it_leaves_guarded(make_repo):

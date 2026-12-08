@@ -3066,10 +3066,12 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                     # ``asset_version`` judges afresh each run), has caught up.
                     found = item
                     break
-                if item.get("differs"):
-                    lagging.append(f"{other} holds a different file under the name")
-                elif not in_run:
+                # A copy this run does not read is said to be so first: a
+                # different file under the name, read, might have caught up.
+                if not in_run:
                     lagging.append(f"{other}'s copy is not read in this run")
+                elif item.get("differs"):
+                    lagging.append(f"{other} holds a different file under the name")
                 elif not f.is_file():
                     lagging.append(f"{other}'s copy is gone upstream")
                 else:
