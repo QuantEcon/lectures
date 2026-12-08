@@ -910,6 +910,53 @@ def test_switch_refuses_a_shared_file_no_other_series_holds_at_the_pools_version
     assert assets(repo)[SHARED_GPU]["sources"] == [stale[1], {"series": "jax", "path": "_admonition/gpu.md"}]
 
 
+def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
+    # R4 with a copy recorded as a different file under the name (`differs`):
+    # intermediate holds programming's growth, with its own figure under the
+    # figure's name, and jax's growth_jax uses programming's figure.
+    # programming redraws it (jax's copy falls behind), and intermediate then
+    # takes the redrawn figure. Its copy is at the pool's version, which
+    # promote judges afresh each run (the drift-check's `asset-caught-up`);
+    # the switch does too, before the refresh records it, so the file moves to
+    # intermediate, its row recorded as current.
+    fig = "_static/lecture_specific/growth/fig.png"
+    shared = "_static/_shared/growth/fig.png"
+    repo = promoted(estate(make_repo))
+    for series in ("programming", "intermediate"):
+        repo.lecture(series, "growth", lecture_text("Growth", refs=[fig]))
+    repo.lecture("jax", "growth_jax", lecture_text("Growth in JAX", refs=[fig]))
+    for series in ("programming", "jax"):
+        repo.mirror_file(series, fig, b"the growth figure")
+    repo.mirror_file("intermediate", fig, b"intermediate's own figure, a different file")
+    assert repo.promote("growth", "growth_jax").returncode == 0
+    repo.mirror_file("programming", fig, b"the growth figure, redrawn")  # programming leads; jax falls behind
+    repo.move_pin("programming")
+    assert repo.promote("--refresh").returncode == 0
+    stale = assets(repo)[shared]["sources"]
+    assert [(i["series"], sorted(i)) for i in stale] == [
+        ("programming", ["path", "series"]),
+        ("intermediate", ["differs", "digest", "path", "series"]),
+        ("jax", ["digest", "path", "series", "stale_since"]),
+    ]
+    repo.mirror_file("intermediate", fig, b"the growth figure, redrawn")  # caught up; the refresh is pending
+    repo.move_pin("intermediate")
+    assert (f"[asset-caught-up] lectures/{shared}: the intermediate copy now matches the pool's version"
+            in repo.drift_check().stdout)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert f"[{shared}] canonical moved: programming -> intermediate (still used by growth_jax)\n" in res.stdout
+    record = assets(repo)[shared]
+    assert record["canonical"] == "intermediate"
+    assert record["digest"] == sha256(b"the growth figure, redrawn")
+    # The flag and the old digest go, as for a stale copy that caught up;
+    # jax's row stays as it was.
+    assert record["sources"] == [{"series": "intermediate", "path": fig}, stale[2]]
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+
 def test_switch_lists_what_it_leaves_guarded(make_repo):
     # C1-11: programming's copies of lectures canonical elsewhere are no longer
     # recorded, each listed, with a word when the copy had changed (the

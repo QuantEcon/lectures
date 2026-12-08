@@ -2640,17 +2640,22 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             for item in sorted(rest, key=lambda i: order.index(i.get("series")) if i.get("series") in order else len(order)):
                 other = item.get("series")
                 f = mirror_lectures(str(other)) / str(item.get("path"))
+                in_run = other in considered and other not in consumers
+                if in_run and f.is_file() and sha256_file(f) == recorded:
+                    # A copy read in this run at the pool's version holds it,
+                    # whatever its row says: one recorded as behind, or as a
+                    # different file under the name (``differs``, which
+                    # ``asset_version`` judges afresh each run), has caught up.
+                    found = item
+                    break
                 if item.get("differs"):
                     lagging.append(f"{other} holds a different file under the name")
-                elif other not in considered or other in consumers:
+                elif not in_run:
                     lagging.append(f"{other}'s copy is not read in this run")
                 elif not f.is_file():
                     lagging.append(f"{other}'s copy is gone upstream")
-                elif sha256_file(f) != recorded:
-                    lagging.append(f"{other}'s copy is not the pool's version")
                 else:
-                    found = item
-                    break
+                    lagging.append(f"{other}'s copy is not the pool's version")
             if found is None:
                 reasons.append((
                     f"lectures/{dest}",
