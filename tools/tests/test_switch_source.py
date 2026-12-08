@@ -1565,6 +1565,45 @@ def test_the_re_run_refuses_a_canonical_map_line_naming_the_series(make_repo):
     assert repo.drift_check().returncode == 0
 
 
+def test_a_series_that_owned_nothing_refuses_a_canonical_map_line_on_a_re_run(make_repo):
+    # A series that owned no lecture at its switch (its one lecture canonical
+    # in intro, its copy recorded there) has none switched from it, and no
+    # records once it is cut over. A sync/canonical.yml line naming it is
+    # still the line of a cut-over series: refused on a re-run, not passed
+    # over by the re-run's own path.
+    repo = make_repo(["intro", "programming"])
+    for series in repo.order:
+        repo.lecture(series, "lake", lecture_text("Lake"))
+        repo.toc(series, ["lake"])
+        assert repo.promote("--toc", series).returncode == 0
+    assert repo.drift_check("--accept-toc", *repo.order).returncode == 0
+    assert repo.entry("lake")["canonical"] == "intro"
+    assert repo.promote("--switch", "programming").returncode == 0
+    pin = repo.pin("programming")
+    assert names_series(repo, "programming") == []
+    assert "switched_at" not in repo.entry("lake")
+    repo.write_canonical_map({"lake": "programming"})
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming is cut over (`cutover:` in sync/manifest.yml), but sync/canonical.yml names it:\n"
+        "       [sync/canonical.yml] names programming for lake\n"
+        "       Remove the line: a cut-over series' lectures are the pool's and no run reads its copies, so a line "
+        "naming it settles no collision. Then run `tools/promote --switch programming` again.\n"
+        "       Nothing was written.\n"
+    )
+    assert files(repo) == before
+
+    (repo.root / "sync" / "canonical.yml").unlink()
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"programming: already cut over at {pin} ({today()}), at its pin; no file in lectures/ "
+                          "changed\n")
+
+
 def last_source(make_repo):
     """intro and programming own lectures, and dp republishes programming's
     numba. intro is cut over, so programming is the last series that owns
@@ -1669,6 +1708,38 @@ def test_a_hand_written_mark_completes_the_switch(make_repo):
     assert path.read_text(encoding="utf-8") == plain.replace(stanza, block.replace(typo, pin))
     assert repo.entry("numba")["canonical"] == "pool"
     assert repo.drift_check().returncode == 0
+
+
+def test_a_hand_written_mark_beside_a_canonical_map_line_meets_r2(make_repo):
+    # A mark written by hand beside the records is a first switch, not yet
+    # done: a sync/canonical.yml line naming the series meets R2, with R2's
+    # remedy (settle the collision upstream, then delete the line), as it
+    # would with no mark. The remedy for a cut-over series' line (remove it)
+    # would leave the collision unsettled and the lecture interim.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "mccall_model", lecture_text("A different McCall"))
+    repo.write_canonical_map({"mccall_model": "programming"})
+    assert repo.promote("mccall_model").returncode == 0
+    assert repo.entry("mccall_model")["interim"] is True
+    unmarked = repo.promote("--switch", "programming")
+    path = repo.root / "sync" / "manifest.yml"
+    stanza = "  programming:\n    repo: test/programming\n"
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        stanza, stanza + f"    cutover: {{date: '2026-12-10', pin: {repo.pin('programming')}}}\n"), encoding="utf-8")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == unmarked.returncode == 1
+    assert res.stderr == unmarked.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [sync/canonical.yml] names programming for mccall_model: settle the collision it settles upstream "
+        "(a rename or a merge) and delete the line first, since after the switch no series' copy competes for the "
+        "name\n"
+        "       [lectures/mccall_model.md] is interim: canonical in programming over differing copies "
+        "(intermediate) by sync/canonical.yml; settle the collision upstream first\n"
+    )
+    assert files(repo) == before
 
 
 def test_a_hand_written_mark_beside_lagging_pins_says_to_take_its_line_out(make_repo):
