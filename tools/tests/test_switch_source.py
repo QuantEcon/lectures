@@ -917,6 +917,53 @@ def test_switch_refuses_a_shared_file_no_other_series_holds_at_the_pools_version
     assert assets(repo)[SHARED_GPU]["sources"] == [stale[1], {"series": "jax", "path": "_admonition/gpu.md"}]
 
 
+def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
+    # R4 with a copy recorded as a different file under the name (`differs`):
+    # intermediate holds programming's growth, with its own figure under the
+    # figure's name, and jax's growth_jax uses programming's figure.
+    # programming redraws it (jax's copy falls behind), and intermediate then
+    # takes the redrawn figure. Its copy is at the pool's version, which
+    # promote judges afresh each run (the drift-check's `asset-caught-up`);
+    # the switch does too, before the refresh records it, so the file moves to
+    # intermediate, its row recorded as current.
+    fig = "_static/lecture_specific/growth/fig.png"
+    shared = "_static/_shared/growth/fig.png"
+    repo = promoted(estate(make_repo))
+    for series in ("programming", "intermediate"):
+        repo.lecture(series, "growth", lecture_text("Growth", refs=[fig]))
+    repo.lecture("jax", "growth_jax", lecture_text("Growth in JAX", refs=[fig]))
+    for series in ("programming", "jax"):
+        repo.mirror_file(series, fig, b"the growth figure")
+    repo.mirror_file("intermediate", fig, b"intermediate's own figure, a different file")
+    assert repo.promote("growth", "growth_jax").returncode == 0
+    repo.mirror_file("programming", fig, b"the growth figure, redrawn")  # programming leads; jax falls behind
+    repo.move_pin("programming")
+    assert repo.promote("--refresh").returncode == 0
+    stale = assets(repo)[shared]["sources"]
+    assert [(i["series"], sorted(i)) for i in stale] == [
+        ("programming", ["path", "series"]),
+        ("intermediate", ["differs", "digest", "path", "series"]),
+        ("jax", ["digest", "path", "series", "stale_since"]),
+    ]
+    repo.mirror_file("intermediate", fig, b"the growth figure, redrawn")  # caught up; the refresh is pending
+    repo.move_pin("intermediate")
+    assert (f"[asset-caught-up] lectures/{shared}: the intermediate copy now matches the pool's version"
+            in repo.drift_check().stdout)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert f"[{shared}] canonical moved: programming -> intermediate (still used by growth_jax)\n" in res.stdout
+    record = assets(repo)[shared]
+    assert record["canonical"] == "intermediate"
+    assert record["digest"] == sha256(b"the growth figure, redrawn")
+    # The flag and the old digest go, as for a stale copy that caught up;
+    # jax's row stays as it was.
+    assert record["sources"] == [{"series": "intermediate", "path": fig}, stale[2]]
+    assert names_series(repo, "programming") == []
+    assert repo.drift_check().returncode == 0
+
+
 def test_switch_lists_what_it_leaves_guarded(make_repo):
     # C1-11: programming's copies of lectures canonical elsewhere are no longer
     # recorded, each listed, with a word when the copy had changed (the
@@ -1431,6 +1478,126 @@ def test_the_re_run_says_what_it_did_not_compare(make_repo):
             "compared;") in res.stdout
     assert not_compared(pin, moved) + "\n" in res.stdout
     assert repo.ledger_path.read_bytes() == ledger
+
+
+def test_the_re_run_refuses_a_canonical_map_line_naming_the_series(make_repo):
+    # A sync/canonical.yml line naming programming, back after its switch (a
+    # pull request from before the cutover, merged after it, say): the
+    # records disagree with the mark (the drift-check's `cutover-record`), and
+    # the refresh sends the operator to the switch. The re-run refuses it, as
+    # R2 does at the switch, before its own path and before the records-back
+    # refusal, with the remedy for a cut-over series: remove the line.
+    repo = promoted(estate(make_repo))
+    stale = repo.ledger()["lectures/numba.md"]
+    assert repo.promote("--switch", "programming").returncode == 0
+    pin = repo.pin("programming")
+    switched = repo.ledger_path.read_bytes()
+    repo.write_canonical_map({"numba": "programming"})
+    res = repo.drift_check()
+    assert res.returncode == 2 and "[cutover-record]" in res.stdout
+    assert ("sync/canonical.yml names programming for numba, and programming is cut over: run `tools/promote "
+            "--switch programming`") in res.stdout
+    res = repo.promote("--refresh")
+    assert res.returncode == 1 and "For programming, run `tools/promote --switch programming`.\n" in res.stderr
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    refused = (
+        "error: programming is cut over (`cutover:` in sync/manifest.yml), but sync/canonical.yml names it:\n"
+        "       [sync/canonical.yml] names programming for numba\n"
+        "       Remove the line: a cut-over series' lectures are the pool's and no run reads its copies, so a line "
+        "naming it settles no collision. Then run `tools/promote --switch programming` again.\n"
+    )
+    assert res.stderr == refused + "       Nothing was written.\n"
+    assert files(repo) == before
+
+    # Beside records that came back too: both are said, each with its remedy.
+    restored = yaml.safe_load(switched)
+    restored["lectures/numba.md"] = stale
+    repo.ledger_path.write_text(yaml.safe_dump(restored, sort_keys=False), encoding="utf-8")
+    before = files(repo)
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert res.stderr.startswith(refused + "error: programming is cut over (`cutover:` in sync/manifest.yml), and 3 "
+                                 "lectures switched from it are the pool's, but programming's records are back")
+    assert res.stderr.count("Nothing was written.") == 1 and "Revert its merge commit" in res.stderr
+    assert files(repo) == before
+
+    repo.ledger_path.write_bytes(switched)
+    (repo.root / "sync" / "canonical.yml").unlink()
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"programming: already cut over at {pin} ({today()}), at its pin; no file in lectures/ "
+                          "changed\n")
+    assert repo.drift_check().returncode == 0
+
+
+def last_source(make_repo):
+    """intro and programming own lectures, and dp republishes programming's
+    numba. intro is cut over, so programming is the last series that owns
+    lectures: once it is marked, no series is canonical-eligible."""
+    repo = make_repo(["intro", "programming", "dp"], consumers=("dp",))
+    repo.lecture("intro", "lake", lecture_text("Lake"))
+    for series in ("programming", "dp"):
+        repo.lecture(series, "numba", lecture_text("Numba"))
+    repo.lecture("programming", "names", lecture_text("Names"))
+    repo.toc("intro", ["lake"])
+    repo.toc("programming", ["numba", "names"])
+    repo.toc("dp", ["numba"])
+    for series in repo.order:
+        res = repo.promote("--toc", series)
+        assert res.returncode == 0, res.stdout + res.stderr
+    assert repo.drift_check("--accept-toc", *repo.order).returncode == 0
+    assert repo.promote("--switch", "intro").returncode == 0
+    return repo
+
+
+def test_the_last_series_to_cut_over_switches_again(make_repo):
+    # Once programming, the last series that owns lectures, is marked, no
+    # series is left to promote from. A promotion run says so (a usage
+    # error), as before; the switch is not a promotion run. It completes a
+    # mark written by hand, re-runs and takes --accept-pin for the last
+    # series as for any other, and a consumer still switches after it.
+    repo = last_source(make_repo)
+    pin = repo.pin("programming")
+    path = repo.root / "sync" / "manifest.yml"
+    stanza = "  programming:\n    repo: test/programming\n"
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        stanza, stanza + f"    cutover: {{date: '2026-12-10', pin: {pin}}}\n"), encoding="utf-8")
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.endswith(f"cut over at {pin} (2026-12-10), the mark written by hand; no file in lectures/ "
+                               "changed\n")
+    assert repo.entry("numba")["canonical"] == "pool" and names_series(repo, "programming") == []
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"programming: already cut over at {pin} (2026-12-10), at its pin; no file in lectures/ "
+                          "changed\n")
+
+    repo.lecture("programming", "numba", lecture_text("Numba, revised after the switch"))
+    repo.move_pin("programming")
+    moved = repo.pin("programming")
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert "and 1 switched lecture changed in programming since" in res.stderr
+    res = repo.promote("--switch", "programming", "--accept-pin")
+    assert res.returncode == 0, res.stderr
+    marks = yaml.safe_load(path.read_text(encoding="utf-8"))["series"]
+    assert marks["programming"]["cutover"] == {
+        "date": "2026-12-10", "pin": pin, "accepted": {"pin": moved, "date": today()},
+    }
+
+    for args in (["--refresh"], ["numba"], ["--toc", "dp"]):
+        res = repo.promote(*args)
+        assert res.returncode == 2
+        assert "every canonical-eligible series is excluded — nothing can be promoted." in res.stderr
+    res = repo.promote("--switch", "dp")
+    assert res.returncode == 0, res.stderr
+    assert repo.drift_check().returncode == 0
 
 
 def test_a_hand_written_mark_completes_the_switch(make_repo):

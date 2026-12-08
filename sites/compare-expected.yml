@@ -7,7 +7,10 @@
 # The entries below were calibrated on 2026-12-03 against intermediate's
 # release publish-2026nov30b (QuantEcon/lecture-python.myst at 3437219),
 # compared with the monorepo's build of intermediate at QuantEcon/lectures
-# 9728988 (site-build run 47031722447).
+# 9728988 (site-build run 47031722447). The pool layout entry took the
+# shared folder on 2026-12-04, from the five shadow runs of that day
+# (shadow.yml runs 47297474274, 47298928898, 47298933116, 47298937733 and
+# 47298942886, at QuantEcon/lectures 7db0fd8).
 
 - reason: >-
     The pool's merged bibliography (QuantEcon/lectures#28) numbers its
@@ -47,11 +50,19 @@
 - reason: >-
     The pool keeps a lecture's files in _static/<slug>/ where the series
     kept them in _static/lecture_specific/<slug>/ (the promote tool's
-    layout), so a link to one of them, such as a figure in a notebook,
-    differs by that folder. That the old addresses keep working after a
-    cutover is a contract the checklist checks (QuantEcon/project-monorepo#82).
+    layout), and a file two lectures share, or one from a folder series
+    share, in _static/_shared/<dir>/ (lectures/_static/_shared/README.md),
+    so a link to one of them, such as a figure in a notebook, differs by
+    that folder: programming's numba, intro's lake_model_intro, advanced's
+    arellano and jax's arellano_jax name their figures in _shared/ (the
+    same files, byte for byte, in the shadow runs of 2026-12-04). Only the
+    folder is set aside: the name under it must still match, and the
+    targets check still blocks a link the candidate's build cannot
+    resolve. Whether the old addresses keep working after a cutover is the
+    cutover's question (QuantEcon/project-monorepo#82), not this
+    comparison's.
   checks: [links, launch-links, notebooks, text]
-  normalise: '_static/(lecture_specific/)?'
+  normalise: '_static/(lecture_specific/|_shared/)?'
 
 - reason: >-
     A site's own pages live in sites/<key>/, and the build copies them into

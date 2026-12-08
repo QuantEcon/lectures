@@ -2777,7 +2777,9 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     their files, and lectures the series added since, are not compared, and
     every accepted pin says so, with the diff to read. The mark's ``pin``
     and the ``switched_at`` records never change: the page-history boundary
-    stays where it is."""
+    stays where it is. A ``sync/canonical.yml`` line naming the series is
+    refused on a re-run too, and beside records that came back, with the
+    remedy for a cut-over series: remove the line."""
     pin = ((state.get(series) or {}).get("sha") or "").strip()
     if not pin:
         sys.stderr.write(f"error: no pinned SHA for '{series}' in {STATE_PATH.name}: the mark records it; run `tools/sync --update {series}` first.\n")
@@ -2819,7 +2821,32 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             "mark could move the page-history boundary. Nothing was written.\n"
         )
         return 1
-    if mark is not None and (owned or rows or pins or files or watched):
+    records = bool(owned or rows or pins or files or watched)
+    # A cut-over series (marked, its lectures switched or its records gone)
+    # is named by no sync/canonical.yml line: `main` leaves the series' own
+    # mark problems to the switch, so it checks them here, before the re-run
+    # and the records-back refusal below, neither of which reaches R2. The
+    # first switch (no mark, or a mark written by hand beside the records)
+    # meets the line at R2, with R2's remedy.
+    if mark is not None and (switched_before or not records):
+        map_lines = [slug for slug, named in sorted(canonical_map.items()) if named == series]
+        if map_lines:
+            sys.stderr.write(
+                f"error: {series} is cut over (`{CUTOVER_FIELD}:` in sync/manifest.yml), but "
+                f"{CANONICAL_MAP_PATH.relative_to(REPO_ROOT).as_posix()} names it:\n"
+            )
+            for slug in map_lines:
+                sys.stderr.write(f"       [{CANONICAL_MAP_PATH.relative_to(REPO_ROOT).as_posix()}] names {series} for {slug}\n")
+            sys.stderr.write(
+                f"       Remove {'the line' if len(map_lines) == 1 else 'each line'}: a cut-over series' lectures are "
+                "the pool's and no run reads its copies, so a line naming it settles no collision. Then run "
+                f"`tools/promote --switch {series}` again.\n"
+            )
+            if not (switched_before and records):
+                sys.stderr.write("       Nothing was written.\n")
+                return 1
+            # The records are back too: the refusal below says so, and how.
+    if mark is not None and records:
         held = []
         counts = [
             plural(len(owned), "lecture") + f" canonical in {series}" if owned else "",
@@ -2850,7 +2877,7 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                 "the mark's pin, the boundary, alone.\n",
             ))
             return 1
-    if mark is not None and not (owned or rows or pins or files or watched):
+    if mark is not None and not records:
         return switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, accept_pin)
     if accept_pin:
         sys.stderr.write(
@@ -3031,17 +3058,22 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
             for item in sorted(rest, key=lambda i: order.index(i.get("series")) if i.get("series") in order else len(order)):
                 other = item.get("series")
                 f = mirror_lectures(str(other)) / str(item.get("path"))
+                in_run = other in considered and other not in consumers
+                if in_run and f.is_file() and sha256_file(f) == recorded:
+                    # A copy read in this run at the pool's version holds it,
+                    # whatever its row says: one recorded as behind, or as a
+                    # different file under the name (``differs``, which
+                    # ``asset_version`` judges afresh each run), has caught up.
+                    found = item
+                    break
                 if item.get("differs"):
                     lagging.append(f"{other} holds a different file under the name")
-                elif other not in considered or other in consumers:
+                elif not in_run:
                     lagging.append(f"{other}'s copy is not read in this run")
                 elif not f.is_file():
                     lagging.append(f"{other}'s copy is gone upstream")
-                elif sha256_file(f) != recorded:
-                    lagging.append(f"{other}'s copy is not the pool's version")
                 else:
-                    found = item
-                    break
+                    lagging.append(f"{other}'s copy is not the pool's version")
             if found is None:
                 reasons.append((
                     f"lectures/{dest}",
@@ -3566,7 +3598,11 @@ def main(argv=None):
     live = [s for s in order if s not in marks]
     considered = [s for s in live if s not in excluded]
     eligible = [s for s in considered if s not in consumers]
-    if not eligible:
+    # A promotion run needs a series to promote from; the switch does not
+    # (it reads the series it switches, `read` below), so it still runs once
+    # the last series that owns lectures is cut over: a re-run, --accept-pin,
+    # or the completion of a mark written by hand.
+    if not eligible and not args.switch:
         parser.error(
             "every canonical-eligible series is excluded — nothing can be promoted."
         )
