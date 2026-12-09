@@ -41,7 +41,7 @@ The bibliography every `zreferences.md` and `_config.yml` names, `_static/quant-
 | `local_links` | Optional, a consumer series' site alone: `true` stages the site with `tools/stage-site --local-links`, which rewrites its pool lectures' links to lectures the site carries into links within the site (below) | `true` or `false` (the default) |
 | `environment` | Optional: what the build runs in | `series` (the default): the lean image, with nothing installed but `extra_packages`; or `base`: the full image with `_base/update/environment.yml` applied, or on a GPU site the same base created on its machine, with the list and `jax[cuda13]` |
 
-Today's values, read from each series at its pin on 2026-11-17, and dp's `publishes` on 2026-11-26 (each `site.yml` names its source in comments):
+Today's values, read from each series at its pin on 2026-11-17, with dp's `publishes` from 2026-11-26 and dp's `url` from 2026-12-08, when https://dynamic-programming.quantecon.org became its address (chosen on 2026-12-04; each `site.yml` names its source in comments):
 
 | Site | `runner` | `cell_timeout` | `publishes` | `url` |
 | --- | --- | --- | --- | --- |
