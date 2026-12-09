@@ -12,6 +12,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -73,35 +74,82 @@ def run(n, name, status="completed", conclusion="success", workflow_id=None, pat
     }
 
 
+class Fail(str):
+    """A reply that is a failure, given as gh's message for it."""
+
+
+# gh prints a failed call's body on stdout and its message on stderr, and
+# exits 1 (gh 2.106: "gh: Not Found (HTTP 404)"); a network failure has no
+# HTTP status.
 FAKE_GH = """#!/usr/bin/env bash
-# gh api PATH [--jq EXPR]: this run's own record, or the next listing.
-echo "$2" >> "$FAKE/calls"
-case "$2" in
-  */actions/runs/*) echo 999; exit 0 ;;
+# gh api [--paginate] PATH [--jq EXPR]: the rate limit, or the next reply
+# for this run's own record or for a listing, the last one repeated.
+path=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --jq) shift ;;
+    api|-*) ;;
+    *) [ -n "$path" ] || path=$1 ;;
+  esac
+  shift
+done
+echo "$path" >> "$FAKE/calls"
+case "$path" in
+  rate_limit) cat "$FAKE/rate"; exit 0 ;;
+  */actions/runs/*) kind=own ;;
+  *) kind=list ;;
 esac
-n=$(cat "$FAKE/count" 2>/dev/null || echo 0)
-f="$FAKE/list-$n.json"
-[ -f "$f" ] || f="$FAKE/list-last.json"
-echo $((n + 1)) > "$FAKE/count"
-cat "$f"
+n=$(cat "$FAKE/$kind-count" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$FAKE/$kind-count"
+f="$FAKE/$kind-$n"
+[ -f "$f.json" ] || [ -f "$f.err" ] || f="$FAKE/$kind-last"
+if [ -f "$f.err" ]; then
+  echo '{"message": "a failure"}'
+  echo "gh: $(cat "$f.err")" >&2
+  exit 1
+fi
+cat "$f.json"
+"""
+
+# The script's waits are recorded, not slept, so it runs with the
+# workflow's own timings.
+FAKE_SLEEP = """#!/usr/bin/env bash
+echo "$1" >> "$FAKE/sleeps"
 """
 
 
-def check(tmp_path, *listings, event="pull_request"):
+def replies(fake, kind, items):
+    """One file per reply, then the last one again as `kind-last`."""
+    for i, item in enumerate([*items, items[-1]]):
+        name = f"{kind}-{i if i < len(items) else 'last'}"
+        if isinstance(item, Fail):
+            (fake / f"{name}.err").write_text(item, encoding="utf-8")
+        else:
+            (fake / f"{name}.json").write_text(item if isinstance(item, str) else json.dumps(item), encoding="utf-8")
+
+
+def check(tmp_path, *listings, event="pull_request", own=("999",), rate=None):
     """Run the step's script; each listing is what one read of the runs
-    returns, the last one repeated. Returns (exit status, output, summary,
-    the API paths called)."""
+    returns (or a Fail), the last one repeated, and `own` the same for the
+    read of this run's own record. `rate` is what the rate_limit endpoint
+    gives: (remaining, seconds to the reset). Returns (exit status, output,
+    summary, the API paths called); `slept(tmp_path)` gives the waits."""
     fake = tmp_path / "fake"
     fake.mkdir()
-    gh = fake / "gh"
-    gh.write_text(FAKE_GH, encoding="utf-8")
-    gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
-    for i, runs in enumerate(listings):
-        (fake / f"list-{i}.json").write_text(json.dumps({"workflow_runs": runs}), encoding="utf-8")
-    shutil.copy(fake / f"list-{len(listings) - 1}.json", fake / "list-last.json")
+    for name, text in (("gh", FAKE_GH), ("sleep", FAKE_SLEEP)):
+        tool = fake / name
+        tool.write_text(text, encoding="utf-8")
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+    replies(fake, "list", [x if isinstance(x, Fail) else {"workflow_runs": x} for x in listings])
+    replies(fake, "own", list(own))
+    remaining, reset_in = rate or (5000, 3600)
+    (fake / "rate").write_text(f"{remaining} {int(time.time()) + reset_in}\n", encoding="utf-8")
     summary = tmp_path / "summary.md"
+    summary.touch()
+    timings = {k: v for k, v in step()["env"].items() if "${{" not in v}
     env = {
         **os.environ,
+        **timings,
         "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}",
         "FAKE": str(fake),
         "GITHUB_REPOSITORY": "QuantEcon/lectures",
@@ -110,13 +158,20 @@ def check(tmp_path, *listings, event="pull_request"):
         "GITHUB_STEP_SUMMARY": str(summary),
         "EVENT": event,
         "HEAD_SHA": "abc123",
-        "SETTLE_SECONDS": "0",
-        "POLL_SECONDS": "0",
     }
     done = subprocess.run(["bash", "-eo", "pipefail", "-c", step()["run"]], env=env,
                           capture_output=True, text=True, timeout=60)
     calls = (fake / "calls").read_text(encoding="utf-8").split()
     return done.returncode, done.stdout + done.stderr, summary.read_text(encoding="utf-8"), calls
+
+
+def slept(tmp_path):
+    waits = tmp_path / "fake" / "sleeps"
+    return [int(s) for s in waits.read_text(encoding="utf-8").split()] if waits.exists() else []
+
+
+def reads(calls):
+    return [c for c in calls if "head_sha=" in c]
 
 
 def test_a_pull_request_no_other_workflow_runs_on_passes(tmp_path):
@@ -188,3 +243,64 @@ def test_a_push_reads_the_push_runs(tmp_path):
     status, out, _, calls = check(tmp_path, [run(10, "site-build")], event="push")
     assert status == 0, out
     assert "head_sha=abc123&event=push" in calls[-1]
+
+
+# --------------------------------------------------------------------------- #
+# An API failure: tried again while it may pass, and never a pass             #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("failure", [
+    "Server Error (HTTP 502)",
+    "You have exceeded a secondary rate limit. Please wait a few minutes before you try again. (HTTP 403)",
+    "API rate limit exceeded (HTTP 429)",
+    'Get "https://api.github.com/repos/QuantEcon/lectures/actions/runs": read: connection reset by peer',
+])
+def test_a_failed_read_that_may_pass_is_tried_again_after_a_minute(tmp_path, failure):
+    status, out, _, calls = check(tmp_path, Fail(failure), [run(10, "tests")])
+    assert status == 0, out
+    assert failure in out and "Trying again in 60s (try 2 of 5)" in out
+    assert slept(tmp_path)[:2] == [30, 60]  # the settle, then the retry
+    assert len(reads(calls)) == 3  # failed, then two reads in agreement
+
+
+def test_a_read_that_keeps_failing_fails_it_after_five_tries(tmp_path):
+    status, out, summary, calls = check(tmp_path, Fail("Server Error (HTTP 503)"))
+    assert status == 1
+    assert "::error::Could not read the workflow runs from the API." in out
+    assert "Passed" not in out and summary == ""
+    assert len(reads(calls)) == 5
+    assert slept(tmp_path) == [30, 60, 120, 240, 480]  # the settle, then each retry twice as long
+
+
+def test_a_client_error_is_not_tried_again(tmp_path):
+    status, out, _, calls = check(tmp_path, Fail("Not Found (HTTP 404)"))
+    assert status == 1
+    assert "::error::Could not read the workflow runs from the API." in out and "Passed" not in out
+    assert len(reads(calls)) == 1 and slept(tmp_path) == [30]
+
+
+def test_a_failed_read_of_its_own_run_is_tried_again_and_never_passes(tmp_path):
+    status, out, _, _ = check(tmp_path, [run(10, "tests")], own=[Fail("Bad Gateway (HTTP 502)"), "999"])
+    assert status == 0, out
+    assert slept(tmp_path)[0] == 60
+    again = tmp_path / "again"
+    again.mkdir()
+    status, out, _, _ = check(again, [run(10, "tests")], own=[Fail("Bad Gateway (HTTP 502)")])
+    assert status == 1
+    assert "::error::Could not read this run from the API." in out and "Passed" not in out
+
+
+def test_a_spent_rate_limit_is_waited_out_when_it_resets_in_time(tmp_path):
+    status, out, _, calls = check(tmp_path, Fail("API rate limit exceeded for installation ID 1. (HTTP 403)"),
+                                  [run(10, "tests")], rate=(0, 1800))
+    assert status == 0, out
+    assert "rate limit is spent" in out
+    assert 1795 <= slept(tmp_path)[1] <= 1805  # until the reset, not a minute
+    assert "rate_limit" in calls
+
+
+def test_a_rate_limit_that_resets_after_the_jobs_limit_fails_it_at_once(tmp_path):
+    status, out, _, _ = check(tmp_path, Fail("API rate limit exceeded for installation ID 1. (HTTP 403)"),
+                              [run(10, "tests")], rate=(0, 7 * 3600))
+    assert status == 1
+    assert "would run past this job's limit" in out and "Passed" not in out
+    assert slept(tmp_path) == [30]

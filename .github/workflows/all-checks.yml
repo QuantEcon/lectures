@@ -30,6 +30,17 @@ name: all-checks
 # check red, so re-run this check too (Re-run jobs on its own run). A run
 # re-run while this check is still waiting is read at its newest attempt.
 #
+# AN API FAILURE: every read goes through `api`, which tries a failed
+# `gh api` again, up to API_TRIES tries in all, after RETRY_SECONDS and then
+# twice as long each time, since a server error (5xx), a secondary rate
+# limit or a network failure usually passes (GitHub asks for a minute's
+# wait after a secondary limit). When the primary rate limit is spent (the
+# token's requests for the hour, which every run in the repository shares),
+# it waits for the reset instead, if that comes inside this job's
+# TIMEOUT_MINUTES. A client error other than 403 or 429 (a bad path, say)
+# is not tried again. Whatever it gives up on fails this check: an API
+# error never passes it.
+#
 # SAFETY: no checkout, no secret, no code from the pull request. The token
 # reads the repository's workflow runs alone (actions: read), as it can on
 # a fork's pull request or Dependabot's. A pull request runs its own copy of
@@ -64,19 +75,57 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           SETTLE_SECONDS: '30'
           POLL_SECONDS: '60'
+          RETRY_SECONDS: '60'
+          API_TRIES: '5'
+          TIMEOUT_MINUTES: '360'  # the job's timeout-minutes
         run: |
           set -euo pipefail
-          own=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.workflow_id')
+          deadline=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
+          # gh api, tried again on a failure that may pass (AN API FAILURE,
+          # above). Prints the body of the response that succeeded, and
+          # nothing of a failed one.
+          api() {
+            local out="$RUNNER_TEMP/all-checks-api.out" err="$RUNNER_TEMP/all-checks-api.err"
+            local try=1 delay remaining reset
+            until gh api "$@" > "$out" 2> "$err"; do
+              cat "$err" >&2
+              if grep -Eq 'HTTP 4[0-9]{2}' "$err" && ! grep -Eq 'HTTP (403|429)' "$err"; then
+                return 1
+              fi
+              if [ "$try" -ge "$API_TRIES" ]; then
+                return 1
+              fi
+              delay=$(( RETRY_SECONDS << (try - 1) ))
+              # The rate_limit endpoint does not count against the limit.
+              read -r remaining reset <<< "$(gh api rate_limit --jq '.resources.core | "\(.remaining) \(.reset)"' 2> /dev/null || true)"
+              if [ "${remaining:-}" = 0 ] && [ $(( reset + 5 - $(date +%s) )) -gt "$delay" ]; then
+                delay=$(( reset + 5 - $(date +%s) ))
+                echo "The API rate limit is spent until $reset." >&2
+              fi
+              if [ $(( $(date +%s) + delay )) -ge "$deadline" ]; then
+                echo "Trying again in ${delay}s would run past this job's limit." >&2
+                return 1
+              fi
+              echo "Trying again in ${delay}s (try $(( try + 1 )) of $API_TRIES)." >&2
+              sleep "$delay"
+              try=$(( try + 1 ))
+            done
+            cat "$out"
+          }
+          own=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.workflow_id') \
+            || { echo "::error::Could not read this run from the API."; exit 1; }
+          listing="$RUNNER_TEMP/all-checks-listing.json"
           runs="$RUNNER_TEMP/all-checks-runs.json"
           echo "Waiting for every other workflow run on $HEAD_SHA for this $EVENT."
           sleep "$SETTLE_SECONDS"
           seen=""
           while :; do
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&event=$EVENT&exclude_pull_requests=true&per_page=100" \
-              | jq --argjson own "$own" '[.workflow_runs[]
-                  | select(.workflow_id != $own and (.path | startswith(".github/workflows/")))]
-                  | group_by(.workflow_id) | map(max_by(.id))
-                  | map({id, name, status, conclusion, url: .html_url}) | sort_by(.name)' > "$runs"
+            api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&event=$EVENT&exclude_pull_requests=true&per_page=100" > "$listing" \
+              || { echo "::error::Could not read the workflow runs from the API."; exit 1; }
+            jq --argjson own "$own" '[.workflow_runs[]
+                | select(.workflow_id != $own and (.path | startswith(".github/workflows/")))]
+                | group_by(.workflow_id) | map(max_by(.id))
+                | map({id, name, status, conclusion, url: .html_url}) | sort_by(.name)' "$listing" > "$runs"
             waiting=$(jq -r '[.[] | select(.status != "completed") | .name] | join(", ")' "$runs")
             if [ -z "$waiting" ]; then
               ids=$(jq -c '[.[].id]' "$runs")
