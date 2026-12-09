@@ -2423,18 +2423,22 @@ def watched_lecture(slug: str, row, entry):
         rewritten = replay_rewrites(data.decode("utf-8"), entry.get("rewrites")).encode("utf-8")
     except UnicodeDecodeError:
         rewritten = None
-    # Its asset paths normalised, each file the entry's rewrites name taking
-    # the pool path recorded for it, for the comparison and the history
-    # lookup alike: a figure the pool shares, spelt from the root, is then
-    # at its _shared/ path, not the path the lecture alone would give it.
-    normalised = None
+    # Its asset paths normalised two ways, each computed once for the
+    # comparison and the history lookup alike. ``normalised``: each file the
+    # entry's rewrites name takes the pool path recorded for it, so a figure
+    # the pool shares, spelt from the root, is at its _shared/ path.
+    # ``plain``: each takes the path the lecture alone would give it, which
+    # was the pool's path before the figure moved to _shared/, so a version
+    # of the pool's lecture from then still matches.
+    normalised = plain = None
     if rewritten is not None:
         try:
             normalised = normalised_text(series, slug, recorded_destinations(entry)).encode("utf-8")
+            plain = normalised_text(series, slug).encode("utf-8")
         except (OSError, UnicodeDecodeError):
             pass
     exact = pool_bytes in (data, rewritten)
-    same = exact or normalised == pool_bytes
+    same = exact or pool_bytes in (normalised, plain)
     digest = hashlib.sha256(data).hexdigest()
     pool_digest = hashlib.sha256(pool_bytes).hexdigest()
     accepted = row.get("pool")
@@ -2452,9 +2456,9 @@ def watched_lecture(slug: str, row, entry):
     if baseline and pool_digest != baseline and baseline in (digest, replayed):
         return "stale", False
     # At any other version the pool's lecture has had (as it is, with its
-    # rewrites replayed, or with its asset paths normalised): behind it, as
-    # above.
-    texts = [t for t in (data, rewritten, normalised) if t is not None]
+    # rewrites replayed, or with its asset paths normalised either way):
+    # behind it, as above.
+    texts = [t for t in (data, rewritten, normalised, plain) if t is not None]
     if any(in_pool_history(f"{slug}.md", t) for t in texts):
         return "stale", False
     return "diverged", False
