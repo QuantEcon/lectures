@@ -1,14 +1,98 @@
 # Code owners for QuantEcon/lectures.
 #
+# For each path, the LAST line that matches it names its owners, and a review
+# from any one of them is a code owner's review. GitHub requests their review
+# on every pull request that touches the path; whether a merge needs it is a
+# setting of main's branch protection, the owner's to make (the author kit,
+# QuantEcon/project-monorepo#83). An owner needs write access here, a team
+# included (GitHub flags one without it in this file's view). Each line also
+# names @mmcky, so the owner can still approve anything.
+
 # Default owner for everything in the repository.
 * @mmcky
 
-# --- Machine-maintained during the pre-cutover period ---
-# The files below are written by automation (the sync bot), not edited by hand.
-# Ownership stays with @mmcky, who reviews the bot's changes.
+# The workflows, which every pull request runs in its own copy, and this
+# file: named apart from the default, so they stay @mmcky's whatever the
+# default becomes.
+/.github/ @mmcky
+/CODEOWNERS @mmcky
 
-# Machine state: pinned SHAs, refreshed by tools/sync in CI.
+# The records under sync/: the human intent (manifest, canonical map,
+# bibliography rulings) and the machine state the tools write (pins,
+# ledger, toc baselines).
 /sync/ @mmcky
 
-# The curated pool is machine-populated (via promotion) in a later milestone.
+# The pool. A lecture whose series has not cut over is edited in that series
+# and reaches the pool in the drift-check's refresh pull request, which the
+# owner reviews; a pull request that edits its pool copy fails the
+# drift-check (pool-edited). So the pool is @mmcky's until a series cuts
+# over, and a series' lines (below) arrive with its cutover.
 /lectures/ @mmcky
+
+# The one bibliography, which every site cites: owned by the union of the
+# lectures' owners, never by fewer (QuantEcon/project-monorepo#83, from the
+# bibliography design, QuantEcon/project-monorepo#163), so an author who
+# cites a new entry adds it in the same pull request with no second
+# reviewer. At each cutover, add the series' team to this line. (Until
+# QuantEcon/project-monorepo#163 lands, tools/bib-merge generates the file
+# and a hand edit fails the drift-check's bibliography job.)
+/lectures/_static/quant-econ.bib @mmcky
+
+# --- Cut-over series ---------------------------------------------------------
+#
+# A series' block is added, uncommented, in the pull request that cuts it
+# over (tools/promote --switch), and not before: until then its lectures are
+# edited in the series, and an owner here would only be asked to review the
+# nightly refresh. The pool is flat (lectures/<slug>.md, with the lecture's
+# own files in lectures/_static/<slug>/), so a block names each lecture, not
+# a folder: every ledger entry (sync/ledger.yml) whose switched_at.series is
+# the series (canonical: <series> before the switch), its lecture and its
+# _static/<slug>/ folder if it has one, and the site's folder, sites/<key>/.
+# A lecture written in the pool after the cutover (added_at in the ledger)
+# takes a line in the pull request that adds it, with the owners of the site
+# whose _toc.yml lists it. Shared files (lectures/_static/_shared/) stay
+# @mmcky's: a pool lecture takes its own copy instead (pool-check's
+# asset-owner rule).
+#
+# dp cut over on 2026-12-07; it owns no lecture, and sites/dp/ stays with the
+# default owner.
+#
+# programming (QuantEcon/project-monorepo#86): the block below is today's,
+# generated from the ledger on 2026-12-09 (24 lectures, 8 with a folder of
+# their own). Regenerate it at the switch, uncomment it, and add the team
+# to the bibliography's line. The team is a placeholder until the owner
+# confirms it and gives it write access.
+#
+# /sites/programming/ @QuantEcon/python-lectures @mmcky
+# /lectures/about_py.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/about_py/ @QuantEcon/python-lectures @mmcky
+# /lectures/autodiff.md @QuantEcon/python-lectures @mmcky
+# /lectures/debugging.md @QuantEcon/python-lectures @mmcky
+# /lectures/functions.md @QuantEcon/python-lectures @mmcky
+# /lectures/getting_started.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/getting_started/ @QuantEcon/python-lectures @mmcky
+# /lectures/jax_intro.md @QuantEcon/python-lectures @mmcky
+# /lectures/matplotlib.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/matplotlib/ @QuantEcon/python-lectures @mmcky
+# /lectures/names.md @QuantEcon/python-lectures @mmcky
+# /lectures/need_for_speed.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/need_for_speed/ @QuantEcon/python-lectures @mmcky
+# /lectures/numba.md @QuantEcon/python-lectures @mmcky
+# /lectures/numpy.md @QuantEcon/python-lectures @mmcky
+# /lectures/numpy_vs_numba_vs_jax.md @QuantEcon/python-lectures @mmcky
+# /lectures/oop_intro.md @QuantEcon/python-lectures @mmcky
+# /lectures/pandas.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/pandas/ @QuantEcon/python-lectures @mmcky
+# /lectures/pandas_panel.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/pandas_panel/ @QuantEcon/python-lectures @mmcky
+# /lectures/polars.md @QuantEcon/python-lectures @mmcky
+# /lectures/python_advanced_features.md @QuantEcon/python-lectures @mmcky
+# /lectures/python_by_example.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/python_by_example/ @QuantEcon/python-lectures @mmcky
+# /lectures/python_essentials.md @QuantEcon/python-lectures @mmcky
+# /lectures/python_oop.md @QuantEcon/python-lectures @mmcky
+# /lectures/scipy.md @QuantEcon/python-lectures @mmcky
+# /lectures/sympy.md @QuantEcon/python-lectures @mmcky
+# /lectures/workspace.md @QuantEcon/python-lectures @mmcky
+# /lectures/_static/workspace/ @QuantEcon/python-lectures @mmcky
+# /lectures/writing_good_code.md @QuantEcon/python-lectures @mmcky
