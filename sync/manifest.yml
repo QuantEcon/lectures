@@ -53,5 +53,6 @@ series:
     # series (often an older one), so dp consumes the pool rather than
     # feeding it.
     class: consumer
+    cutover: {date: '2026-12-07', pin: 7bc75d37c8acf2a014cd6bb99a937ce0f5e20e88}
   jax:
     repo: QuantEcon/lecture-jax

@@ -10,7 +10,9 @@ name: publish
 # back by dispatching that workflow at an earlier tag.
 #
 # WHERE A SITE IS RELEASED: TARGETS below. Until a site's cutover its target is
-# a test double, never the live series: dp's is QuantEcon/test-lecture-dp, for
+# a test double, never the live series, and from its cutover the series' own
+# repository. dp's is QuantEcon/lecture-dp, from its cutover
+# (QuantEcon/project-monorepo#85); before it, QuantEcon/test-lecture-dp, for
 # the publishing rehearsal (QuantEcon/project-monorepo#27). A site with no
 # entry is refused before anything is built. Nothing here runs on its own: a
 # person dispatches it, from main, and a run on any other branch is refused
@@ -66,8 +68,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # site -> owner/repository its releases go to, until its cutover.
-  TARGETS: dp=QuantEcon/test-lecture-dp
+  # site -> owner/repository its releases go to: a test double until the
+  # site's cutover, then its series' repository.
+  TARGETS: dp=QuantEcon/lecture-dp
 
 jobs:
   target:

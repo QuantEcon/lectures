@@ -14,9 +14,9 @@ Each scratch mirror records its pin in ``mirror/<series>/.pin``, as
 test's mirror is the one its pin names unless the test says otherwise.
 
 ``ScratchRepo.hand_switch`` cuts a series that owns lectures over by hand,
-writing the records ``tools/promote --switch`` will write for one (the third
-pull request of QuantEcon/project-monorepo#104), so the pool regime they
-create can be tested before the switch exists.
+writing the records ``tools/promote --switch`` writes for one, with no
+mirror read and no precondition checked, so the pool regime they create can
+be tested on its own (``test_switch_source.py`` holds the two equal).
 
 ``Upstreams`` stands in for GitHub when a test runs ``tools/sync`` itself:
 each series is a local bare repository, reached through git's
@@ -123,7 +123,7 @@ class ScratchRepo:
 
     def hand_switch(self, series, date="2026-12-10"):
         """Cut ``series``, a series that owns lectures, over by hand, as the
-        switch will. The series is marked at its pin. Each entry canonical in
+        switch does. The series is marked at its pin. Each entry canonical in
         it becomes the pool's: ``canonical: pool`` with ``switched_at:
         {series, pin, date, digest, pool}`` (its copy at the pin, and the
         pool file then), its other series' rows kept as watched copies. The
