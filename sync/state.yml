@@ -2,20 +2,20 @@
 # Machine state: the exact commit each series is pinned to.
 # Refresh with `tools/sync --update` (or `--update --pin-only` in CI).
 intro:
-  sha: 5c6c77facd46824f2faa7a9e1809e3f8f6333eaf
-  synced_at: '2026-11-27T03:49:50Z'
+  sha: 7646400fc9f224e223aca03ff49ad5749d21497d
+  synced_at: '2026-12-07T18:48:34Z'
 programming:
-  sha: e59ee9a365b11db7879ca4599febb5624c6c768f
-  synced_at: '2026-11-26T03:49:54Z'
+  sha: 4750fb9dcd28a8ac149e62386eeb372c9407a196
+  synced_at: '2026-12-07T18:48:34Z'
 intermediate:
-  sha: cc3b8563583c26f2385cdfc0db878d575ad628ca
-  synced_at: '2026-12-03T01:11:22Z'
+  sha: 5480b56c3296a0e4b40e18b2a7d3fa14139115f0
+  synced_at: '2026-12-08T18:48:54Z'
 advanced:
-  sha: 7b914d9a2b801da690ac685cc37d6818a133b08e
-  synced_at: '2026-11-30T18:49:02Z'
+  sha: d2f246a628a158e74b4418f80f7e45b7c3122588
+  synced_at: '2026-12-07T18:48:35Z'
 dp:
   sha: 7bc75d37c8acf2a014cd6bb99a937ce0f5e20e88
   synced_at: '2026-12-04T18:48:41Z'
 jax:
-  sha: 3431f129c79d3f37d9b655162d7d0f05a848ce55
-  synced_at: '2026-11-26T03:49:55Z'
+  sha: e28bac4af9f88ff7f40b736952e666ae99634f23
+  synced_at: '2026-12-07T18:48:36Z'
