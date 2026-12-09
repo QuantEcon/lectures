@@ -333,8 +333,9 @@ def real_switch(repo, key):
     `differs`), the pool's bytes at the path the row records. What
     stage-site's map reads is left as it is: each lecture's `rewrites` and
     `assets`, which series it is canonical in, and each row's series, path
-    and `differs`. The scratch repository has no canonical map, bibliography
-    list or toc watch, which a cutover settles first; any other refusal (the
+    and `differs`. The scratch repository carries the real manifest's
+    cut-over marks (the caller writes them), and has no canonical map,
+    bibliography list or toc watch, which a cutover settles first; any other refusal (the
     switch's message is the failure) is one the series' cutover would meet
     too. Returns the switch's ledger."""
     replay = promote_module().replay_rewrites
@@ -698,8 +699,8 @@ def test_on_the_real_ledger_a_series_switch_keeps_its_map_but_one_file(make_repo
     for intermediate's `pandas_panel/venn_diag.png`, which intermediate
     publishes as a watched copy of programming's lecture: its switch drops
     that row, and nothing then records intermediate's path
-    (QuantEcon/lectures#158 would record it, in `old_paths`, which stage-site
-    does not read yet).
+    (QuantEcon/lectures#158 would record it, in the file record's
+    `old_paths` in sync/ledger.yml, which stage-site does not read yet).
 
     It simulates a switch that has not run. The series' copies are not in the
     checkout, so `real_switch` gives the scratch mirrors what the switch
@@ -717,6 +718,10 @@ def test_on_the_real_ledger_a_series_switch_keeps_its_map_but_one_file(make_repo
                     "there is nothing to simulate; the pinned map holds what it left")
     tool = stage_site_module()
     repo = make_repo(list(manifest), consumers=[k for k, v in manifest.items() if v.get("class") == "consumer"])
+    # The real cut-over marks: the switch checks every record against them
+    # first, so once a series that owns lectures has cut over, its
+    # `switched_at` lectures need its mark here too.
+    repo.write_manifest(repo.consumers, {k: v["cutover"] for k, v in manifest.items() if v.get("cutover")})
     # The pool's lectures and files: the switch reads each switched lecture's
     # assets from its text, and checks the files it hands to the pool.
     shutil.copytree(REAL / "lectures", repo.root / "lectures", dirs_exist_ok=True)
