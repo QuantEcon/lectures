@@ -7,10 +7,6 @@ advanced:
   accepted_at: '2026-11-22T05:18:53Z'
   digest: ec60e73f62c917ad2f833595e5d4327361dd3f98873dcd4b73f284bfb95c902b
   sha: 63ef0beabb94871048e2efe567758ec78b39fecb
-dp:
-  accepted_at: '2026-11-03T06:44:55Z'
-  digest: 20e9bf17df8bd7c49c525583afa4d29940b8d1110d769fcfcee5becda9942967
-  sha: da83d88d8de7ab04a4c722bdbd0ce6e2c8333c7c
 intermediate:
   accepted_at: '2026-12-02T12:08:33Z'
   digest: 2c275477b7c77ab64ff114448e5c1c283e2f8078ef594ce266acfc13fa37eea9
