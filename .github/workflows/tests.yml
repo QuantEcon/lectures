@@ -5,7 +5,7 @@ name: tests
 # copy of tools/promote or tools/drift-check against it, so the suite needs no
 # network and no mirror reconstruction. A few read the checkout's own files:
 # test_site_matrix.py the sites' site.yml, and test_stage_old_paths.py the
-# real sync/ledger.yml, sync/manifest.yml, lectures/*.md and sites/ (it pins
+# real sync/ledger.yml, sync/manifest.yml, lectures/ and sites/ (it pins
 # each site's old-path map).
 #
 # Dependencies are declared inline, as the tools themselves declare theirs

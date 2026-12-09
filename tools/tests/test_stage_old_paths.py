@@ -3,7 +3,10 @@ site's ``site.yml``; the owner's decision of 2026-12-05 on
 QuantEcon/project-monorepo#82), and pool-check's rule for the field."""
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -53,7 +56,9 @@ ASSETS = {
     "_static/about_py/fig.png": [source("programming", f"{OLD}/about_py/fig.png")],
     "_static/_shared/sci/shared.png": [source("programming", f"{OLD}/sci/shared.png"),
                                        source("intro", f"{OLD}/sci_intro/shared.png")],
-    "_static/numba/differs.png": [source("programming", f"{OLD}/numba/differs.png", differs=True)],
+    # A different file under the name: promote records its own digest.
+    "_static/numba/differs.png": [source("programming", f"{OLD}/numba/differs.png",
+                                         digest=sha(b"programming's differs"), differs=True)],
     "_static/numba/notes.pdf": [source("programming", f"{OLD}/numba/notes.pdf")],
     "_static/numba/gone.png": [source("programming", f"{OLD}/numba/gone.png")],
     "_static/other/unlisted.png": [source("programming", f"{OLD}/other/unlisted.png")],
@@ -309,6 +314,57 @@ def listed_map(repo, key="programming", listed=("about_py", "numba"), url=PROG_U
     return tool.old_path_map(key, url, set(listed), repo.ledger())
 
 
+def promote_module():
+    loader = importlib.machinery.SourceFileLoader("promote_under_test", str(Path(__file__).parent.parent / "promote"))
+    spec = importlib.util.spec_from_loader("promote_under_test", loader)
+    tool = importlib.util.module_from_spec(spec)
+    loader.exec_module(tool)
+    return tool
+
+
+def real_switch(repo, key):
+    """``tools/promote --switch KEY`` on the scratch repository, the real
+    switch, once its preconditions hold. It refuses, writing nothing, unless
+    the pool holds the series' copies at its pin, so the mirrors get them
+    first: each lecture canonical in the series, the pool file with its
+    rewrites undone (checked to replay to the pool file, as the switch
+    checks), recorded by its digest and promoted at the pin; and each file's
+    current copy (a row with no `digest` of its own, so neither behind nor
+    `differs`), the pool's bytes at the path the row records. What
+    stage-site's map reads is left as it is: each lecture's `rewrites` and
+    `assets`, which series it is canonical in, and each row's series, path
+    and `differs`. The scratch repository has no canonical map, bibliography
+    list or toc watch, which a cutover settles first; any other refusal (the
+    switch's message is the failure) is one the series' cutover would meet
+    too. Returns the switch's ledger."""
+    replay = promote_module().replay_rewrites
+    ledger = repo.ledger()
+    pin = repo.pin(key)
+    for name, entry in ledger.items():
+        if name == "assets" or entry.get("canonical") != key:
+            continue
+        pool = repo.pool(name[len("lectures/"):]).read_bytes().decode("utf-8")
+        text = pool
+        for item in reversed(entry.get("rewrites") or []):
+            text = text.replace(item["to"], item["from"])
+        assert replay(text, entry.get("rewrites")) == pool, f"{name}: no copy of {key}'s replays to the pool file"
+        own = next(i for i in entry["sources"] if i["series"] == key)
+        repo.mirror_file(key, own["path"], text)
+        own["digest"] = sha(text.encode("utf-8"))
+        entry["promoted_at"][key] = pin
+    for dest, meta in (ledger.get("assets") or {}).items():
+        for item in meta.get("sources") or []:
+            if "digest" not in item and not item.get("differs") and repo.pool(dest).is_file():
+                repo.mirror_file(item["series"], item["path"], repo.pool(dest).read_bytes())
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False, allow_unicode=True, width=4096),
+                                encoding="utf-8")
+
+    res = repo.promote("--switch", key)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    return repo.ledger()
+
+
 def test_the_map_is_the_ledgers_record_for_the_series_and_the_lectures_listed(make_repo):
     repo = old_paths_repo(make_repo)
 
@@ -344,8 +400,16 @@ def test_the_map_outlasts_the_series_switch_through_its_lectures_rewrites(make_r
     assert listed_map(repo) == {}
 
     write_ledger(repo)
-    repo.hand_switch("programming")
-    ledger = repo.ledger()
+    # The pool's text names the files each lecture uses, so the switch, which
+    # reads a pool lecture's assets from its text, finds the ones recorded;
+    # gone.png is there for the switch (it refuses a missing pool file), and
+    # gone again before staging.
+    for slug, used in USES.items():
+        write(repo.pool(f"{slug}.md"), lecture_text(slug, refs=used))
+    write(repo.pool("_static/numba/gone.png"), b"")
+    ledger = real_switch(repo, "programming")
+    repo.pool("_static/numba/gone.png").unlink()
+    assert {k: ledger[f"lectures/{k}.md"]["assets"] for k in USES} == {k: sorted(v) for k, v in USES.items()}
     assert all(i["series"] != "programming" for meta in ledger["assets"].values() for i in meta["sources"])
     assert ledger["lectures/numba.md"]["switched_at"]["series"] == "programming"
 
@@ -627,41 +691,41 @@ def test_each_sites_old_path_map_on_the_real_ledger_is_the_one_pinned_here():
 
 @pytest.mark.parametrize("key", list(REAL_MAPS))
 def test_on_the_real_ledger_a_series_switch_keeps_its_map_but_one_file(make_repo, key):
-    """The series switched alone, as conftest's hand_switch writes it, on a
-    copy of the real ledger: the switch keeps the two fields stage-site reads
-    after it (each switched lecture's `rewrites`, unchanged, and
-    `switched_at.series`), and the site's map is unchanged, but for
-    intermediate's `pandas_panel/venn_diag.png`, which intermediate publishes
-    as a watched copy of programming's lecture: its switch drops that row, and
-    nothing then records intermediate's path (a decision for
-    QuantEcon/lectures#152, before it merges).
+    """The series switched alone by tools/promote's own switch
+    (`--switch`), on a copy of the real ledger and pool: the switch keeps the
+    two fields stage-site reads after it (each switched lecture's `rewrites`,
+    unchanged, and `switched_at.series`), and the site's map is unchanged, but
+    for intermediate's `pandas_panel/venn_diag.png`, which intermediate
+    publishes as a watched copy of programming's lecture: its switch drops
+    that row, and nothing then records intermediate's path
+    (QuantEcon/lectures#158 would record it, in `old_paths`, which stage-site
+    does not read yet).
 
-    It simulates a switch that has not run. Once a series has cut over for
-    real (its `cutover:` mark in sync/manifest.yml, which the switch writes
-    last), its lectures are the pool's and there is nothing to simulate, so
-    its case is skipped, saying so; the pinned map (above) then holds what its
-    switch left, and the other series' cases still run. If a case fails at a
-    cutover all the same (a switch that left no mark, or one that changed
-    another series' map), read the failure before changing the expectation
-    here: it is an old path lost.
-
-    hand_switch stands in for tools/promote's switch_source, which
-    QuantEcon/lectures#152 adds; once it merges, run the real switch here."""
+    It simulates a switch that has not run. The series' copies are not in the
+    checkout, so `real_switch` gives the scratch mirrors what the switch
+    checks, from the pool, and the switch runs as at a cutover. Once a series
+    has cut over for real (its `cutover:` mark in sync/manifest.yml, which the
+    switch writes last), its lectures are the pool's and there is nothing to
+    simulate, so its case is skipped, saying so; the pinned map (above) then
+    holds what its switch left, and the other series' cases still run. If a
+    case fails at a cutover all the same (a switch that left no mark, or one
+    that changed another series' map), read the failure before changing the
+    expectation here: it is an old path lost."""
     manifest = yaml.safe_load((REAL / "sync" / "manifest.yml").read_text(encoding="utf-8"))["series"]
     if (manifest.get(key) or {}).get("cutover"):
         pytest.skip(f"{key} has cut over (its cutover: mark in sync/manifest.yml): its switch ran for real, so "
                     "there is nothing to simulate; the pinned map holds what it left")
     tool = stage_site_module()
     repo = make_repo(list(manifest), consumers=[k for k, v in manifest.items() if v.get("class") == "consumer"])
-    for lecture in (REAL / "lectures").glob("*.md"):
-        write(repo.pool(lecture.name), lecture.read_bytes())
+    # The pool's lectures and files: the switch reads each switched lecture's
+    # assets from its text, and checks the files it hands to the pool.
+    shutil.copytree(REAL / "lectures", repo.root / "lectures", dirs_exist_ok=True)
     real_text = (REAL / "sync" / "ledger.yml").read_text(encoding="utf-8")
     real = yaml.safe_load(real_text)
     repo.ledger_path.write_text(real_text, encoding="utf-8")
 
-    repo.hand_switch(key)
+    after = real_switch(repo, key)
 
-    after = repo.ledger()
     owned = [k for k, e in real.items() if k != "assets" and e.get("canonical") == key]
     assert owned
     assert all(after[k]["switched_at"]["series"] == key and after[k]["rewrites"] == real[k]["rewrites"] for k in owned)
