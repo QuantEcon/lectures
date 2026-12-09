@@ -2,10 +2,13 @@
 author kit, QuantEcon/project-monorepo#83). It must run on every pull
 request, so it has no path filter; it holds no secret and runs no code from
 the pull request; and it passes only when every other workflow run on the
-commit passed. The step's script is run here as the workflow runs it, with
-bash, against a stand-in for `gh` that serves canned workflow runs, one
-listing per call, so the waiting and the verdict are tested with no
-network."""
+commit passed. The step's script is run here as the runner runs it (`bash
+-e` on the script as a file, the default shell, with the step's own env),
+against a stand-in for `gh` that serves canned workflow runs, one listing
+per call, and one for `sleep` that records each wait, so the waiting and
+the verdict are tested with no network. What a run of the script cannot
+see (where the commit, event and head come from, and nothing that would
+let the job pass whatever the script does) is held by the shape tests."""
 
 import json
 import os
@@ -61,6 +64,38 @@ def test_it_reads_workflow_runs_and_nothing_else():
     assert "secrets" not in text
     assert "uses:" not in text  # no checkout, no action: no code from the pull request
     assert "${{" not in step()["run"]  # what it reads comes in through env
+
+
+def test_it_reads_the_pull_requests_head_not_the_merge_commit():
+    # On a pull request github.sha is the test merge commit, which no run
+    # has as its head: reading it would find no run and pass every time.
+    # The head's repository and branch select this pull request's runs
+    # (WHICH RUNS in the header); for a push, this repository's main.
+    expressions = {k: v for k, v in step()["env"].items() if "${{" in v}
+    assert expressions == {
+        "GH_TOKEN": "${{ github.token }}",
+        "EVENT": "${{ github.event_name }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
+        "HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name || github.repository }}",
+        "HEAD_BRANCH": "${{ github.event.pull_request.head.ref || github.ref_name }}",
+    }
+
+
+def test_nothing_lets_the_job_pass_whatever_the_script_does():
+    # continue-on-error passes a failed step or job, and a job skipped by
+    # `if:` counts as passed for a required check; a shell or defaults
+    # would run the script other than as these tests run it. So the
+    # workflow, the job and the step have these keys and no others.
+    assert set(workflow()) == {"name", True, "permissions", "concurrency", "jobs"}
+    assert set(workflow()["jobs"]["all-checks"]) == {"name", "runs-on", "timeout-minutes", "steps"}
+    assert set(step()) == {"name", "env", "run"}
+
+
+def test_the_script_sets_its_own_strict_mode_and_the_jobs_limit():
+    # The runner's default is `bash -e` alone: without pipefail and -u the
+    # script must set them, and it does so first.
+    assert step()["run"].splitlines()[0] == "set -euo pipefail"
+    assert int(step()["env"]["TIMEOUT_MINUTES"]) == workflow()["jobs"]["all-checks"]["timeout-minutes"]
 
 
 # --------------------------------------------------------------------------- #
@@ -172,8 +207,10 @@ def check(tmp_path, *listings, event="pull_request", missing=0, rate=None):
         "HEAD_REPO": head[0],
         "HEAD_BRANCH": head[1],
     }
-    done = subprocess.run(["bash", "-eo", "pipefail", "-c", step()["run"]], env=env,
-                          capture_output=True, text=True, timeout=60)
+    # As the runner runs a `run:` with no shell: the script in a file, `bash -e {0}`.
+    script = tmp_path / "step.sh"
+    script.write_text(step()["run"], encoding="utf-8")
+    done = subprocess.run(["bash", "-e", str(script)], env=env, capture_output=True, text=True, timeout=60)
     calls = (fake / "calls").read_text(encoding="utf-8").split()
     return done.returncode, done.stdout + done.stderr, summary.read_text(encoding="utf-8"), calls
 
@@ -227,6 +264,20 @@ def test_it_waits_for_a_run_in_progress(tmp_path):
     assert "Still running: site-build" in out
     assert "::error::site-build: failure" in out
     assert len([c for c in calls if "head_sha=" in c]) >= 3  # waited, then read twice in agreement
+
+
+@pytest.mark.parametrize("status", ["queued", "waiting", "pending", "requested", "in_progress"])
+def test_a_run_that_has_not_completed_is_waited_for(tmp_path, status):
+    status_, out, summary, calls = check(
+        tmp_path,
+        [run(10, "pool-check"), run(11, "tests", status=status)],
+        [run(10, "pool-check"), run(11, "tests", status=status)],
+        [run(10, "pool-check"), run(11, "tests")],
+    )
+    assert status_ == 0, out
+    assert out.count("Still running: tests") == 2
+    assert "| success |" in summary and "None" not in summary
+    assert len(reads(calls)) == 4
 
 
 def test_a_run_created_late_is_still_counted(tmp_path):
