@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "all-checks.yml"
 OWN = 999  # the workflow_id the stand-in gives this workflow's own run
 WORKFLOW_IDS = {"pool-check": 1, "tests": 2, "site-build": 3, "drift-check": 4, "Running Copilot Code Review": 5}
+# A run's head, (repository, branch): the pull request's in these tests, and
+# main for a push.
+PR_HEAD = ("QuantEcon/lectures", "author-kit")
+PUSH_HEAD = ("QuantEcon/lectures", "main")
 
 pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="the step's script needs jq, as the runner has")
 
@@ -62,7 +66,7 @@ def test_it_reads_workflow_runs_and_nothing_else():
 # --------------------------------------------------------------------------- #
 # The behaviour                                                                #
 # --------------------------------------------------------------------------- #
-def run(n, name, status="completed", conclusion="success", workflow_id=None, path=None):
+def run(n, name, status="completed", conclusion="success", workflow_id=None, path=None, head=PR_HEAD):
     return {
         "id": n,
         "workflow_id": workflow_id if workflow_id is not None else WORKFLOW_IDS[name],
@@ -71,7 +75,13 @@ def run(n, name, status="completed", conclusion="success", workflow_id=None, pat
         "conclusion": conclusion if status == "completed" else None,
         "html_url": f"https://github.com/QuantEcon/lectures/actions/runs/{n}",
         "path": path or f".github/workflows/{name}.yml",
+        "head_repository": {"full_name": head[0]},
+        "head_branch": head[1],
     }
+
+
+class Pages(list):
+    """A listing that the API gives in several pages, each a list of runs."""
 
 
 class Fail(str):
@@ -83,11 +93,14 @@ class Fail(str):
 # HTTP status.
 FAKE_GH = """#!/usr/bin/env bash
 # gh api [--paginate] PATH [--jq EXPR]: the rate limit, or the next reply
-# for this run's own record or for a listing, the last one repeated.
+# for a listing, the last one repeated; one page of it (a line) unless
+# --paginate asks for every page, as gh prints them, one after another.
 path=""
+every=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --jq) shift ;;
+    --paginate) every=1 ;;
     api|-*) ;;
     *) [ -n "$path" ] || path=$1 ;;
   esac
@@ -96,19 +109,17 @@ done
 echo "$path" >> "$FAKE/calls"
 case "$path" in
   rate_limit) cat "$FAKE/rate"; exit 0 ;;
-  */actions/runs/*) kind=own ;;
-  *) kind=list ;;
 esac
-n=$(cat "$FAKE/$kind-count" 2>/dev/null || echo 0)
-echo $((n + 1)) > "$FAKE/$kind-count"
-f="$FAKE/$kind-$n"
-[ -f "$f.json" ] || [ -f "$f.err" ] || f="$FAKE/$kind-last"
+n=$(cat "$FAKE/count" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$FAKE/count"
+f="$FAKE/list-$n"
+[ -f "$f.json" ] || [ -f "$f.err" ] || f="$FAKE/list-last"
 if [ -f "$f.err" ]; then
   echo '{"message": "a failure"}'
   echo "gh: $(cat "$f.err")" >&2
   exit 1
 fi
-cat "$f.json"
+if [ -n "$every" ]; then cat "$f.json"; else head -n 1 "$f.json"; fi
 """
 
 # The script's waits are recorded, not slept, so it runs with the
@@ -118,30 +129,30 @@ echo "$1" >> "$FAKE/sleeps"
 """
 
 
-def replies(fake, kind, items):
-    """One file per reply, then the last one again as `kind-last`."""
-    for i, item in enumerate([*items, items[-1]]):
-        name = f"{kind}-{i if i < len(items) else 'last'}"
-        if isinstance(item, Fail):
-            (fake / f"{name}.err").write_text(item, encoding="utf-8")
-        else:
-            (fake / f"{name}.json").write_text(item if isinstance(item, str) else json.dumps(item), encoding="utf-8")
-
-
-def check(tmp_path, *listings, event="pull_request", own=("999",), rate=None):
+def check(tmp_path, *listings, event="pull_request", missing=0, rate=None):
     """Run the step's script; each listing is what one read of the runs
-    returns (or a Fail), the last one repeated, and `own` the same for the
-    read of this run's own record. `rate` is what the rate_limit endpoint
-    gives: (remaining, seconds to the reset). Returns (exit status, output,
+    returns (a list of runs, Pages, or a Fail), the last one repeated. This
+    run itself (id 1) is added to the last page of each, except the first
+    `missing` reads. `rate` is what the rate_limit endpoint gives:
+    (remaining, seconds to the reset). Returns (exit status, output,
     summary, the API paths called); `slept(tmp_path)` gives the waits."""
+    head = PR_HEAD if event == "pull_request" else PUSH_HEAD
     fake = tmp_path / "fake"
     fake.mkdir()
     for name, text in (("gh", FAKE_GH), ("sleep", FAKE_SLEEP)):
         tool = fake / name
         tool.write_text(text, encoding="utf-8")
         tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
-    replies(fake, "list", [x if isinstance(x, Fail) else {"workflow_runs": x} for x in listings])
-    replies(fake, "own", list(own))
+    for i, listing in enumerate([*listings, listings[-1]]):
+        name = f"list-{i if i < len(listings) else 'last'}"
+        if isinstance(listing, Fail):
+            (fake / f"{name}.err").write_text(listing, encoding="utf-8")
+            continue
+        pages = [list(page) for page in listing] if isinstance(listing, Pages) else [list(listing)]
+        if i >= missing:
+            pages[-1].append(run(1, "all-checks", status="in_progress", workflow_id=OWN, head=head))
+        text = "".join(json.dumps({"workflow_runs": page}) + "\n" for page in pages)
+        (fake / f"{name}.json").write_text(text, encoding="utf-8")
     remaining, reset_in = rate or (5000, 3600)
     (fake / "rate").write_text(f"{remaining} {int(time.time()) + reset_in}\n", encoding="utf-8")
     summary = tmp_path / "summary.md"
@@ -158,6 +169,8 @@ def check(tmp_path, *listings, event="pull_request", own=("999",), rate=None):
         "GITHUB_STEP_SUMMARY": str(summary),
         "EVENT": event,
         "HEAD_SHA": "abc123",
+        "HEAD_REPO": head[0],
+        "HEAD_BRANCH": head[1],
     }
     done = subprocess.run(["bash", "-eo", "pipefail", "-c", step()["run"]], env=env,
                           capture_output=True, text=True, timeout=60)
@@ -240,7 +253,7 @@ def test_the_newest_run_of_each_workflow_is_the_one_read(tmp_path):
 
 
 def test_a_push_reads_the_push_runs(tmp_path):
-    status, out, _, calls = check(tmp_path, [run(10, "site-build")], event="push")
+    status, out, _, calls = check(tmp_path, [run(10, "site-build", head=PUSH_HEAD)], event="push")
     assert status == 0, out
     assert "head_sha=abc123&event=push" in calls[-1]
 
@@ -278,17 +291,6 @@ def test_a_client_error_is_not_tried_again(tmp_path):
     assert len(reads(calls)) == 1 and slept(tmp_path) == [30]
 
 
-def test_a_failed_read_of_its_own_run_is_tried_again_and_never_passes(tmp_path):
-    status, out, _, _ = check(tmp_path, [run(10, "tests")], own=[Fail("Bad Gateway (HTTP 502)"), "999"])
-    assert status == 0, out
-    assert slept(tmp_path)[0] == 60
-    again = tmp_path / "again"
-    again.mkdir()
-    status, out, _, _ = check(again, [run(10, "tests")], own=[Fail("Bad Gateway (HTTP 502)")])
-    assert status == 1
-    assert "::error::Could not read this run from the API." in out and "Passed" not in out
-
-
 def test_a_spent_rate_limit_is_waited_out_when_it_resets_in_time(tmp_path):
     status, out, _, calls = check(tmp_path, Fail("API rate limit exceeded for installation ID 1. (HTTP 403)"),
                                   [run(10, "tests")], rate=(0, 1800))
@@ -304,3 +306,64 @@ def test_a_rate_limit_that_resets_after_the_jobs_limit_fails_it_at_once(tmp_path
     assert status == 1
     assert "would run past this job's limit" in out and "Passed" not in out
     assert slept(tmp_path) == [30]
+
+
+# --------------------------------------------------------------------------- #
+# Which runs: this pull request's, not another's on the same commit           #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("other", [
+    ("someone/lectures", "author-kit"),  # a fork that pushed this commit to a branch of the same name
+    ("someone/lectures", "patch-1"),
+    ("QuantEcon/lectures", "another-branch"),  # this commit on another branch here
+])
+def test_another_pull_requests_runs_on_the_same_commit_are_not_read(tmp_path, other):
+    # Newer than this pull request's, and awaiting approval, as a fork's are.
+    theirs = [run(20, "tests", conclusion="action_required", head=other),
+              run(21, "site-build", status="queued", head=other)]
+    status, out, summary, _ = check(tmp_path, [run(10, "tests"), *theirs])
+    assert status == 0, out
+    assert "[tests]" in summary and "site-build" not in summary and "runs/20" not in summary
+    # and a newer green run of theirs does not hide this pull request's red one
+    again = tmp_path / "again"
+    again.mkdir()
+    status, out, _, _ = check(again, [run(10, "tests", conclusion="failure"), run(20, "tests", head=other)])
+    assert status == 1, out
+    assert "::error::tests: failure, https://github.com/QuantEcon/lectures/actions/runs/10" in out
+
+
+def test_a_push_reads_mains_runs_alone(tmp_path):
+    other = ("QuantEcon/lectures", "another-branch")  # the same commit pushed to another branch
+    status, out, summary, _ = check(tmp_path, [run(10, "site-build", head=PUSH_HEAD),
+                                               run(20, "site-build", conclusion="failure", head=other)], event="push")
+    assert status == 0, out
+    assert "runs/10" in summary and "runs/20" not in summary
+
+
+def test_every_page_of_the_listing_is_read(tmp_path):
+    status, out, _, _ = check(tmp_path, Pages([[run(30, "tests")], [run(10, "pool-check", conclusion="failure")]]))
+    assert status == 1
+    assert "::error::pool-check: failure" in out
+    again = tmp_path / "again"
+    again.mkdir()
+    status, out, summary, _ = check(again, Pages([[run(30, "tests")], [run(10, "pool-check")]]))
+    assert status == 0, out
+    assert "[tests]" in summary and "[pool-check]" in summary
+
+
+@pytest.mark.parametrize("listing", [[], [run(10, "tests")]])
+def test_it_fails_when_this_run_is_not_among_the_runs_read(tmp_path, listing):
+    # A listing cut short, or a selection that matches nothing, is not
+    # "no other workflow ran".
+    status, out, summary, calls = check(tmp_path, listing, missing=99)
+    assert status == 1
+    assert "::error::This run is not among the runs read for QuantEcon/lectures, branch author-kit" in out
+    assert "Passed" not in out and summary == ""
+    assert len(reads(calls)) == 5
+
+
+def test_this_run_appearing_late_in_the_listing_is_waited_for(tmp_path):
+    listing = [run(10, "tests")]
+    status, out, _, calls = check(tmp_path, listing, listing, listing, missing=2)
+    assert status == 0, out
+    assert "This run is not among the runs read yet." in out
+    assert len(reads(calls)) == 4  # twice without it, then two reads in agreement
