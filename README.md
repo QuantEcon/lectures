@@ -69,7 +69,7 @@ The repository is organised around three layers.
 │                     #   own pages and branding (see sites/README.md)
 ├── mirror/           # reconstructed, verbatim, GITIGNORED — never committed
 ├── docs/tech/        # the technology register (see below)
-├── CONTRIBUTING.md   # what runs on a pull request, and its previews
+├── CONTRIBUTING.md   # how to propose a change to a lecture, what runs on a pull request, and its previews
 ├── sync/
 │   ├── manifest.yml  # human intent: which repos feed the mirror, each series' class, and its cutover mark
 │   ├── canonical.yml # human intent: the winning series for a same-name collision
@@ -95,6 +95,7 @@ The repository is organised around three layers.
 │   ├── shadow        # a shadow build's reference (the release, or the series' own build), lag, archives, environment delta and summary
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
+    ├── all-checks.yml   # every pull request and push to main: waits for every other workflow run on the commit and passes only if each passed; the one check for branch protection to require
     ├── sync.yml         # daily job that refreshes the pinned SHAs (pin-only)
     ├── drift-check.yml  # runs after sync: drift issues, refresh PR (pool and bibliography), red on a pool edit or a refused refresh; the assets report
     ├── pool-check.yml   # runs tools/pool-check and the _shared/ index check on pull requests that touch the pool or the sites
