@@ -26,3 +26,21 @@
   # On the page and in the notebook the path as written (the notebook's
   # already less _static/ by the shared entry); in the PDF, its letters.
   normalise: '(?:\./)?(?:_static/(?:lecture_specific/)?|~)(?=long_run_growth/tooze_ch1_graph\.png)|static(?:lecturespecific)?(?=longrungrowthtoozechgraphpng)'
+
+- reason: >-
+    That same figure is a file long_run_growth's own code writes, so its
+    bytes are an executed output's: a build that executes the lecture saves
+    the plot over the committed file before Sphinx copies it, in its own
+    environment, and a build that takes the lecture from its execution cache
+    shows the committed file. In the comparison of 2026-12-04, intro's own
+    build of 30 November (cache.yml run 46344552097, which started at 03:02
+    UTC and executed the lecture at 03:11) showed its own rendering, 1,702
+    by 1,342 pixels, and the monorepo's build (shadow.yml run 47298928898,
+    which took the lecture from its cache of 3 December) the committed file,
+    1,700 by 1,338, byte for byte intro's at its pin, the pool's and
+    publish-2026oct09's: the same plot, its text set a little differently.
+    Only that figure is set aside, where both builds show it: any other
+    static figure on the page still blocks.
+  checks: [static-figures]
+  pages: [long_run_growth.html]
+  lines: '^figure \d+ of \d+: _images/tooze_ch1_graph\.png \w+ -> _images/tooze_ch1_graph\.png \w+$'

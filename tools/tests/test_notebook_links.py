@@ -106,18 +106,25 @@ def test_a_second_run_changes_nothing(tmp_path):
 
 
 def test_the_address_comes_from_the_sites_site_yml():
-    # dp is served under a path; its notebooks link its own address.
+    # dp's notebooks link its own address, the url in its site.yml.
     res = subprocess.run([sys.executable, "-c",
                           "import importlib.machinery,importlib.util,sys;"
                           f"l=importlib.machinery.SourceFileLoader('nl', r'{TOOL}');"
                           "s=importlib.util.spec_from_loader('nl', l);m=importlib.util.module_from_spec(s);l.exec_module(m);"
                           "print(m.site_url('dp'))"], capture_output=True, text=True)
-    assert res.stdout.strip() == "https://quantecon.github.io/lecture-dp/", res.stderr
+    assert res.stdout.strip() == "https://dynamic-programming.quantecon.org/", res.stderr
+
+
+def test_a_site_named_by_its_key_takes_its_site_yml_address(tmp_path):
+    nb = write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", "[n](_static/x/n.pdf)")))
+    run("--site", "dp", tmp_path / "nbs")
+    assert sources(nb) == ["[n](https://dynamic-programming.quantecon.org/_static/x/n.pdf)"]
 
 
 def test_a_site_under_a_path_keeps_its_path(tmp_path):
+    # As dp was served before its move, and a test double still is.
     nb = write(tmp_path / "nbs" / "page.ipynb", notebook(("markdown", "[n](_static/x/n.pdf)")))
-    run("--site", "dp", tmp_path / "nbs")
+    run("--url", "https://quantecon.github.io/lecture-dp/", tmp_path / "nbs")
     assert sources(nb) == ["[n](https://quantecon.github.io/lecture-dp/_static/x/n.pdf)"]
 
 

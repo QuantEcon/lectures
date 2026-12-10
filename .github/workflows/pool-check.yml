@@ -14,8 +14,9 @@ name: pool-check
 # installs is listed there, pinned to one version that a pip install line's
 # own limit allows, so a refreshed lecture that installs a new package turns
 # this check red until a person pins it on main (_base/README.md). It reads lectures/, sites/, that
-# file, the series keys in sync/manifest.yml and the ledger, so it needs no
-# mirror and no network.
+# file, the series keys in sync/manifest.yml and the ledger (whose old_paths,
+# the paths a cut-over series served a file at, it checks for their shape),
+# so it needs no mirror and no network.
 #
 # A second step checks the index of shared assets,
 # lectures/_static/_shared/README.md (tools/assets-report --check-index): it
