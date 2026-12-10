@@ -159,8 +159,9 @@ SITE_ADDITION_RE = re.compile(r"(?:^|\s)# site addition\b")
 MARKER_SUFFIX_RE = re.compile(r"[ \t]+# site addition\b[^\r\n]*")
 # bib-merge's citation pattern.
 CITE_RE = re.compile(r"\{(?:foot)?cite(?::[a-z]+)?\}`([^`]+)`")
-# An entry's first line in a .bib file (not @comment, @string or @preamble).
-BIB_ENTRY_RE = re.compile(r"^[ \t]*@([A-Za-z]+)[ \t]*\{[ \t]*([^,\s]+)[ \t]*,", re.M)
+# An entry's start in a .bib file (not @comment, @string or @preamble): as pybtex and bibtexparser read it, the
+# key may follow its brace on the next line, and the brace may be a parenthesis.
+BIB_ENTRY_RE = re.compile(r"^[ \t]*@([A-Za-z]+)\s*[{(]\s*([^,\s]+)\s*,", re.M)
 NOT_ENTRIES = {"comment", "string", "preamble"}
 DEFAULT_BIB = "_static/quant-econ.bib"
 CONSUMER = "consumer"

@@ -418,6 +418,36 @@ def test_a_series_with_no_bibliography_gets_one_at_its_first_citation(make_repo)
     assert out["_static/quant-econ.bib"].decode("utf-8") == "@article{beta,\n  title = {Pool beta},\n  year  = {2000}\n}\n"
 
 
+def test_an_entry_with_its_key_on_the_next_line_or_in_parentheses_is_read(make_repo):
+    """Copilot's 4813807307: pybtex and bibtexparser read an entry whose key
+    is on the line after its brace, or whose comma is on the line after its
+    key, and one written ``@book(``. Read as no entry, the series' key would
+    be appended again from the pool, and a pool entry would be glued onto the
+    one before it."""
+    repo = relay_repo(make_repo)
+    own = ("@book{\n  alpha,\n  title={Series alpha}\n}\n\n@book(beta,\n  title={Series beta}\n)\n\n"
+           "@book{epsilon\n  ,\n  title={Series epsilon}\n}\n")
+    repo.bib("intro", own)
+    repo.lecture("intro", "lec", lecture_text("L", "See {cite}`alpha`, {cite}`beta` and {cite}`epsilon`."))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    pool_bib(repo, "alpha", "beta", "epsilon")
+
+    assert tree(transformed(repo, "intro"))["_static/quant-econ.bib"].decode("utf-8") == own
+    res, report = diff(repo, "intro")
+    assert res.returncode == 0 and report["differences"] == [], res.stdout
+
+    gamma = "@article{\n  gamma,\n  title = {Pool gamma}\n}"
+    delta = "@article(delta,\n  title = {Pool delta}\n)"
+    repo.pool("_static/quant-econ.bib").write_text(
+        POOL_BIB_HEADER + "\n@article{alpha,\n  title = {Pool alpha}\n}\n\n" + gamma + "\n\n" + delta + "\n",
+        encoding="utf-8")
+    repo.pool("lec.md").write_text(lecture_text("L", "See {cite}`alpha`, {cite}`gamma` and {cite}`delta`."),
+                                   encoding="utf-8")
+    out = tree(transformed(repo, "intro"))
+    assert out["_static/quant-econ.bib"].decode("utf-8") == own + "\n" + gamma + "\n\n" + delta + "\n"
+
+
 # --------------------------------------------------------------------------- #
 # Contents, configuration and the site's own pages                            #
 # --------------------------------------------------------------------------- #
