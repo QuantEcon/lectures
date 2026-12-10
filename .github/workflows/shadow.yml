@@ -169,7 +169,7 @@ env:
   SHADOWED: programming intro intermediate advanced jax
   # Each series' standing issue in this repository, site=number; an empty
   # number gets no comment until the issue exists (REPORT, above).
-  ISSUES: programming= intro= intermediate= advanced= jax=
+  ISSUES: programming=170 intro=171 intermediate=172 advanced=173 jax=174
 
 jobs:
   release:

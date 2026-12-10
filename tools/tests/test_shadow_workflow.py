@@ -721,10 +721,17 @@ def test_a_site_with_no_issue_number_is_skipped_and_nothing_fails(tmp_path, issu
     assert "No standing issue for `programming` yet (shadow.yml's ISSUES), so no comment." in summary
 
 
-def test_the_map_as_it_stands_skips_every_site(tmp_path):
+# The five standing issues, created on 2026-12-10 on the owner's go
+# (QuantEcon/lectures#170 to #174, labelled `shadow`).
+STANDING = {"programming": "170", "intro": "171", "intermediate": "172", "advanced": "173", "jax": "174"}
+
+
+def test_the_map_as_it_stands_gives_each_site_its_standing_issue(tmp_path):
+    assert issues_map() == STANDING
     for site in shadowed():
-        res, out, _ = run_find_issue(tmp_path, workflow()["env"]["ISSUES"], site)
-        assert res.returncode == 0 and out.endswith("number=\n"), site
+        (tmp_path / site).mkdir()
+        res, out, summary = run_find_issue(tmp_path / site, workflow()["env"]["ISSUES"], site)
+        assert res.returncode == 0 and out == f"number={STANDING[site]}\n" and summary == "", site
 
 
 def test_a_site_with_a_number_gets_it(tmp_path):
