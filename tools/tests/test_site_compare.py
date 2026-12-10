@@ -1178,6 +1178,19 @@ def test_advanceds_list_takes_only_the_warnings_fragments_in_armas_pdf_section()
     assert [d["class"] for d in got] == ["defect"]
 
 
+def test_advanceds_list_takes_only_the_warnings_fragment_in_discrete_dps_pdf_section():
+    sc = load_tool()
+    entries = sc.load_expected([SHARED, SITES / "advanced" / "compare-expected.yml"])
+    lines = ["+point", "-Thelostsentenceaboutthefixedpoint", "+points"]
+    got = [(d["class"], d["lines"]) for d in sc.classify(
+        [{"page": "_pdf/quantecon-python-advanced.pdf#discrete_dp", "check": "pdf", "lines": lines}], entries, set())]
+    assert got == [("expected", lines[:1]), ("defect", lines[1:])]
+    # On another lecture's section the same fragment still blocks.
+    got = sc.classify([{"page": "_pdf/quantecon-python-advanced.pdf#estspec", "check": "pdf", "lines": lines[:1]}],
+                      entries, set())
+    assert [d["class"] for d in got] == ["defect"]
+
+
 @pytest.mark.parametrize("cand_path, defect", [
     ("_static/schelling_python/fig/columbus.webp", False),
     ("_static/schelling_python/fig/other.webp", True),
