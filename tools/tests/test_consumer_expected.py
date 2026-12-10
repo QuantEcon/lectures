@@ -515,3 +515,42 @@ def test_with_site_compare_a_lagging_copy_is_expected_but_a_new_warning_still_bl
     assert got == [("outputs", "reported"), ("structure", "expected"), ("text", "expected"),
                    ("warnings", "defect")], got
     assert res.returncode == 1
+
+
+# --- Static figures (QuantEcon/lectures#155) -----------------------------------
+# A lag entry follows the lecture's markdown, but a static figure's bytes are
+# its file's, which a markdown diff never sees, and the entries cover whole
+# checks: one naming static-figures would set aside every figure on a lagging
+# page, as short_path's two wrong graphs would have been had it lagged
+# (QuantEcon/lecture-python-intro#884). So none does, and a changed static
+# figure blocks until a list names it, with its evidence.
+
+def test_no_generated_entry_names_static_figures(tmp_path):
+    figure = "```{{figure}} {}\n```\n\n```{{code-cell}} ipython3\nx = {}\n```\n"
+    old = lecture("b", "Old prose.\n\n" + figure.format("_static/lecture_specific/b/old.png", 1))
+    new = lecture("b", "New prose.\n\n" + figure.format("_static/b/new.png", 2))
+    found = CE.entries("dp", repo(tmp_path, series=("a", "b"), site=("a", "new", "b"), copies={"b": old},
+                                  pool={"b": new}))
+    assert {c for e in by_reason(found, "lags") for c in e["checks"]} >= {"text", "code", "figures"}
+    assert not any("static-figures" in e["checks"] for e in found), found
+
+
+def test_with_site_compare_a_lagging_copys_changed_static_figure_still_blocks(tmp_path):
+    root = repo(tmp_path / "repo", copies={"b": "# Lecture b\n\nOld text.\n"})
+    listed = tmp_path / "dp-generated.yml"
+    listed.write_text(yaml.safe_dump(CE.entries("dp", root)))
+    builds = {}
+    for side, (text, data) in {"ref": ("Old text.", b"old"), "cand": ("Text.", b"new")}.items():
+        d = tmp_path / side
+        (d / "_images").mkdir(parents=True)
+        (d / "_images" / "graph.png").write_bytes(data)
+        (d / "b.html").write_text(f'<html><body><main><article><p>{text}</p>'
+                                  f'<figure><img src="_images/graph.png"></figure></article></main></body></html>')
+        builds[side] = d
+    out = tmp_path / "out"
+    res = subprocess.run([sys.executable, str(COMPARE), str(builds["ref"]), str(builds["cand"]), "--site", "dp",
+                          "--expected", str(listed), "--out", str(out)], capture_output=True, text=True)
+    report = json.loads((out / "report.json").read_text())
+    got = sorted((d["check"], d["class"]) for d in report["differences"])
+    assert got == [("static-figures", "defect"), ("text", "expected")], got
+    assert res.returncode == 1
