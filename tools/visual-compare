@@ -82,6 +82,9 @@ Outputs under ``--out``::
     results.json                        everything measured
     summary.md                          tables generated from results.json
 
+``<page>`` is the page less its ``.html``, percent-encoded, so a page in a
+subfolder gets a flat name: ``sub/page.html`` at 390 px is ``sub%2Fpage@390``.
+
 Exits 0 when done (a difference is a finding, not a failure) and 2 on a
 usage error.
 """
@@ -221,6 +224,15 @@ def site_rel(url, base):
 def has_pages(path: Path) -> bool:
     """Whether a local side holds HTML pages to serve."""
     return (path / "index.html").exists() or any(path.glob("*.html"))
+
+
+def stem_of(page_name, width):
+    """The file-name stem of a page's images at a width: the page less its
+    ``.html``, percent-encoded with nothing kept safe, so a page in a
+    subfolder lands in the output folders under a flat name (``sub/page.html``
+    is ``sub%2Fpage@390``; the folders main() makes have no subfolders) and
+    no two pages share one."""
+    return urllib.parse.quote(page_name.removesuffix(".html"), safe="") + f"@{width}"
 
 
 # ----------------------------------------------------------------- <head>
@@ -788,7 +800,7 @@ def compare_pair(args, out, browser, ref_base, cand_base, site_url, page_name, w
     """Capture one page at one width on both sides (or the candidate's only),
     diff the shots, and save the images; the pair's record."""
     from PIL import Image
-    stem = f"{page_name.removesuffix('.html')}@{w}"
+    stem = stem_of(page_name, w)
     pair = {"page": page_name, "width": w}
     if paired:
         pair["ref"] = capture(browser, ref_base, page_name, w, args.viewport_height, args.settle_ms,

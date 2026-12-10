@@ -5,15 +5,18 @@ The browser part (serving, Playwright's captures, the images) runs only when
 the tool is invoked, so these tests import the tool and check its plain
 functions without a browser, Pillow or NumPy: the <head> comparison, the
 diff statistics (bands of differing rows, rows aligned across a shift), the
-classification of failed requests and console errors, and the report.
+classification of failed requests and console errors, the images' file
+names, and the report.
 """
 
 from __future__ import annotations
 
+import argparse
 import importlib.machinery
 import importlib.util
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -200,6 +203,40 @@ def test_a_site_relative_path_is_found_only_under_the_sites_address():
     assert vc.site_rel(REF + "_static/a.css?v=1", REF) == "_static/a.css"
     assert vc.site_rel("https://quantecon.github.io/other/_static/a.css", REF) is None
     assert vc.site_rel(REF + "x.pdf", None) is None
+
+
+# --- File names -----------------------------------------------------------------
+
+def test_a_page_in_a_subfolder_gets_a_flat_stem_that_no_other_page_shares():
+    assert vc.stem_of("intro.html", 1280) == "intro@1280"   # a page at the top keeps its name
+    assert vc.stem_of("sub/page.html", 390) == "sub%2Fpage@390"
+    # the names a flattening could map sub/page.html to: the slash replaced, or its encoding not escaped
+    pages = ["sub/page.html", "sub_page.html", "sub__page.html", "sub-page.html", "sub.page.html",
+             "sub%2Fpage.html", "sub\\page.html", "sub/page/index.html", "sub%2Fpage%2Findex.html"]
+    stems = [vc.stem_of(p, 390) for p in pages]
+    assert len(set(stems)) == len(pages)
+    assert not [s for s in stems if "/" in s or "\\" in s]
+
+
+def test_a_page_in_a_subfolder_is_shot_into_the_shots_folders_themselves(tmp_path, monkeypatch):
+    # The folders main() makes have no subfolders, and Pillow's saves make none (the
+    # run stopped with FileNotFoundError before results.json). compare_pair imports
+    # Pillow before anything else, so a stand-in lets it run as far as its two
+    # captures, whose paths name the stem every image of the pair is saved under.
+    class Stop(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise Stop
+
+    shots = []
+    monkeypatch.setitem(sys.modules, "PIL", types.ModuleType("PIL"))
+    monkeypatch.setattr(sys.modules["PIL"], "Image", types.SimpleNamespace(open=stop), raising=False)
+    monkeypatch.setattr(vc, "capture", lambda browser, base, page, w, vh, settle, png, site_url=None: shots.append(png))
+    args = argparse.Namespace(viewport_height=900, settle_ms=0)
+    with pytest.raises(Stop):
+        vc.compare_pair(args, tmp_path, None, "http://r/", "http://c/", None, "sub/page.html", 390, True, True, [])
+    assert shots == [tmp_path / "shots/ref" / "sub%2Fpage@390.png", tmp_path / "shots/cand" / "sub%2Fpage@390.png"]
 
 
 # --- The report -----------------------------------------------------------------
