@@ -412,7 +412,8 @@ def site_base(canonical, page_rel):
     """The site's own address, from the canonical link of the page at
     ``page_rel``: its host, and the path the site is served under (the
     canonical's path less the page's own), since a site may sit under a path,
-    as dp does at quantecon.github.io/lecture-dp/. None without one."""
+    as dp's releases before its custom domain do, at
+    quantecon.github.io/lecture-dp/. None without one."""
     if not canonical:
         return None
     try:
