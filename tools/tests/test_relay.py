@@ -1201,6 +1201,46 @@ def test_appended_entries_explain_only_a_file_that_starts_as_the_base(make_repo)
     assert res.returncode == 1 and classes(report) == [("asset", "lectures/_static/quant-econ.bib")]
 
 
+def test_appended_entries_explain_only_the_base_as_it_stands(make_repo):
+    """Copilot's 4813807281: a series' file that lost an entry, or the whole
+    file, is a prefix of the tree's file, but no explanation. bib-append holds
+    only where the series' file is its base, unchanged."""
+    repo = relay_repo(make_repo)
+    own = "@book{alpha,\n  title={Series alpha}\n}\n\n@book{omega,\n  title={Series omega}\n}\n"
+    repo.bib("intro", own)
+    repo.lecture("intro", "lec", lecture_text("L", "See {cite}`alpha` and {cite}`beta`."))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    pool_bib(repo, "alpha", "beta")
+    series = repo.root / "series"
+    shutil.copytree(repo.root / "mirror" / "intro", series)
+    git(series, "init", "-q", "-b", "main")
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "-m", "the base")
+    bib = series / "lectures" / "_static" / "quant-econ.bib"
+
+    res, report = diff(repo, "intro", "--against", str(series), "--base", str(series), "--base-at", "HEAD")
+    assert res.returncode == 0 and classes(report) == [("bib-append", "lectures/_static/quant-econ.bib")], res.stdout
+
+    bib.write_text("@book{alpha,\n  title={Series alpha}\n}\n", encoding="utf-8")
+    git(series, *GIT_ID, "commit", "-q", "-am", "an entry deleted")
+    res, report = diff(repo, "intro", "--against", str(series), "--base", str(series), "--base-at", "HEAD~1")
+    assert res.returncode == 1 and classes(report) == [("asset", "lectures/_static/quant-econ.bib")], res.stdout
+
+    bib.unlink()
+    git(series, *GIT_ID, "commit", "-q", "-am", "the file deleted")
+    res, report = diff(repo, "intro", "--against", str(series), "--base", str(series), "--base-at", "HEAD~2")
+    assert res.returncode == 1 and classes(report) == [("added", "lectures/_static/quant-econ.bib")], res.stdout
+
+    # A series with no file in its base, and none now: the appended entries are the whole file, and explain it.
+    repo.lecture("programming", "plec", lecture_text("P", "See {cite}`beta`."))
+    site(repo, "programming", ["plec"], config="title: Programming\n")
+    promoted(repo, "programming")
+    pool_bib(repo, "alpha", "beta")
+    res, report = diff(repo, "programming")
+    assert res.returncode == 0 and classes(report) == [("bib-append", "lectures/_static/quant-econ.bib")], res.stdout
+
+
 def test_a_crash_is_an_error_not_a_difference(make_repo):
     repo = relay_repo(make_repo)
     repo.lecture("intro", "lec", lecture_text("L"))

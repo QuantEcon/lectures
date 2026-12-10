@@ -92,7 +92,8 @@ Every difference is classified:
   local links make a link to the file; both name the same lecture: the
   prefix is the series that holds it, the address one the site maps),
   ``site-addition`` (what a marked addition to the site's contents
-  publishes) and ``bib-append`` (entries the bibliography rule appends);
+  publishes) and ``bib-append`` (entries the bibliography rule appends, to
+  a series' file that is its base unchanged);
 * unexplained: ``spelling`` (a lecture differs only in how an asset path,
   or in a series that is no consumer a link, is written, which the
   transform should reproduce), ``content`` (the series' own lecture
@@ -434,6 +435,7 @@ class Tree:
         self.lectures = {}  # slug -> {"role", "entry"}
         self.users = {}  # series path of a file -> the slugs whose text uses it
         self.bib_path, self.appended, self.unresolved = None, [], []
+        self.bib_base = None  # the base's bibliography, its bytes, which the tree's starts as (None: it has none)
         self.additions = set()  # slugs a marked contents addition lists
         self.series_toc = b""  # the site's contents with its additions removed: the series' own
         self.guided = []  # slugs whose spellings the series' own copy chose, against the ledger's first
@@ -528,8 +530,9 @@ def transform(key: str, root: Path = ROOT, base: Path = None) -> Tree:
             tree.origin.setdefault(src, f"lectures/{dest}")
 
     tree.bib_path = plain_rel(bib_file(yaml.safe_load(config) or {}), f"sites/{key}/_config.yml's bibtex_bibfiles")
-    base_text = (read_inside(base_lectures, tree.bib_path, "the base").decode("utf-8")
-                 if (base_lectures / tree.bib_path).is_file() else None)
+    tree.bib_base = (read_inside(base_lectures, tree.bib_path, "the base")
+                     if (base_lectures / tree.bib_path).is_file() else None)
+    base_text = tree.bib_base.decode("utf-8") if tree.bib_base is not None else None
     pool_bib = f"_static/{PROMOTE.BIB_BASENAME}"
     texts = [tree.files[r].decode("utf-8") for r in tree.files if r.endswith(".md")]
     bib, tree.appended, tree.unresolved = bibliography(
@@ -735,8 +738,9 @@ def classify(tree: Tree, theirs: Path, root: Path, pin=None, delivered=False):
             else:
                 out.append(("asset", rel, f"the series' copy differs from the pool's {tree.origin[rel]}"))
         elif kind == "bib":
-            base = path.read_bytes().decode("utf-8") if path.is_file() else ""
-            if tree.appended and ours.decode("utf-8").startswith(base):
+            # Appended entries explain only a series' file that is the base unchanged: one that lost an entry,
+            # or the whole file, is a prefix of the tree's file too.
+            if tree.appended and (path.read_bytes() if path.is_file() else None) == tree.bib_base:
                 out.append(("bib-append", rel, f"{len(tree.appended)} entries appended: {', '.join(tree.appended)}"))
             else:
                 out.append(("added" if not path.is_file() else "asset", rel, "the bibliography differs"))
