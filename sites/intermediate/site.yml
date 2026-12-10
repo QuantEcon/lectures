@@ -15,3 +15,8 @@ url: https://python.quantecon.org/
 # choice of 2026-11-22); intermediate is the second GPU site brought into it,
 # after programming, by the owner's order of 2026-11-22
 environment: base
+# each file the ledger records as moved from the series' _static/ is also
+# staged at the path the series served it at, so the series' old addresses
+# keep loading after its cutover (tools/stage-site; the owner's decision of
+# 2026-12-05, "Copy at old paths", QuantEcon/project-monorepo#82)
+old_paths: true

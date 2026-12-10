@@ -226,7 +226,11 @@ class ScratchRepo:
             text=True,
             input=input,
             cwd=str(self.root),
-            env=None if env is None else {**os.environ, **env},
+            # Never the run's own step summary: a tool that writes one under
+            # GitHub Actions (tools/stage-site) would add a fixture's numbers
+            # to the tests job's summary. A test that checks the summary
+            # passes its own file in ``env``.
+            env={**{k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}, **(env or {})},
         )
 
     def bib_merge(self, *args, env=None):
