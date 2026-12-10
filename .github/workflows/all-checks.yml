@@ -13,8 +13,9 @@ name: all-checks
 #
 # It cannot `needs:` the other jobs, which are in other workflows, so it
 # polls them through the API: the newest run of each workflow that is this
-# pull request's, or this push's (WHICH RUNS, below), except its own runs
-# and runs that are not workflow files (a Copilot review is `dynamic`). It
+# pull request's, or this push's (WHICH RUNS, below: every run, when GitHub
+# cannot say which are this pull request's), except its own runs and runs
+# that are not workflow files (a Copilot review is `dynamic`). It
 # waits SETTLE_SECONDS first, though GitHub normally creates every run an
 # event starts at once, then every POLL_SECONDS until each run has
 # completed, and reads the list once more, so a run created late is still
@@ -34,13 +35,25 @@ name: all-checks
 # branch name goes into a URL. Another pull request's runs differ in one of
 # the four: a fork that pushes this commit and opens a pull request of its
 # own has its own repository, and another branch here is another branch,
-# though the commit is the same. Every page of the listing is read, and
-# this run, which is certainly this pull request's, must be among the runs
+# though the commit is the same. What the four cannot tell apart is a
+# second pull request from this same branch into another base, so on a
+# pull request jq reads each run's pull_requests too. GitHub fills them
+# when the runs are read, not when they start, with every pull request
+# then open from the run's head (the API documents that they "do not
+# necessarily indicate pull requests that triggered the run"), and leaves
+# them empty for a fork's branch. A run that lists pull requests but not
+# this one (github.event.pull_request.number) is never read. A run that
+# lists another as well cannot be told from that one's: then every run is
+# read, not the newest of each workflow, so the other pull request's newer
+# pass cannot stand in for this one's failure, and a failure in either
+# holds both back. A fork's runs list none, so the case that remains is a
+# fork's branch open as two pull requests at once: the other one's newer
+# runs are read as this one's. A push is no pull request's, and reads its
+# runs whatever they list. Every page of the listing is read, and this
+# run, which is certainly this pull request's, must be among the runs
 # selected: if it is not, five reads in a row, the listing is cut short or
 # the selection is wrong, and the check fails rather than pass with nothing
-# to wait for. What the four cannot tell apart is a second pull request
-# from this same branch into another base: a run records its head, not its
-# base, so that pull request's newer runs would be read as this one's.
+# to wait for.
 #
 # A RE-RUN: this check reads the other runs once, when they have all
 # completed. A failed run re-run after this check has finished leaves this
@@ -92,6 +105,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}  # empty on a push
           SETTLE_SECONDS: '30'
           POLL_SECONDS: '60'
           RETRY_SECONDS: '60'
@@ -138,12 +152,15 @@ jobs:
           sleep "$SETTLE_SECONDS"
           seen=""
           missing=0
+          others=""
           while :; do
-            api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&event=$EVENT&exclude_pull_requests=true&per_page=100" > "$listing" \
+            api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&event=$EVENT&per_page=100" > "$listing" \
               || { echo "::error::Could not read the workflow runs from the API."; exit 1; }
             # This pull request's runs, or this push's (WHICH RUNS, above).
-            jq -n --arg repo "$HEAD_REPO" --arg branch "$HEAD_BRANCH" '[inputs.workflow_runs[]
-                | select(.head_repository.full_name == $repo and .head_branch == $branch)]' "$listing" > "$mine"
+            jq -n --arg repo "$HEAD_REPO" --arg branch "$HEAD_BRANCH" --arg pr "$PR_NUMBER" '[inputs.workflow_runs[]
+                | select(.head_repository.full_name == $repo and .head_branch == $branch)
+                | select($pr == "" or (.pull_requests // []) == []
+                    or any(.pull_requests[]; .number | tostring == $pr))]' "$listing" > "$mine"
             own=$(jq --argjson id "$GITHUB_RUN_ID" 'map(select(.id == $id) | .workflow_id) | first // empty' "$mine")
             if [ -z "$own" ]; then
               missing=$(( missing + 1 ))
@@ -157,9 +174,16 @@ jobs:
               continue
             fi
             missing=0
-            jq --argjson own "$own" '[.[]
+            # Other pull requests these runs list: a run of theirs cannot be
+            # told from one of this pull request's, so every run is read.
+            others=$(jq -r --arg pr "$PR_NUMBER" '[.[] | select($pr != "") | (.pull_requests // [])[]
+                | .number | tostring | select(. != $pr)] | unique | map("#" + .) | join(", ")' "$mine")
+            if [ -n "$others" ]; then
+              echo "These runs list $others too, and GitHub does not say which pull request started each, so every run is read, not the newest of each workflow."
+            fi
+            jq --argjson own "$own" --arg others "$others" '[.[]
                 | select(.workflow_id != $own and (.path | startswith(".github/workflows/")))]
-                | group_by(.workflow_id) | map(max_by(.id))
+                | if $others == "" then group_by(.workflow_id) | map(max_by(.id)) else . end
                 | map({id, name, status, conclusion, url: .html_url}) | sort_by(.name)' "$mine" > "$runs"
             waiting=$(jq -r '[.[] | select(.status != "completed") | .name] | join(", ")' "$runs")
             if [ -z "$waiting" ]; then
@@ -178,6 +202,10 @@ jobs:
           {
             echo "### all-checks"
             echo ""
+            if [ -n "$others" ]; then
+              echo "The runs on \`$HEAD_SHA\` list $others too, so every run is read, not the newest of each workflow."
+              echo ""
+            fi
             if [ "$(jq 'length' "$runs")" -eq 0 ]; then
               echo "No other workflow ran on \`$HEAD_SHA\` for this $EVENT, so there is nothing to fail."
             else

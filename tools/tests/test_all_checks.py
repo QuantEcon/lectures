@@ -29,6 +29,8 @@ WORKFLOW_IDS = {"pool-check": 1, "tests": 2, "site-build": 3, "drift-check": 4, 
 # main for a push.
 PR_HEAD = ("QuantEcon/lectures", "author-kit")
 PUSH_HEAD = ("QuantEcon/lectures", "main")
+FORK_HEAD = ("someone/lectures", "patch-1")
+PR = 167  # this pull request's number
 
 pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="the step's script needs jq, as the runner has")
 
@@ -78,6 +80,7 @@ def test_it_reads_the_pull_requests_head_not_the_merge_commit():
         "HEAD_SHA": "${{ github.event.pull_request.head.sha || github.sha }}",
         "HEAD_REPO": "${{ github.event.pull_request.head.repo.full_name || github.repository }}",
         "HEAD_BRANCH": "${{ github.event.pull_request.head.ref || github.ref_name }}",
+        "PR_NUMBER": "${{ github.event.pull_request.number }}",
     }
 
 
@@ -101,7 +104,7 @@ def test_the_script_sets_its_own_strict_mode_and_the_jobs_limit():
 # --------------------------------------------------------------------------- #
 # The behaviour                                                                #
 # --------------------------------------------------------------------------- #
-def run(n, name, status="completed", conclusion="success", workflow_id=None, path=None, head=PR_HEAD):
+def run(n, name, status="completed", conclusion="success", workflow_id=None, path=None, head=PR_HEAD, prs=()):
     return {
         "id": n,
         "workflow_id": workflow_id if workflow_id is not None else WORKFLOW_IDS[name],
@@ -112,6 +115,21 @@ def run(n, name, status="completed", conclusion="success", workflow_id=None, pat
         "path": path or f".github/workflows/{name}.yml",
         "head_repository": {"full_name": head[0]},
         "head_branch": head[1],
+        "pull_requests": list(prs),
+    }
+
+
+def pr(number, base="main", head=PR_HEAD):
+    """One of a run's pull_requests, as GitHub gives it: a pull request open
+    from the run's head, whichever pull request started the run. GitHub
+    lists none on a fork's runs."""
+    repo = {"id": 1, "name": head[0].split("/")[1], "url": f"https://api.github.com/repos/{head[0]}"}
+    return {
+        "id": 5000 + number,
+        "number": number,
+        "url": f"https://api.github.com/repos/QuantEcon/lectures/pulls/{number}",
+        "head": {"ref": head[1], "sha": "abc123", "repo": repo},
+        "base": {"ref": base, "sha": "def456", "repo": repo},
     }
 
 
@@ -164,14 +182,15 @@ echo "$1" >> "$FAKE/sleeps"
 """
 
 
-def check(tmp_path, *listings, event="pull_request", missing=0, rate=None):
+def check(tmp_path, *listings, event="pull_request", missing=0, rate=None, head=None, own_prs=()):
     """Run the step's script; each listing is what one read of the runs
     returns (a list of runs, Pages, or a Fail), the last one repeated. This
     run itself (id 1) is added to the last page of each, except the first
-    `missing` reads. `rate` is what the rate_limit endpoint gives:
-    (remaining, seconds to the reset). Returns (exit status, output,
+    `missing` reads, listing `own_prs` as its pull_requests. `rate` is what
+    the rate_limit endpoint gives: (remaining, seconds to the reset). `head`
+    is the pull request's head, or main's for a push. Returns (exit status, output,
     summary, the API paths called); `slept(tmp_path)` gives the waits."""
-    head = PR_HEAD if event == "pull_request" else PUSH_HEAD
+    head = head or (PR_HEAD if event == "pull_request" else PUSH_HEAD)
     fake = tmp_path / "fake"
     fake.mkdir()
     for name, text in (("gh", FAKE_GH), ("sleep", FAKE_SLEEP)):
@@ -185,7 +204,7 @@ def check(tmp_path, *listings, event="pull_request", missing=0, rate=None):
             continue
         pages = [list(page) for page in listing] if isinstance(listing, Pages) else [list(listing)]
         if i >= missing:
-            pages[-1].append(run(1, "all-checks", status="in_progress", workflow_id=OWN, head=head))
+            pages[-1].append(run(1, "all-checks", status="in_progress", workflow_id=OWN, head=head, prs=own_prs))
         text = "".join(json.dumps({"workflow_runs": page}) + "\n" for page in pages)
         (fake / f"{name}.json").write_text(text, encoding="utf-8")
     remaining, reset_in = rate or (5000, 3600)
@@ -206,6 +225,7 @@ def check(tmp_path, *listings, event="pull_request", missing=0, rate=None):
         "HEAD_SHA": "abc123",
         "HEAD_REPO": head[0],
         "HEAD_BRANCH": head[1],
+        "PR_NUMBER": str(PR) if event == "pull_request" else "",  # as the expression gives it on a push
     }
     # As the runner runs a `run:` with no shell: the script in a file, `bash -e {0}`.
     script = tmp_path / "step.sh"
@@ -229,6 +249,7 @@ def test_a_pull_request_no_other_workflow_runs_on_passes(tmp_path):
     assert status == 0, out
     assert "nothing to fail" in summary
     assert "head_sha=abc123&event=pull_request" in calls[-1]
+    assert "exclude_pull_requests" not in calls[-1]  # each run's pull_requests are read
 
 
 def test_it_passes_when_every_run_passed_and_ignores_its_own_and_copilots(tmp_path):
@@ -390,6 +411,66 @@ def test_a_push_reads_mains_runs_alone(tmp_path):
     assert "runs/10" in summary and "runs/20" not in summary
 
 
+@pytest.mark.parametrize("listed", ["every pull request open from the head", "only the one that started it"])
+def test_a_second_pull_request_from_this_branch_cannot_hide_this_ones_failure(tmp_path, listed):
+    # This branch open as this pull request into main and as 168 into
+    # another base: a run of each workflow for each, on the same commit,
+    # repository, branch and event. GitHub lists on each run every pull
+    # request open from its head, so it cannot say which run is whose, and
+    # every run is read; were it to list only the one that started the run,
+    # the other's would not be read at all.
+    both = [pr(PR), pr(168, base="release")]
+    shared = listed.startswith("every")
+    mine, theirs = (both, both) if shared else ([pr(PR)], [pr(168, base="release")])
+    status, out, summary, _ = check(tmp_path, [run(10, "tests", conclusion="failure", prs=mine),
+                                               run(20, "tests", prs=theirs)], own_prs=mine)
+    assert status == 1, out
+    assert "::error::tests: failure, https://github.com/QuantEcon/lectures/actions/runs/10" in out
+    assert ("list #168 too" in out and "list #168 too" in summary) == shared
+    # and when every run of both passed, so does this check
+    again = tmp_path / "again"
+    again.mkdir()
+    status, out, summary, _ = check(again, [run(10, "tests", prs=mine), run(20, "tests", prs=theirs)], own_prs=mine)
+    assert status == 0, out
+    assert ("runs/20" in summary) == shared
+
+
+def test_a_forks_runs_listing_no_pull_request_are_read_by_repository_and_branch(tmp_path):
+    # GitHub lists no pull request on a fork's runs: its repository and
+    # branch select them, as before (WHICH RUNS: a fork's branch open as two
+    # pull requests at once is the case that remains).
+    status, out, summary, _ = check(tmp_path, [run(10, "tests", conclusion="failure", head=FORK_HEAD),
+                                               run(20, "site-build", head=("someone/lectures", "patch-2"))],
+                                    head=FORK_HEAD)
+    assert status == 1, out
+    assert "::error::tests: failure, https://github.com/QuantEcon/lectures/actions/runs/10" in out
+    assert "runs/20" not in summary
+
+
+@pytest.mark.parametrize("head", [PR_HEAD, FORK_HEAD])
+def test_a_run_listing_another_pull_request_and_not_this_one_is_never_read(tmp_path, head):
+    # Its pull requests say whose it is, even on a fork's head, where GitHub
+    # normally lists none.
+    own = [pr(PR)] if head == PR_HEAD else []
+    status, out, summary, _ = check(tmp_path, [run(10, "tests", head=head, prs=own),
+                                               run(20, "tests", conclusion="failure", head=head, prs=[pr(168, head=head)]),
+                                               run(21, "site-build", conclusion="failure", head=head, prs=[pr(169, head=head)])],
+                                    head=head, own_prs=own)
+    assert status == 0, out
+    assert "runs/10" in summary and "runs/20" not in summary and "site-build" not in summary
+
+
+def test_a_push_reads_its_runs_whatever_pull_requests_they_list(tmp_path):
+    # A pull request open from main is listed on main's runs; a push is no
+    # pull request's, so the newest run of each workflow is read, as before.
+    listed = [pr(170, base="release", head=PUSH_HEAD)]
+    status, out, summary, _ = check(tmp_path, [run(10, "site-build", conclusion="failure", head=PUSH_HEAD, prs=listed),
+                                               run(20, "site-build", head=PUSH_HEAD, prs=listed)],
+                                    event="push", own_prs=listed)
+    assert status == 0, out
+    assert "runs/20" in summary and "runs/10" not in summary
+
+
 def test_every_page_of_the_listing_is_read(tmp_path):
     status, out, _, _ = check(tmp_path, Pages([[run(30, "tests")], [run(10, "pool-check", conclusion="failure")]]))
     assert status == 1
@@ -410,6 +491,13 @@ def test_it_fails_when_this_run_is_not_among_the_runs_read(tmp_path, listing):
     assert "::error::This run is not among the runs read for QuantEcon/lectures, branch author-kit" in out
     assert "Passed" not in out and summary == ""
     assert len(reads(calls)) == 5
+
+
+def test_this_run_listing_this_pull_request_is_among_the_runs_read(tmp_path):
+    # GitHub lists this pull request on this run, as on each of its runs.
+    status, out, summary, _ = check(tmp_path, [run(10, "tests", prs=[pr(PR)])], own_prs=[pr(PR)])
+    assert status == 0, out
+    assert "runs/10" in summary
 
 
 def test_this_run_appearing_late_in_the_listing_is_waited_for(tmp_path):
