@@ -53,4 +53,4 @@ def test_only_the_jobs_that_mint_the_apps_token_declare_its_environment():
     expressions = sorted(name for name, job in jobs() if "${{" in str(environment(job) or ""))
     assert not expressions, f"jobs whose environment is an expression, which this test cannot read: {expressions}"
     declared = sorted(name for name, job in jobs() if environment(job) == ENVIRONMENT)
-    assert declared == ["drift-check.yml:refresh", "publish.yml:release"]
+    assert declared == ["drift-check.yml:refresh", "publish.yml:release", "relay.yml:deliver"]

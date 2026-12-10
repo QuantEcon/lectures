@@ -1,0 +1,525 @@
+name: relay
+
+# The relay's delivery (QuantEcon/project-monorepo#81): one pool commit's
+# state of a site, put into its series' repository as the series' own
+# lectures/ tree, by one pull request the quantecon-lectures App opens there
+# and merges by rebase. The commit that lands on the series' main is recorded
+# under the author of the monorepo commit, carries the trailer
+# `Relayed-from: QuantEcon/lectures@<sha> (QuantEcon/lectures#N)`, and is a
+# merged pull request, the one event the editions' translation sync acts on.
+# The design is QuantEcon/project-monorepo#81's (sections 3 and 4, and the
+# technical defaults A9 to A12, accepted on 6 December 2026).
+#
+# WHAT A RUN DOES, for the site, target and commit it is given:
+#   target   refuses a run off main, a commit that is not a full SHA, and a
+#            site and target that are not a pair in TARGETS, before anything
+#            else runs (no token is minted for a refused run).
+#   deliver  checks the commit is on main; clones the target at its main,
+#            M; runs `tools/relay deliver`, which transforms the pool at the
+#            commit (`--at`, so the tools are main's and the pool the
+#            commit's), lints the tree (a refusal writes nothing and fails
+#            the run), overlays it on the checkout (writing its files, and
+#            deleting only the files the last record, .relay/delivered.json,
+#            lists and the tree lacks) and writes the new record. It stages
+#            exactly the paths the tool names (`paths` in its plan), with
+#            `git add -f`, so a file the target's .gitignore matches is
+#            committed too, and refuses the delivery unless what is staged is
+#            those paths and nothing else in the checkout changed. A delivery
+#            that changes nothing ends there, green, with no token minted and
+#            no pull request (E5). Otherwise it mints the App's token for the
+#            target alone, commits as the monorepo commit's author (committer
+#            the App), pushes a branch and opens the pull request, with the
+#            neutralised title (closing keywords removed, `#N` written
+#            QuantEcon/lectures#N: A11) and no labels, and merges it by
+#            rebase only while the target's main is still M (A12): if main
+#            moved, it closes the pull request and fails, and a new dispatch
+#            makes the delivery again on the new main. After the merge call
+#            it reads the pull request again, with retries, and takes its
+#            merge commit only once GitHub says it is merged; it closes a
+#            pull request only when GitHub says it is not. Then
+#            `tools/relay diff --delivered M --strict` checks a fresh
+#            checkout from GitHub of the merged commit (or, for nothing
+#            delivered, of M), never the working tree the delivery wrote,
+#            against the relay of the pool at the commit, and fails the run
+#            on any difference. The run's summary gives each step's outcome.
+#
+# WHERE IT DELIVERS: TARGETS below, a fixed list of site=owner/name pairs
+# (A10). It starts with the test double alone, dp=QuantEcon/test-lecture-dp,
+# for the end-to-end test (#81's design, section 7, E1 to E11). A live series
+# joins the list only by a change to this file, once the owner has set its
+# repository up for deliveries (its ruleset and the App's bypass: A12, and
+# the design's B2 to B7).
+#
+# THE TRIGGER is a person, by dispatch, from main. The design runs every
+# step on the test double first, so the trigger on a merged pool pull request
+# is left out until those steps pass. When it comes it needs: the merge
+# commit as `commit`, the sites the pull request reaches (tools/affected-sites)
+# with a target each, the volume hold, the notices back to the pull request,
+# the dispatch watch, and redelivery from the trailer. Its shape:
+#
+#   pull_request:
+#     types: [closed]
+#     branches: [main]
+#
+# with the jobs run only for a merged pull request.
+#
+# THE TOKEN is minted from the App's two secrets, which are in the
+# lectures-app environment (admitting main alone; the deliver job declares
+# it), for the one target repository, with contents and pull-requests write
+# (A10), only once there is something to deliver, and after every step that
+# runs this repository's code but the check after the merge. It reaches git
+# through the step's environment, never a file or the command line. The
+# clone and the fetches of the target are anonymous (each target is public).
+#
+# PERMISSIONS: none at the top. The target job has none; the deliver job
+# reads this repository. Every input reaches a script through `env:`, never
+# written into its text.
+#
+# CONCURRENCY: one group per target, never cancelled, and every waiting run
+# kept in order (`queue: max`: up to 100 pending runs, first in, first out),
+# so deliveries to one repository are made one at a time, in the order they
+# were dispatched.
+
+run-name: relay ${{ inputs.site }} to ${{ inputs.target }} at ${{ inputs.commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      site:
+        description: 'The site delivered'
+        required: true
+        type: choice
+        options: [dp]
+      target:
+        description: 'The repository delivered to, as owner/name: the one TARGETS pairs with the site'
+        required: true
+        type: string
+      commit:
+        description: 'The QuantEcon/lectures commit delivered: a full SHA on main'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: relay-${{ inputs.target }}
+  cancel-in-progress: false
+  queue: max
+
+# bash, as `shell: bash` runs it, -eo pipefail.
+defaults:
+  run:
+    shell: bash
+
+env:
+  # site=owner/name: where each site may be delivered (A10).
+  TARGETS: dp=QuantEcon/test-lecture-dp
+
+jobs:
+  target:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      repository: ${{ steps.target.outputs.repository }}
+      owner: ${{ steps.target.outputs.owner }}
+      name: ${{ steps.target.outputs.name }}
+    steps:
+      - name: Refuse a run off main, a commit that is no full SHA, and a target TARGETS does not pair with the site
+        id: target
+        env:
+          SITE: ${{ inputs.site }}
+          TARGET: ${{ inputs.target }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::relay runs from main alone, and this run is on $GITHUB_REF"
+            exit 1
+          fi
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit must be a full 40-character SHA of QuantEcon/lectures"
+            exit 1
+          fi
+          if ! [[ "$TARGET" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::target must be a repository, as owner/name"
+            exit 1
+          fi
+          listed=""
+          for pair in $TARGETS; do
+            if [ "$pair" = "$SITE=$TARGET" ]; then listed=yes; fi
+          done
+          if [ -z "$listed" ]; then
+            echo "::error::$SITE=$TARGET is not in TARGETS ($TARGETS): nothing is delivered there"
+            exit 1
+          fi
+          echo "Delivering $SITE to $TARGET from QuantEcon/lectures@$COMMIT"
+          {
+            echo "repository=$TARGET"
+            echo "owner=${TARGET%%/*}"
+            echo "name=${TARGET#*/}"
+          } >> "$GITHUB_OUTPUT"
+
+  deliver:
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The App's secrets are in this environment, which admits main alone.
+    environment: lectures-app
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The whole history: the pool is read at the commit (`--at`).
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Refuse a commit that is not on main
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          if ! git cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
+            echo "::error::QuantEcon/lectures has no commit $COMMIT"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" HEAD; then
+            echo "::error::$COMMIT is not on main (at $GITHUB_SHA): only a merged pool state is delivered"
+            exit 1
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Clone the target at its main
+        id: clone
+        env:
+          REPOSITORY: ${{ needs.target.outputs.repository }}
+        run: |
+          git clone --quiet --depth 1 --branch main --no-tags "https://github.com/$REPOSITORY.git" target
+          made_on=$(git -C target rev-parse HEAD)
+          echo "The delivery is made on $REPOSITORY's main at $made_on"
+          echo "made_on=$made_on" >> "$GITHUB_OUTPUT"
+
+      - name: Transform, lint and overlay the site's tree
+        id: deliver
+        env:
+          SITE: ${{ inputs.site }}
+          COMMIT: ${{ inputs.commit }}
+          MADE_ON: ${{ steps.clone.outputs.made_on }}
+        run: |
+          set +e
+          uv run --script tools/relay deliver "$SITE" --into target --at "$COMMIT" --base-at "$MADE_ON" --plan plan.json
+          rc=$?
+          set -e
+          if [ "$rc" = 1 ]; then
+            echo "::error::the lint refused the delivery, so nothing is delivered: its refusals are above"
+            exit 1
+          elif [ "$rc" != 0 ]; then
+            echo "::error::tools/relay deliver stopped (exit $rc): its error is above"
+            exit 1
+          fi
+          # The delivery writes only under lectures/ and the record: before anything is staged, refuse any
+          # path it names elsewhere, or one that is not a plain relative path (no empty, `.` or `..` part).
+          plain='def plain: . == ".relay/delivered.json" or (type == "string" and (contains("\\") | not) and (contains("\n") | not) and (split("/") as $p | $p[0] == "lectures" and ($p | length) > 1 and all($p[1:][]; . != "" and . != "." and . != "..")));'
+          if ! jq -e "$plain"' .paths | type == "array" and all(.[]; plain)' plan.json > /dev/null; then
+            echo "::error::the delivery names a path outside lectures/ and .relay/delivered.json, or one that is not plain, so nothing is delivered:"
+            jq -r "$plain"' .paths[] | select(plain | not)' plan.json || true
+            exit 1
+          fi
+          # Stage exactly the paths the delivery names, read literally, and with -f: a file the target's
+          # .gitignore matches is still the series' file, and `git add` would otherwise leave it out.
+          jq -j '.paths[] | . + "\u0000"' plan.json > paths.nul
+          if [ -s paths.nul ]; then
+            git -C target --literal-pathspecs add -A -f --pathspec-from-file="$PWD/paths.nul" --pathspec-file-nul
+          fi
+          # Nothing else in the checkout may differ from what is staged: with the paths above, no change
+          # outside lectures/ and .relay/, and no file, ignored or not, that the delivery does not name.
+          left=$(git -C target status --porcelain --ignored --untracked-files=all | grep -v '^. ' || true)
+          if [ -n "$left" ]; then
+            echo "::error::the checkout holds changes the delivery does not commit (outside lectures/ and .relay/, or inside them and not among the paths it names), so nothing is delivered:"
+            echo "$left"
+            exit 1
+          fi
+          staged=$(git -C target diff --cached --name-only --no-renames -z | tr '\0' '\n' | LC_ALL=C sort)
+          named=$(jq -r '.paths[]' plan.json | LC_ALL=C sort)
+          if [ "$staged" != "$named" ]; then
+            echo "::error::what is staged is not what the delivery names, so nothing is delivered (a filter or line-ending rule in the target may have changed a file); named, then staged:"
+            diff <(echo "$named") <(echo "$staged") || true
+            exit 1
+          fi
+          # What is staged must be the bytes the delivery wrote: a .gitattributes rule (text, eol, ident,
+          # working-tree-encoding) or LFS would commit other bytes, which the check after the merge would find
+          # only once the delivery had merged.
+          while IFS= read -r -d '' path; do
+            [ -f "target/$path" ] || continue
+            if [ "$(git -C target rev-parse ":$path")" != "$(git -C target hash-object --no-filters -- "$path")" ]; then
+              echo "::error::$path would be committed with other bytes than the delivery wrote, most likely by a rule in the target's .gitattributes (text, eol, ident or working-tree-encoding) or by LFS, so nothing is delivered"
+              exit 1
+            fi
+          done < paths.nul
+          if [ -z "$staged" ]; then
+            echo "Nothing to deliver: the target's main already holds the tree, so no pull request is opened."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Staged $(echo "$staged" | wc -l | tr -d ' ') paths, the ones the delivery names."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint the App's token for the target
+        id: app
+        if: steps.deliver.outputs.changed == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.LECTURES_APP_ID }}
+          private-key: ${{ secrets.LECTURES_APP_PRIVATE_KEY }}
+          owner: ${{ needs.target.outputs.owner }}
+          repositories: ${{ needs.target.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Commit as the monorepo commit's author and open the pull request
+        id: pr
+        if: steps.deliver.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          REPOSITORY: ${{ needs.target.outputs.repository }}
+          SITE: ${{ inputs.site }}
+          COMMIT: ${{ inputs.commit }}
+          MADE_ON: ${{ steps.clone.outputs.made_on }}
+          # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
+          # (and any gh starts), through the environment.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
+        run: |
+          bot_id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          # git pushes with the App's token through this step's environment, after the hooks setting.
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_1="http.https://github.com/.extraheader"
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $basic"
+          jq -j .message plan.json > message.txt
+          title=$(jq -r .title plan.json)
+          pr=$(jq -r '.pr // empty' plan.json)
+          written=$(jq '.written | length' plan.json)
+          deleted=$(jq '.deleted | length' plan.json)
+          branch="relay/$SITE-${COMMIT:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git -C target switch -q -c "$branch"
+          GIT_AUTHOR_NAME="$(jq -r .author.name plan.json)" \
+          GIT_AUTHOR_EMAIL="$(jq -r .author.email plan.json)" \
+          GIT_AUTHOR_DATE="$(jq -r .author.date plan.json)" \
+          GIT_COMMITTER_NAME="${APP_SLUG}[bot]" \
+          GIT_COMMITTER_EMAIL="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com" \
+            git -C target commit -q --cleanup=verbatim -F "$PWD/message.txt"
+          head=$(git -C target rev-parse HEAD)
+          # Recorded before the push, so a run stopped during it still deletes the branch.
+          {
+            echo "head=$head"
+            echo "branch=$branch"
+          } >> "$GITHUB_OUTPUT"
+          git -C target push -q origin "$branch"
+          {
+            echo "The relay's delivery of the site \`$SITE\` from QuantEcon/lectures@$COMMIT${pr:+ (QuantEcon/lectures#$pr)}: the series' \`lectures/\` tree as the pool holds it at that commit, overlaid on \`main\` at $MADE_ON. $written files written and $deleted deleted (only files the last record, \`.relay/delivered.json\`, lists), in one commit recorded under the monorepo commit's author."
+            echo
+            echo "Made by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, which merges it by rebase while \`main\` is still $MADE_ON."
+          } > pr-body.md
+          url=$(gh pr create -R "$REPOSITORY" --base main --head "$branch" --title "$title" --body-file pr-body.md)
+          echo "Opened $url"
+          {
+            echo "url=$url"
+            echo "number=${url##*/}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Merge by rebase while the target's main is still the commit the delivery was made on
+        id: merge
+        if: steps.deliver.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPOSITORY: ${{ needs.target.outputs.repository }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          MADE_ON: ${{ steps.clone.outputs.made_on }}
+          # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
+          # (and any gh starts), through the environment.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
+        run: |
+          state=""
+          for _ in $(seq 1 24); do
+            state=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json mergeable --jq .mergeable)
+            [ -n "$state" ] && [ "$state" != UNKNOWN ] && break
+            sleep 5
+          done
+          if [ "$state" != MERGEABLE ]; then
+            echo "::error::$REPOSITORY#$NUMBER is not mergeable ($state), so it is not merged"
+            exit 1
+          fi
+          main=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [ "$main" != "$MADE_ON" ]; then
+            echo "::error::$REPOSITORY's main moved from $MADE_ON to $main after the delivery was made, so it is not merged (A12): dispatch the delivery again, and it is made on the new main"
+            exit 1
+          fi
+          set +e
+          gh pr merge "$NUMBER" -R "$REPOSITORY" --rebase --match-head-commit "$HEAD_SHA"
+          rc=$?
+          set -e
+          # Read the pull request again, whatever the merge call said: it may have merged and then failed, and
+          # a read can fail, or come before GitHub records the merge commit (gh gives an empty line for none).
+          merged=""
+          for _ in $(seq 1 12); do
+            view=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json state,mergeCommit || true)
+            merged=$(jq -r 'select(.state == "MERGED") | .mergeCommit.oid // empty' <<< "$view" 2> /dev/null || true)
+            [ -n "$merged" ] && break
+            sleep 5
+          done
+          if [ -z "$merged" ]; then
+            echo "::error::$REPOSITORY#$NUMBER is not read as merged, with its merge commit (gh pr merge exited $rc)"
+            exit 1
+          fi
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+          echo "Merged as $merged"
+          [ "$rc" = 0 ] || echo "::warning::gh pr merge exited $rc, and GitHub reads $REPOSITORY#$NUMBER merged"
+          gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH" > /dev/null || echo "::warning::could not delete $BRANCH in $REPOSITORY"
+          parents=$(gh api "repos/$REPOSITORY/commits/$merged" --jq '[.parents[].sha] | join(" ")')
+          if [ "$parents" != "$MADE_ON" ]; then
+            echo "::error::$merged's parents are $parents, not $MADE_ON: a commit reached main between the check and the merge, so the delivery was merged onto it (A12)"
+            exit 1
+          fi
+
+      - name: Close the pull request it did not merge, and delete its branch
+        id: close
+        if: always() && steps.pr.outputs.branch != '' && steps.merge.outputs.merged == ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPOSITORY: ${{ needs.target.outputs.repository }}
+          NUMBER: ${{ steps.pr.outputs.number }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
+          # (and any gh starts), through the environment.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
+        run: |
+          # Only a pull request GitHub reads as open is closed, and only what a read says is reported.
+          state=""
+          if [ -n "$NUMBER" ]; then
+            for _ in 1 2 3; do
+              state=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json state | jq -r '.state // empty' || true)
+              [ -n "$state" ] && break
+              sleep 5
+            done
+          fi
+          if [ -z "$NUMBER" ]; then
+            if gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH" > /dev/null; then
+              echo "outcome=deleted" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::no pull request was opened, and $BRANCH could not be deleted in $REPOSITORY: delete it by hand"
+              echo "outcome=left" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "$state" = MERGED ]; then
+            echo "::error::$REPOSITORY#$NUMBER is merged, though this run could not read its merge commit: it is left as it is, with its branch $BRANCH, and the delivery is not checked, so check it by hand (tools/relay diff --delivered) and delete the branch"
+            echo "outcome=merged" >> "$GITHUB_OUTPUT"
+          elif [ "$state" = CLOSED ]; then
+            echo "::warning::$REPOSITORY#$NUMBER was closed already, unmerged: its branch $BRANCH is left in $REPOSITORY, so delete it by hand"
+            echo "outcome=already-closed" >> "$GITHUB_OUTPUT"
+          elif [ "$state" = OPEN ]; then
+            if gh pr close "$NUMBER" -R "$REPOSITORY" --delete-branch \
+              --comment "Not merged: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID says why. A later dispatch makes the delivery again."; then
+              echo "outcome=closed" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::could not close $REPOSITORY#$NUMBER: close it by hand, unmerged, and delete its branch $BRANCH"
+              echo "outcome=open" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::error::the state of $REPOSITORY#$NUMBER could not be read: it is left as it is, with its branch $BRANCH, so check by hand whether it merged"
+            echo "outcome=unknown" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check the series against the relay of the pool at the commit
+        id: check
+        # Also after a merge step that failed once it had merged (A12's race).
+        if: "!cancelled() && (steps.deliver.outputs.changed == 'false' || steps.merge.outputs.merged != '')"
+        env:
+          SITE: ${{ inputs.site }}
+          COMMIT: ${{ inputs.commit }}
+          REPOSITORY: ${{ needs.target.outputs.repository }}
+          MADE_ON: ${{ steps.clone.outputs.made_on }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+        run: |
+          # A fresh checkout of what GitHub holds (the merged commit, or M when nothing was delivered), never
+          # the working tree the delivery wrote, which can hold a file the commit does not; M too, the base.
+          sha=${MERGED:-$MADE_ON}
+          rm -rf checked
+          git init -q checked
+          git -C checked fetch -q --depth 1 --no-tags "https://github.com/$REPOSITORY.git" "$MADE_ON"
+          if [ "$sha" != "$MADE_ON" ]; then
+            git -C checked fetch -q --depth 1 --no-tags "https://github.com/$REPOSITORY.git" "$sha"
+          fi
+          git -C checked checkout -q --detach "$sha"
+          uv run --script tools/relay diff "$SITE" --at "$COMMIT" --against checked --delivered "$MADE_ON" --strict --json post-check.json
+
+      - name: Write the summary
+        if: always()
+        env:
+          SITE: ${{ inputs.site }}
+          COMMIT: ${{ inputs.commit }}
+          REPOSITORY: ${{ needs.target.outputs.repository }}
+          MADE_ON: ${{ steps.clone.outputs.made_on }}
+          DELIVER: ${{ steps.deliver.outcome }}
+          CHANGED: ${{ steps.deliver.outputs.changed }}
+          URL: ${{ steps.pr.outputs.url }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+          MERGE: ${{ steps.merge.outcome }}
+          CLOSE: ${{ steps.close.outputs.outcome }}
+          CHECK: ${{ steps.check.outcome }}
+        run: |
+          {
+            echo "### Relay: \`$SITE\` to $REPOSITORY"
+            echo
+            echo "- Pool commit: QuantEcon/lectures@$COMMIT"
+            echo "- Made on: ${MADE_ON:-not reached}"
+            if [ -f plan.json ]; then
+              echo "- Title: $(jq -r .title plan.json)"
+              echo "- Author: $(jq -r '.author.name + " <" + .author.email + ">"' plan.json)"
+              lint=$(jq '.lint | length' plan.json)
+              if [ "$lint" -gt 0 ]; then
+                echo "- Refused by the lint ($lint):"
+                jq -r '.lint[] | "  - [\(.rule)] \(.path): \(.detail)"' plan.json
+              else
+                echo "- Files: $(jq '.written | length' plan.json) written, $(jq '.deleted | length' plan.json) deleted, $(jq .unchanged plan.json) unchanged"
+                jq -r '.deleted[] | "  - deleted \(.)"' plan.json
+              fi
+            else
+              echo "- The delivery: $DELIVER"
+            fi
+            if [ "$CHANGED" = false ]; then
+              echo "- Nothing to deliver: no pull request"
+            fi
+            [ -z "$URL" ] || echo "- Pull request: $URL"
+            if [ -n "$MERGED" ]; then
+              echo "- Merged by rebase as $MERGED"
+            else
+              case "$CLOSE" in
+                merged) echo "- Merged, but its merge commit could not be read: not checked, so check it by hand; its branch $BRANCH is left in $REPOSITORY" ;;
+                closed) echo "- Not merged ($MERGE), and closed, with its branch" ;;
+                already-closed) echo "- Not merged: it was closed already, and its branch $BRANCH is left in $REPOSITORY" ;;
+                open) echo "- Not merged ($MERGE), and not closed: close it by hand, and delete its branch $BRANCH" ;;
+                unknown) echo "- Its state could not be read: check by hand whether it merged; its branch $BRANCH is left in $REPOSITORY" ;;
+                deleted) echo "- No pull request was opened, and its branch $BRANCH was deleted" ;;
+                left) echo "- No pull request was opened, and its branch $BRANCH is left in $REPOSITORY: delete it by hand" ;;
+                *) [ -z "$URL$BRANCH" ] || echo "- Not merged ($MERGE), and the cleanup did not run: check ${URL:-$BRANCH} by hand" ;;
+              esac
+            fi
+            if [ -f post-check.json ]; then
+              echo "- The check after the delivery ($CHECK): $(jq '.equal' post-check.json) of $(jq '.files' post-check.json) files equal, $(jq '.unexplained + .explained' post-check.json) differences"
+            elif [ -n "$CHECK" ] && [ "$CHECK" != skipped ]; then
+              echo "- The check after the delivery: $CHECK"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"

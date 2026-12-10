@@ -7,10 +7,11 @@
 
 The relay (QuantEcon/project-monorepo#81) keeps a series repository's
 ``lectures/`` folder current after the series cuts over, for the editions'
-translation sync and as a backup. This tool is its transform and the check
-run before each cutover; delivering the tree (the App's pull request, its
-lint, the queue and the notices) comes later. It reads the pool and never
-writes to it, to ``sync/`` or to the mirror.
+translation sync and as a backup. This tool is its transform, the check run
+before each cutover and after each delivery, and the delivery's overlay and
+lint; ``.github/workflows/relay.yml`` makes the commit, the App's pull
+request and its merge. It reads the pool and never writes to it, to
+``sync/`` or to the mirror.
 
 ``tools/relay transform SITE --out DIR`` writes ``DIR/lectures/``, what
 the series' repository would hold for the site's state in the pool:
@@ -113,10 +114,33 @@ Every difference is classified:
   ``unused`` for a file no delivered page names, ``used`` for one a
   delivered page names but the tree does not hold, which is unexplained).
 
+``tools/relay deliver SITE --into DIR --at COMMIT [--base-at REV] [--plan
+FILE]`` makes a delivery in DIR, a checkout of the series at the commit
+the delivery is made on (its ``main``, M), which is also the base. It
+transforms the pool at COMMIT, then lints the tree (``lint``, below: a
+refusal writes nothing and exits 1), then overlays it (A5, A9): it writes
+each file of the tree whose bytes differ under ``lectures/``, deletes only
+the files that ``.relay/delivered.json``, the record the last delivery
+wrote, lists and the new tree lacks, and writes the new record, which lists
+every file of the tree. Every other file of the series is left as it is,
+and a path that leaves DIR, or is a link or reached through one, stops the
+run before anything is written. A delivery that changes nothing writes
+nothing. ``--plan`` gets, as JSON, what it wrote and deleted, whether
+anything changed, the paths the commit holds (``paths``: those written and
+deleted, and the record when it changed), the lint's refusals, and the
+commit to make: its title, the monorepo commit's subject neutralised (A11:
+closing keywords removed, with a colon after them too, or ending a
+hyphenated word before a reference, and each bare ``#N`` written
+``QuantEcon/lectures#N``); its message, the title, a blank line and the
+trailer ``Relayed-from: QuantEcon/lectures@<sha> (QuantEcon/lectures#N)``;
+and its author, the monorepo commit's, with its date. It makes no commit:
+the workflow does, and opens the pull request.
+
 Usage
 -----
     tools/relay transform SITE --out DIR [--at COMMIT] [--base DIR [--base-at REV]]
     tools/relay diff SITE [--at COMMIT] [--base DIR [--base-at REV]] [--against DIR [--at COMMIT --delivered REV]] [--strict] [--json FILE]
+    tools/relay deliver SITE --into DIR --at COMMIT [--base-at REV] [--plan FILE]
 
 ``--at COMMIT`` reads the pool, the sites and the ledger at a commit of
 this repository instead of the working tree. ``--base-at REV`` reads the
@@ -128,9 +152,11 @@ not: the gate at a series' freeze, where the first delivery must change
 nothing. The series' files a delivery leaves alone are no difference.
 
 Exit status: 0 done (``diff``: nothing unexplained, or with ``--strict``
-no difference), 1 ``diff`` found an unexplained difference (with
-``--strict``, any difference), 2 an error, a crash included (a missing or lagging mirror, a site
-that is no series, rewrites that do not invert, an output folder in use).
+no difference; ``deliver``: delivered, or nothing to deliver), 1 ``diff``
+found an unexplained difference (with ``--strict``, any difference), or the
+lint refused a delivery, 2 an error, a crash included (a missing or lagging mirror, a site
+that is no series, rewrites that do not invert, an output folder in use, a
+record that is not this site's, a link in the way of a delivery).
 It never commits anything.
 """
 
@@ -867,6 +893,279 @@ def head() -> str:
 
 
 # --------------------------------------------------------------------------- #
+# The delivery                                                                #
+# --------------------------------------------------------------------------- #
+# The record of what the last delivery wrote, at the series' root (A9).
+RECORD = ".relay/delivered.json"
+POOL_REPO = "QuantEcon/lectures"
+# GitHub's closing keywords, each a word of its own (not "closed-form", "prefix" or "fixture"; after a slash too,
+# since GitHub may read "tools/fix: #10" as one), with a colon after it if it has one: GitHub reads "Fixes: #10" as
+# closing #10, and a noun ("the fix: #10") too.
+CLOSING_RE = re.compile(r"(?<![\w-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![\w-])(?:\s*:)?", re.I)
+# A keyword that ends a hyphenated word ("hot-fix #12"), before a reference: whether GitHub reads it is unknown, so
+# it goes, with its hyphen. One the word goes on from ("fix-up", "closed-form"), or with no reference after it, stays.
+HYPHEN_CLOSING_RE = re.compile(r"(?<=\w)-(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![\w-])(?:\s*:)?"
+                               r"(?=\s*(?:(?:[\w.-]+/[\w.-]+)?#\d|https?://))", re.I)
+# A bare #N: not already owner/repo#N, an anchor in a path, or an HTML entity.
+BARE_REF_RE = re.compile(r"(?<![\w/.&#-])#(\d+)\b")
+# The pull request a pool commit came from: a squash merge's "title (#N)", or a merge commit's subject.
+SQUASH_PR_RE = re.compile(r"\(#(\d+)\)\s*$")
+MERGE_PR_RE = re.compile(r"^Merge pull request #(\d+) ")
+# The kinds of reference a build need not find a file for (tools/pool-check's HEURISTIC_KINDS, and a published
+# address, which the page fetches when it runs): a markdown link, a quoted string in code.
+PATTERN_KINDS = ("link", "code-str", "url")
+LINT_RULES = ("missing", "prefix", "contents", "shared", "cite")
+
+
+def neutralise(title: str) -> str:
+    """A delivered title (A11): every closing keyword removed, with the colon
+    after it, and each bare ``#N`` written ``QuantEcon/lectures#N``, so the
+    commit on the series' default branch, and the editions' sync pull request
+    that copies its title, close nothing and link the monorepo's pull
+    request. A title that began with a keyword begins with a capital."""
+    text = re.sub(r"\s+", " ", title).strip()
+    began = CLOSING_RE.match(text) is not None
+    text = CLOSING_RE.sub("", HYPHEN_CLOSING_RE.sub("", text))
+    text = BARE_REF_RE.sub(lambda m: f"{POOL_REPO}#{m.group(1)}", text)
+    text = re.sub(r"\(\s+", "(", re.sub(r"\s+\)", ")", text))
+    text = re.sub(r"\s+", " ", text).strip()
+    if began and text[:1].islower():
+        text = text[0].upper() + text[1:]
+    return text
+
+
+def pull_request_of(subject: str):
+    """The monorepo pull request a commit's subject names, or None."""
+    m = SQUASH_PR_RE.search(subject) or MERGE_PR_RE.match(subject)
+    return int(m.group(1)) if m else None
+
+
+def trailer(sha: str, pr) -> str:
+    """The marker each delivered commit carries (A11's form): the pool commit,
+    and its pull request in full."""
+    return f"Relayed-from: {POOL_REPO}@{sha}" + (f" ({POOL_REPO}#{pr})" if pr else "")
+
+
+def commit_message(subject: str, sha: str) -> dict:
+    """``{title, pr, message}`` for the delivery of pool commit ``sha``, whose
+    subject is ``subject``: the title neutralised (a title left empty is the
+    trailer's commit), then a blank line and the trailer. Nothing else of the
+    monorepo commit's message is carried, since all of it reaches the series'
+    default branch."""
+    pr = pull_request_of(subject)
+    title = neutralise(subject) or f"Relay of {POOL_REPO}@{sha[:7]}"
+    return {"title": title, "pr": pr, "message": f"{title}\n\n{trailer(sha, pr)}\n"}
+
+
+def pool_commit(commit: str, repo: Path = ROOT) -> dict:
+    """``{sha, author: {name, email, date}, subject}`` of a commit of this
+    repository: the author the delivery is recorded under, as git holds it
+    (no mailmap), with its date."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%H%x00%an%x00%ae%x00%aI%x00%s",
+                              f"{commit}^{{commit}}", "--"], check=True, capture_output=True, text=True).stdout
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise RelayError(f"cannot read the pool commit {commit}: {(getattr(exc, 'stderr', '') or '').strip()!r}") from None
+    sha_, name, email, date, subject = out.rstrip("\n").split("\x00", 4)
+    return {"sha": sha_, "author": {"name": name, "email": email, "date": date}, "subject": subject}
+
+
+def pages(tree: Tree):
+    """The delivered pages, ``{name: text}``: the lectures and the site's own
+    pages, at the top of ``lectures/``."""
+    return {rel: data.decode("utf-8") for rel, data in sorted(tree.files.items())
+            if rel.endswith(".md") and "/" not in rel}
+
+
+_POOL_CHECK = []
+
+
+def pool_check():
+    if not _POOL_CHECK:
+        _POOL_CHECK.append(load_tool("pool-check", "qe_relay_pool_check"))
+    return _POOL_CHECK[0]
+
+
+def lint(tree: Tree, series: Path = None):
+    """``[(rule, path, detail)]``, each a reason the delivery is refused
+    before anything is written (the pre-merge lint of #81; nothing else builds
+    the delivered text before an edition translates it):
+
+    * ``missing`` — a delivered page names a file the delivery does not
+      carry: a reference a build must resolve (an include, a figure, an
+      image, a ``:load:``, a download, a raw HTML link), or one found by
+      pattern alone (a markdown link, a quoted string in code, a published
+      address) that names a file the series holds (``series``, its
+      ``lectures/``), which the check after the delivery would read as
+      ``used``;
+    * ``prefix`` — a ``{doc}`` or ``{ref}`` link names a site by a prefix
+      the delivered ``_config.yml`` does not map in ``intersphinx_mapping``
+      (a ``{ref}`` target that a delivered page defines as a label, colon and
+      all, is a label, not a prefix);
+    * ``contents`` — the delivered ``_toc.yml`` lists a page the delivery
+      does not carry;
+    * ``shared`` — a delivered file, or a file a delivered page names, under
+      ``_static/_shared/``: a file written in the pool's layout stays at its
+      pool path (A4), and a shared one waits for a rule;
+    * ``cite`` — a cited key in neither bibliography, which fails the
+      editions' sync, and the check after the delivery."""
+    check = pool_check()
+    out = []
+    texts = pages(tree)
+    config = yaml.safe_load(tree.files.get("_config.yml", b"")) or {}
+    mapping = ((config.get("sphinx") or {}).get("config") or {}).get("intersphinx_mapping") or {}
+    mapped = set(mapping) if isinstance(mapping, dict) else set()
+    labels = set()
+    proses = {}
+    for rel, text in texts.items():
+        proses[rel] = check.prose(text)
+        labels |= check.defined_labels(text, proses[rel])
+    for rel, text in texts.items():
+        for kind, written in PROMOTE.extract_refs(text):
+            if kind == "link" and written.split("#", 1)[0].endswith(".md"):
+                continue
+            try:
+                src = series_path(written, kind)
+            except RelayError:
+                if kind in PATTERN_KINDS:
+                    continue
+                out.append(("missing", rel, f"its {kind} {written!r} leaves the lectures folder"))
+                continue
+            if src is None:
+                continue
+            if src.startswith("_static/_shared/"):
+                out.append(("shared", rel, f"its {kind} {written!r} names lectures/{src}, in the pool's shared "
+                            "folder (A4)"))
+            if src in tree.files:
+                continue
+            held = series is not None and (series / src).is_file()
+            if kind in PATTERN_KINDS and not held:
+                continue
+            out.append(("missing", rel, f"its {kind} {written!r} names lectures/{src}, which the delivery does not "
+                        "carry" + (" (the series holds a copy, which it would leave as it is)" if held else "")))
+        for role, pattern in (("doc", check.DOC_RE), ("ref", check.REF_RE)):
+            for m in pattern.finditer(proses[rel]):
+                titled = check.DOC_TITLED_RE.match(m.group(2))
+                target = (titled.group(1) if titled else m.group(2)).strip()
+                prefix, sep, _ = target.partition(":")
+                if not sep or not re.fullmatch(r"[\w.-]+", prefix) or prefix in mapped:
+                    continue
+                if role == "ref" and target.lower() in labels:
+                    continue
+                out.append(("prefix", rel, f"{{{role}}}`{target}` names `{prefix}`, which the delivered _config.yml "
+                            f"does not map ({', '.join(sorted(mapped)) or 'it maps none'})"))
+    toc = yaml.safe_load(tree.files.get("_toc.yml", b"")) or {}
+    for slug in toc_files(toc):
+        if f"{slug}.md" not in tree.files:
+            out.append(("contents", "_toc.yml", f"lists {slug}, and the delivery carries no {slug}.md"))
+    for rel in sorted(tree.files):
+        if rel.startswith("_static/_shared/"):
+            out.append(("shared", rel, f"delivered at the pool's path, from {tree.origin.get(rel)} (A4)"))
+    for key in tree.unresolved:
+        out.append(("cite", tree.bib_path, f"{key} is cited and in neither bibliography"))
+    return sorted(set(out), key=lambda p: (LINT_RULES.index(p[0]), p[1], p[2]))
+
+
+def link_below(top: Path, rel: str):
+    """The first link on the way from ``top`` to ``top/rel`` (``rel`` itself
+    included), relative to ``top``, or None."""
+    at = top
+    for part in rel.split("/"):
+        at = at / part
+        if at.is_symlink():
+            return at.relative_to(top).as_posix()
+    return None
+
+
+def plain_target(into: Path, rel: str, what: str):
+    """Refuse a path the delivery would write or delete that is not plain:
+    one that leaves the checkout, or is a link or reached through one."""
+    plain_rel(rel, what)
+    link = link_below(into, rel)
+    if link is not None:
+        raise RelayError(f"{what}: {rel} is a link, or is reached through one ({link}): the relay never writes "
+                         "through a link")
+
+
+def read_record(into: Path, key: str):
+    """The files the last delivery to ``into`` wrote, as its record lists them
+    (relative to the series' root, each under ``lectures/``); empty when there
+    is no record yet. A record that is not the relay's for this site stops
+    the run."""
+    path = into / RECORD
+    if not path.exists() and not path.is_symlink():
+        return set()
+    plain_target(into, RECORD, "the record")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise RelayError(f"{RECORD} is not JSON: {exc}") from None
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        raise RelayError(f"{RECORD} holds no list of files")
+    if data.get("site") != key:
+        raise RelayError(f"{RECORD} records deliveries of {data.get('site')!r}, not {key}: this checkout is not "
+                         f"{key}'s series")
+    for rel in files:
+        if not rel.startswith("lectures/") or rel == "lectures/":
+            raise RelayError(f"{RECORD} lists {rel!r}, which is not under lectures/")
+        plain_rel(rel, RECORD)
+    return set(files)
+
+
+def record_text(tree: Tree, files) -> str:
+    return json.dumps({
+        "about": (f"The files the relay from {POOL_REPO} wrote in its last delivery here "
+                  "(QuantEcon/project-monorepo#81): the next deletes only those of them its tree no longer holds."),
+        "site": tree.key,
+        "files": sorted(files),
+    }, indent=2) + "\n"
+
+
+def overlay(tree: Tree, into: Path) -> dict:
+    """Overlay the tree on the series' checkout ``into`` (A5, A9): write each
+    of its files under ``lectures/`` whose bytes differ, delete each file the
+    last record lists and the tree no longer holds, and write the new record.
+    Every other file of the series is left as it is. Every path is checked
+    before anything is written. Returns ``{written, deleted, record,
+    unchanged}``."""
+    if not (into / "lectures").is_dir() or (into / "lectures").is_symlink():
+        raise RelayError(f"{into} has no lectures/ folder of its own: it is not a checkout of a series")
+    old = read_record(into, tree.key)
+    new = {f"lectures/{rel}" for rel in tree.files}
+    gone = sorted(old - new)
+    for rel in sorted(new) + gone + [RECORD]:
+        plain_target(into, rel, "the delivery")
+    for rel in sorted(new):
+        if (into / rel).is_dir():
+            raise RelayError(f"the delivery: {rel} is a folder in the series, and the tree holds a file there")
+    for rel in gone:
+        if (into / rel).exists() and not (into / rel).is_file():
+            raise RelayError(f"the delivery: {RECORD} lists {rel}, which is no file in the series")
+    written = []
+    for rel in sorted(new):
+        data = tree.files[rel[len("lectures/"):]]
+        path = into / rel
+        if path.is_file() and path.read_bytes() == data:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        written.append(rel)
+    deleted = []
+    for rel in gone:
+        if (into / rel).is_file():
+            (into / rel).unlink()
+            deleted.append(rel)
+    text = record_text(tree, new)
+    record = into / RECORD
+    changed = not (record.is_file() and record.read_text(encoding="utf-8") == text)
+    if changed:
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(text, encoding="utf-8")
+    return {"written": written, "deleted": deleted, "record": changed, "unchanged": len(new) - len(written)}
+
+
+# --------------------------------------------------------------------------- #
 # Command line                                                                #
 # --------------------------------------------------------------------------- #
 def build_parser():
@@ -892,7 +1191,60 @@ def build_parser():
                        "(its root; default mirror/<site>/)")
         q.add_argument("--base-at", metavar="REV", help="read the base from --base's git history at REV (after a "
                        "cutover, the series' commit the delivery was made from), not its working tree")
+    v = sub.add_parser("deliver", help="overlay the tree on a checkout of the series, ready for the relay's commit")
+    v.add_argument("site")
+    v.add_argument("--into", required=True, type=Path, help="a checkout of the series (its root), at the commit "
+                   "the delivery is made on; it is the base, and the tree is written into its working tree")
+    v.add_argument("--at", required=True, help="the pool commit delivered, a commit of this repository")
+    v.add_argument("--base-at", metavar="REV", help="read the base from --into's history at REV, the commit the "
+                   "delivery is made on, not its working tree")
+    v.add_argument("--plan", type=Path, help="write what was done, and the commit to make, as JSON")
     return p
+
+
+def deliver(args, tmp: Path) -> int:
+    """``tools/relay deliver``: transform, lint, overlay, and the commit's
+    title, message and author, in ``--plan``. It writes only under
+    ``--into``'s ``lectures/`` and the record; the workflow commits."""
+    root = tmp / "pool"
+    root.mkdir()
+    sha_ = at_commit(args.at, root)
+    meta = pool_commit(sha_)
+    base, base_commit = args.into, None
+    if args.base_at is not None:
+        base = tmp / "base"
+        base.mkdir()
+        base_commit = at_commit(args.base_at, base, repo=args.into, paths=("lectures",), what=f"{args.into}")
+    tree = transform(args.site, root, base)
+    problems = lint(tree, args.into / "lectures")
+    message = commit_message(meta["subject"], sha_)
+    plan = {"site": args.site, "pool_commit": sha_, "made_on": base_commit, **message, "author": meta["author"],
+            "lint": [{"rule": r, "path": f"lectures/{p}", "detail": d} for r, p, d in problems],
+            "changed": False, "written": [], "deleted": [], "record": False, "unchanged": 0, "paths": []}
+    print(f"relay deliver {args.site}: the pool at {sha_[:7]} into {args.into}"
+          + (f", made on {base_commit[:7]}" if base_commit else ""))
+    if problems:
+        print("\nRefused by the lint (nothing written):")
+        for rule, rel, detail in problems:
+            print(f"  [{rule}] lectures/{rel}: {detail}")
+    else:
+        plan.update(overlay(tree, args.into))
+        plan["changed"] = bool(plan["written"] or plan["deleted"] or plan["record"])
+        # The exact set of paths the commit holds, which the workflow stages, ignored or not, and checks.
+        plan["paths"] = sorted(plan["written"] + plan["deleted"] + ([RECORD] if plan["record"] else []))
+        for heading, rows in (("Written", plan["written"]), ("Deleted (the last record lists them)", plan["deleted"])):
+            if rows:
+                print(f"\n{heading}:")
+                for rel in rows:
+                    print(f"  {rel}")
+        print(f"\nrelay deliver {args.site}: " + (
+            f"{len(plan['written'])} written, {len(plan['deleted'])} deleted, {plan['unchanged']} unchanged"
+            + ("; the record written" if plan["record"] else "") if plan["changed"]
+            else f"nothing to deliver: the series already holds the tree ({plan['unchanged']} files)"))
+        print(f"title: {plan['title']}\nauthor: {meta['author']['name']} <{meta['author']['email']}>")
+    if args.plan:
+        args.plan.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    return 1 if problems else 0
 
 
 def run(args) -> int:
@@ -901,6 +1253,9 @@ def run(args) -> int:
         if value is not None and not value.strip():
             raise RelayError(f"--{flag.replace('_', '-')} is empty: it needs a commit (a variable a workflow "
                              "passes may be unset)")
+    if args.command == "deliver":
+        with tempfile.TemporaryDirectory(prefix="relay-") as tmp:
+            return deliver(args, Path(tmp))
     with tempfile.TemporaryDirectory(prefix="relay-") as tmp:
         root, commit = ROOT, None
         if args.at is not None:
