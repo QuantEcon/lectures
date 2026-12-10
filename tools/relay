@@ -160,8 +160,10 @@ MARKER_SUFFIX_RE = re.compile(r"[ \t]+# site addition\b[^\r\n]*")
 # bib-merge's citation pattern.
 CITE_RE = re.compile(r"\{(?:foot)?cite(?::[a-z]+)?\}`([^`]+)`")
 # An entry's start in a .bib file (not @comment, @string or @preamble): as pybtex and bibtexparser read it, the
-# key may follow its brace on the next line, and the brace may be a parenthesis.
-BIB_ENTRY_RE = re.compile(r"^[ \t]*@([A-Za-z]+)\s*[{(]\s*([^,\s]+)\s*,", re.M)
+# key may follow its brace on the next line, and the brace may be a parenthesis. The key holds no brace,
+# parenthesis, ``@`` or ``=``, so a block that opens with no key (``@comment{``) never runs on into the entry
+# on its next line and takes that entry's key as its own.
+BIB_ENTRY_RE = re.compile(r"^[ \t]*@([A-Za-z]+)\s*[{(]\s*([^,\s{}()@=]+)\s*,", re.M)
 NOT_ENTRIES = {"comment", "string", "preamble"}
 DEFAULT_BIB = "_static/quant-econ.bib"
 CONSUMER = "consumer"

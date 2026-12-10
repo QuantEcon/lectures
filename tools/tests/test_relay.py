@@ -448,6 +448,18 @@ def test_an_entry_with_its_key_on_the_next_line_or_in_parentheses_is_read(make_r
     assert out["_static/quant-econ.bib"].decode("utf-8") == own + "\n" + gamma + "\n\n" + delta + "\n"
 
 
+def test_an_entry_after_a_keyless_block_on_the_line_before_is_still_read():
+    """The pattern may cross a line between the brace and the key, so a block
+    with no key on its own line (``@comment{``) must not run on into the next
+    line's entry and take that entry's key as its own: the entry would be read
+    as absent and appended again from the pool. pybtex and bibtexparser both
+    read ``hidden`` here."""
+    relay = load_relay()
+    text = "@comment{\n@article{hidden,\n  title={Hidden}\n}\n\n@book{seen,\n  title={Seen}\n}\n"
+    assert relay.bib_keys(text) == ["hidden", "seen"]
+    assert list(relay.bib_entries(text)) == ["hidden", "seen"]
+
+
 # --------------------------------------------------------------------------- #
 # Contents, configuration and the site's own pages                            #
 # --------------------------------------------------------------------------- #
