@@ -8,10 +8,12 @@ cell_timeout: 2400
 # its publish.yml runs two builds, the jupyter builder (notebooks) and HTML, since
 # QuantEcon/lecture-dp#87 (at afb26ea, read 2026-11-26): no PDF
 publishes: [html, notebooks]
-# html.baseurl in _config.yml; dp keeps this address after its cutover, a
-# custom address to be discussed (QuantEcon/lecture-dp#2; dp.quantecon.org is
-# the Dynamic Programming textbook's)
-url: https://quantecon.github.io/lecture-dp/
+# html.baseurl in _config.yml: dp's own address, the owner's decision of
+# 2026-12-04 (QuantEcon/lecture-dp#2), and QuantEcon/lecture-dp's GitHub Pages
+# custom domain since 8 December 2026, the day dp was first published from
+# here; its earlier address, https://quantecon.github.io/lecture-dp/, forwards
+# to it. dp.quantecon.org is the Dynamic Programming textbook's.
+url: https://dynamic-programming.quantecon.org/
 # the one environment every site builds in, from dp's cutover build
 # (QuantEcon/project-monorepo#85); its change was compared on its own first, with
 # no defect (QuantEcon/project-monorepo#26). The base list carries jax, so the
