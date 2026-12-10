@@ -104,6 +104,17 @@ too, so a site's folder stays true to the pool it is built from:
   may set ``true``: ``tools/stage-site --local-links``), and its ``url`` is
   ``html.baseurl``.
 
+The paths a cut-over series served a file at are checked for their shape,
+since a site's staging reads them and nothing else does:
+
+* ``old-paths``     — a file record's ``old_paths`` in ``sync/ledger.yml``
+  (``tools/promote --switch`` writes it: each path a series it cut over
+  served the file at, QuantEcon/project-monorepo#104) is a list of
+  ``{series, path}`` items, with ``differs: true`` for a different file
+  under the name and no other field, each item once: ``series`` is cut
+  over in ``sync/manifest.yml``, and ``path`` is relative to the series'
+  ``lectures/`` and stays in it.
+
 The environment the sites are to build in, ``_base/update/environment.yml``,
 is checked against the lectures, so a package a lecture installs is never
 left to the newest release a build happens to find:
@@ -465,6 +476,59 @@ def pool_owned(ledger_path: Path, lectures):
         if not isinstance(entry, dict) or entry.get("canonical") == "pool":
             owned.add(slug)
     return owned
+
+
+OLD_PATH_FIELDS = ("series", "path", "differs")
+
+
+def old_path_problem(item, series_keys, marks):
+    """Why an ``old_paths`` item is not of the shape promote writes, or None."""
+    if not isinstance(item, dict):
+        return "is not a mapping"
+    extra = sorted(str(k) for k in item if k not in OLD_PATH_FIELDS)
+    if extra:
+        return f"has a field promote never writes: {', '.join(extra)}"
+    series, path = item.get("series"), item.get("path")
+    if series not in series_keys:
+        return f"names {series!r}, not a series in sync/manifest.yml"
+    if series not in marks:
+        return f"names {series}, which is not cut over (only its switch writes the item)"
+    parts = path.split("/") if isinstance(path, str) else []
+    if not parts or "\\" in path or any(p in ("", ".", "..") for p in parts):
+        return f"has the path {path!r}: not relative to {series}'s lectures/, or leaving it"
+    if "differs" in item and item["differs"] is not True:
+        return f"has `differs: {item['differs']!r}`: only `true` is written"
+    return None
+
+
+def check_old_paths(ledger_path: Path, series_keys, marks):
+    """Each ``old_paths`` of a file record in the ledger not of the shape
+    promote writes, as ``(tag, message)``; none with no ledger to read."""
+    if not ledger_path.is_file():
+        return []
+    import yaml
+
+    try:
+        ledger = yaml.safe_load(ledger_path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise PoolCheckError(f"{ledger_path.name} could not be read: {exc}")
+    assets = ledger.get("assets") if isinstance(ledger, dict) else None
+    problems = []
+    for dest, meta in sorted(assets.items()) if isinstance(assets, dict) else []:
+        if not isinstance(meta, dict) or "old_paths" not in meta:
+            continue
+        where = f"sync/ledger.yml, lectures/{dest}"
+        items = meta["old_paths"]
+        if not isinstance(items, list) or not items:
+            problems.append(("old-paths", f"{where}: `old_paths` is not a list of {{series, path}} items"))
+            continue
+        for n, item in enumerate(items, 1):
+            why = old_path_problem(item, series_keys, marks)
+            if why is None and item in items[: n - 1]:
+                why = "repeats an earlier item"
+            if why:
+                problems.append(("old-paths", f"{where}: `old_paths` item {n} {why}"))
+    return problems
 
 
 def read_lecture(pool: Path, slug: str) -> str:
@@ -1271,6 +1335,7 @@ def main(argv=None):
             raise PoolCheckError(str(exc).removeprefix("error: "))
         held = holders_by_lecture(promote.LEDGER_PATH, marks, SITES_DIR)
         problems += check_doc_targets(POOL_DIR, lectures, promote.SITE_PAGES, series_keys, held, marks)
+        problems += check_old_paths(promote.LEDGER_PATH, series_keys, marks)
         sites, site_problems = check_sites(SITES_DIR, POOL_DIR, lectures, series_keys, consumers)
         problems += site_problems
         problems += check_ref_targets(SITES_DIR, POOL_DIR)

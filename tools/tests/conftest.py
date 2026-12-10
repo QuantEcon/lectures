@@ -127,10 +127,11 @@ class ScratchRepo:
         it becomes the pool's: ``canonical: pool`` with ``switched_at:
         {series, pin, date, digest, pool}`` (its copy at the pin, and the
         pool file then), its other series' rows kept as watched copies. The
-        series' rows and pins leave every record, and its toc watch goes. An
-        asset all of whose lectures are now the pool's becomes the pool's
-        (``switched_at`` naming its last canonical series), and one still
-        canonical in the series moves to its next current source."""
+        series' rows and pins leave every record (a file row leaving the path
+        it served the file at in the file's ``old_paths``), and its toc watch
+        goes. An asset all of whose lectures are now the pool's becomes the
+        pool's (``switched_at`` naming its last canonical series), and one
+        still canonical in the series moves to its next current source."""
         pin = self.pin(series)
         ledger = self.ledger()
         assets = ledger.pop("assets", {}) or {}
@@ -154,7 +155,12 @@ class ScratchRepo:
             entry["promoted_at"] = {s: p for s, p in (entry.get("promoted_at") or {}).items() if s != series}
         owned = {k for k, e in ledger.items() if e.get("canonical") == "pool"}
         for dest, meta in list(assets.items()):
+            gone = [i for i in meta.get("sources") or [] if i.get("series") == series]
             meta["sources"] = [i for i in meta.get("sources") or [] if i.get("series") != series]
+            for i in gone:  # the path each removed row served the file at
+                item = {"series": series, "path": i["path"], **({"differs": True} if i.get("differs") else {})}
+                if item not in meta.setdefault("old_paths", []):
+                    meta["old_paths"].append(item)
             if meta.get("canonical") == "pool":
                 continue
             users = {k for k, e in ledger.items() if dest in (e.get("assets") or [])}
@@ -166,6 +172,7 @@ class ScratchRepo:
                     "switched_at": {"series": last, "pin": self.pin(last), "date": date},
                     "digest": meta["digest"],
                     "sources": [i for i in meta["sources"] if i["series"] in watched],
+                    **({"old_paths": meta["old_paths"]} if meta.get("old_paths") else {}),
                 }
             elif meta.get("canonical") == series:
                 meta["canonical"] = next(i["series"] for i in meta["sources"] if "digest" not in i)
