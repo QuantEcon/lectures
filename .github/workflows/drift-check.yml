@@ -75,9 +75,16 @@ on:
 permissions:
   contents: read
 
+# The nightly run and a manual one share one group and are never cancelled,
+# so a refresh never races another. A pull request's run only reports (no
+# issues, no refresh), so each pull request has a group of its own, and a
+# newer push cancels the older run. In one shared group GitHub keeps at most
+# one run waiting and cancels the one before it, so pull requests pushed
+# together cancelled each other's drift-check (QuantEcon/lectures#155's and
+# #157's on 2026-12-09), which all-checks.yml would read as a failure.
 concurrency:
-  group: drift-check
-  cancel-in-progress: false
+  group: drift-check${{ github.event_name == 'pull_request' && format('-pr-{0}', github.event.pull_request.number) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Series every refresh leaves out (promote --exclude). None now: `jax`, the

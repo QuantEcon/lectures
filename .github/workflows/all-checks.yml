@@ -1,0 +1,225 @@
+name: all-checks
+
+# The one check that branch protection on main requires (the author kit,
+# QuantEcon/project-monorepo#83). Every other workflow a pull request runs
+# is path-filtered (pool-check, tests, site-build, drift-check with its
+# bibliography step), so a pull request that touches none of a workflow's
+# paths never gets its check, and a required path-filtered check would hold
+# that pull request back for ever. This workflow has no path filter: it runs
+# on every pull request and every push to main, waits for every other
+# workflow run GitHub started for the same commit and event, and passes only
+# when each of them passed. So it is the one check to require, and a check
+# that did not apply (its workflow never started) cannot block anything.
+#
+# It cannot `needs:` the other jobs, which are in other workflows, so it
+# polls them through the API: the newest run of each workflow that is this
+# pull request's, or this push's (WHICH RUNS, below: every run, when GitHub
+# cannot say which are this pull request's), except its own runs and runs
+# that are not workflow files (a Copilot review is `dynamic`). It
+# waits SETTLE_SECONDS first, though GitHub normally creates every run an
+# event starts at once, then every POLL_SECONDS until each run has
+# completed, and reads the list once more, so a run created late is still
+# counted. A run passes when its conclusion is success, skipped or neutral;
+# failure, cancelled, timed_out, action_required, startup_failure or stale
+# fails this check, which lists each in its summary. With no other run (a
+# pull request that touches only the README, say) it passes. The longest
+# run it waits for, a site build from an empty cache, is site.yml's
+# cell_timeout plus 150 minutes (tools/site-matrix), under this job's 360.
+#
+# WHICH RUNS: a run is this pull request's when GitHub started it for the
+# same event on the same head commit, pushed to the same branch of the
+# same repository: the pull request's head (github.event.pull_request.head)
+# for a pull_request, and this repository's main for a push. The API
+# selects the commit and the event; jq selects the repository and the
+# branch, from each run's head_repository.full_name and head_branch, so no
+# branch name goes into a URL. Another pull request's runs differ in one of
+# the four: a fork that pushes this commit and opens a pull request of its
+# own has its own repository, and another branch here is another branch,
+# though the commit is the same. What the four cannot tell apart is a
+# second pull request from this same branch into another base, so on a
+# pull request jq reads each run's pull_requests too. GitHub fills them
+# when the runs are read, not when they start, with every pull request
+# then open from the run's head (the API documents that they "do not
+# necessarily indicate pull requests that triggered the run"), and leaves
+# them empty for a fork's branch. A run that lists pull requests but not
+# this one (github.event.pull_request.number) is never read. A run that
+# lists another as well cannot be told from that one's: then every run is
+# read, not the newest of each workflow, so the other pull request's newer
+# pass cannot stand in for this one's failure, and a failure in either
+# holds both back. A fork's runs list none, so the case that remains is a
+# fork's branch open as two pull requests at once: the other one's newer
+# runs are read as this one's. A push is no pull request's, and reads its
+# runs whatever they list. Every page of the listing is read, and this
+# run, which is certainly this pull request's, must be among the runs
+# selected: if it is not, five reads in a row, the listing is cut short or
+# the selection is wrong, and the check fails rather than pass with nothing
+# to wait for.
+#
+# A RE-RUN: this check reads the other runs once, when they have all
+# completed. A failed run re-run after this check has finished leaves this
+# check red, so re-run this check too (Re-run jobs on its own run). A run
+# re-run while this check is still waiting is read at its newest attempt.
+#
+# AN API FAILURE: every read goes through `api`, which tries a failed
+# `gh api` again, up to API_TRIES tries in all, after RETRY_SECONDS and then
+# twice as long each time, since a server error (5xx), a secondary rate
+# limit or a network failure usually passes (GitHub asks for a minute's
+# wait after a secondary limit). When the primary rate limit is spent (the
+# token's requests for the hour, which every run in the repository shares),
+# it waits for the reset instead, if that comes inside this job's
+# TIMEOUT_MINUTES. A client error other than 403 or 429 (a bad path, say)
+# is not tried again. Whatever it gives up on fails this check: an API
+# error never passes it.
+#
+# SAFETY: no checkout, no secret, no code from the pull request. The token
+# reads the repository's workflow runs alone (actions: read), as it can on
+# a fork's pull request or Dependabot's. A pull request runs its own copy of
+# this file, as it does of every workflow, so a change to it is the code
+# owners' to review (CODEOWNERS: .github/).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  actions: read
+
+# One group per pull request, or per commit pushed to main. A newer push to
+# a pull request cancels the check of the older one, whose runs it no
+# longer needs; on main each commit keeps its own.
+concurrency:
+  group: all-checks-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  all-checks:
+    name: all-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Wait for every other workflow run on this commit, and pass only if each passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref || github.ref_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}  # empty on a push
+          SETTLE_SECONDS: '30'
+          POLL_SECONDS: '60'
+          RETRY_SECONDS: '60'
+          API_TRIES: '5'
+          TIMEOUT_MINUTES: '360'  # the job's timeout-minutes
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
+          # gh api, tried again on a failure that may pass (AN API FAILURE,
+          # above). Prints the body of the response that succeeded, and
+          # nothing of a failed one.
+          api() {
+            local out="$RUNNER_TEMP/all-checks-api.out" err="$RUNNER_TEMP/all-checks-api.err"
+            local try=1 delay remaining reset
+            until gh api "$@" > "$out" 2> "$err"; do
+              cat "$err" >&2
+              if grep -Eq 'HTTP 4[0-9]{2}' "$err" && ! grep -Eq 'HTTP (403|429)' "$err"; then
+                return 1
+              fi
+              if [ "$try" -ge "$API_TRIES" ]; then
+                return 1
+              fi
+              delay=$(( RETRY_SECONDS << (try - 1) ))
+              # The rate_limit endpoint does not count against the limit.
+              read -r remaining reset <<< "$(gh api rate_limit --jq '.resources.core | "\(.remaining) \(.reset)"' 2> /dev/null || true)"
+              if [ "${remaining:-}" = 0 ] && [ $(( reset + 5 - $(date +%s) )) -gt "$delay" ]; then
+                delay=$(( reset + 5 - $(date +%s) ))
+                echo "The API rate limit is spent until $reset." >&2
+              fi
+              if [ $(( $(date +%s) + delay )) -ge "$deadline" ]; then
+                echo "Trying again in ${delay}s would run past this job's limit." >&2
+                return 1
+              fi
+              echo "Trying again in ${delay}s (try $(( try + 1 )) of $API_TRIES)." >&2
+              sleep "$delay"
+              try=$(( try + 1 ))
+            done
+            cat "$out"
+          }
+          listing="$RUNNER_TEMP/all-checks-listing.json"
+          mine="$RUNNER_TEMP/all-checks-mine.json"
+          runs="$RUNNER_TEMP/all-checks-runs.json"
+          echo "Waiting for every other workflow run on $HEAD_SHA ($HEAD_REPO, branch $HEAD_BRANCH) for this $EVENT."
+          sleep "$SETTLE_SECONDS"
+          seen=""
+          missing=0
+          others=""
+          while :; do
+            api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&event=$EVENT&per_page=100" > "$listing" \
+              || { echo "::error::Could not read the workflow runs from the API."; exit 1; }
+            # This pull request's runs, or this push's (WHICH RUNS, above).
+            jq -n --arg repo "$HEAD_REPO" --arg branch "$HEAD_BRANCH" --arg pr "$PR_NUMBER" '[inputs.workflow_runs[]
+                | select(.head_repository.full_name == $repo and .head_branch == $branch)
+                | select($pr == "" or (.pull_requests // []) == []
+                    or any(.pull_requests[]; .number | tostring == $pr))]' "$listing" > "$mine"
+            own=$(jq --argjson id "$GITHUB_RUN_ID" 'map(select(.id == $id) | .workflow_id) | first // empty' "$mine")
+            if [ -z "$own" ]; then
+              missing=$(( missing + 1 ))
+              if [ "$missing" -ge 5 ]; then
+                echo "::error::This run is not among the runs read for $HEAD_REPO, branch $HEAD_BRANCH, so they are not all of them."
+                exit 1
+              fi
+              echo "This run is not among the runs read yet."
+              seen=""
+              sleep "$POLL_SECONDS"
+              continue
+            fi
+            missing=0
+            # Other pull requests these runs list: a run of theirs cannot be
+            # told from one of this pull request's, so every run is read.
+            others=$(jq -r --arg pr "$PR_NUMBER" '[.[] | select($pr != "") | (.pull_requests // [])[]
+                | .number | tostring | select(. != $pr)] | unique | map("#" + .) | join(", ")' "$mine")
+            if [ -n "$others" ]; then
+              echo "These runs list $others too, and GitHub does not say which pull request started each, so every run is read, not the newest of each workflow."
+            fi
+            jq --argjson own "$own" --arg others "$others" '[.[]
+                | select(.workflow_id != $own and (.path | startswith(".github/workflows/")))]
+                | if $others == "" then group_by(.workflow_id) | map(max_by(.id)) else . end
+                | map({id, name, status, conclusion, url: .html_url}) | sort_by(.name)' "$mine" > "$runs"
+            waiting=$(jq -r '[.[] | select(.status != "completed") | .name] | join(", ")' "$runs")
+            if [ -z "$waiting" ]; then
+              ids=$(jq -c '[.[].id]' "$runs")
+              # Two reads in a row that agree: every run has completed.
+              if [ "$ids" = "$seen" ]; then
+                break
+              fi
+              seen=$ids
+            else
+              seen=""
+              echo "Still running: $waiting"
+            fi
+            sleep "$POLL_SECONDS"
+          done
+          {
+            echo "### all-checks"
+            echo ""
+            if [ -n "$others" ]; then
+              echo "The runs on \`$HEAD_SHA\` list $others too, so every run is read, not the newest of each workflow."
+              echo ""
+            fi
+            if [ "$(jq 'length' "$runs")" -eq 0 ]; then
+              echo "No other workflow ran on \`$HEAD_SHA\` for this $EVENT, so there is nothing to fail."
+            else
+              echo "| Workflow | Result |"
+              echo "| --- | --- |"
+              jq -r '.[] | "| [\(.name)](\(.url)) | \(.conclusion) |"' "$runs"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          failed=$(jq -r '.[] | select(.conclusion | IN("success", "skipped", "neutral") | not)
+            | "\(.name): \(.conclusion), \(.url)"' "$runs")
+          if [ -n "$failed" ]; then
+            while IFS= read -r line; do
+              echo "::error::$line"
+            done <<< "$failed"
+            exit 1
+          fi
+          echo "Passed: $(jq -r 'if length == 0 then "no other workflow ran" else "every other workflow run passed (\([.[].name] | join(", ")))" end' "$runs") on $HEAD_SHA for this $EVENT."
