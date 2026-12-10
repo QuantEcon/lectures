@@ -84,7 +84,9 @@ def test_only_it_can_dispatch():
     assert with_actions_write == ["shadow-detect.yml:detect"]
     for path in sorted(WORKFLOWS.glob("*.y*ml")):
         text = path.read_text(encoding="utf-8")
-        assert "workflow run" not in text and "/dispatches" not in text, path.name
+        # The command, not the words: all-checks.yml speaks of "every other
+        # workflow run" in its comments and log lines.
+        assert not re.search(r"\bgh\s+workflow\s+run\b", text) and "/dispatches" not in text, path.name
         assert "write-all" not in text, path.name
         top = yaml.safe_load(text).get("permissions")
         assert not (isinstance(top, dict) and top.get("actions") == "write"), path.name
