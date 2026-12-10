@@ -925,6 +925,58 @@ def test_after_a_delivery_only_the_files_the_tree_holds_are_checked(make_repo):
                                ("unused", "lectures/_static/lecture_specific/unused.png")]
 
 
+@pytest.mark.parametrize("where", ["the file", "a folder on the way to it", "the lectures folder", "beside the tree"])
+def test_a_link_in_the_series_is_a_difference_whatever_its_bytes(make_repo, where):
+    """Copilot's 4813807254: a delivered file swapped for a link to the same
+    bytes, or reached through a linked folder, is not the file the delivery
+    wrote, and a link beside the tree is no file a delivery leaves alone. The
+    relay never delivers a link and refuses one wherever it reads, so in the
+    series it compares with each is a difference, ``link``, even under
+    --delivered and --strict."""
+    repo = consumer_repo(make_repo)
+    series, made_from = delivered_checkout(repo, "dp")
+    at = pool_head(repo)
+    lectures = series / "lectures"
+    kalman = lectures / "_static" / "lecture_specific" / "kalman"
+    fig = "lectures/_static/lecture_specific/kalman/k.png"
+    if where == "the file":
+        shutil.copyfile(kalman / "k.png", lectures / "_static" / "elsewhere.png")
+        (kalman / "k.png").unlink()
+        os.symlink("../../elsewhere.png", kalman / "k.png")
+        linked = [fig]
+    elif where == "a folder on the way to it":
+        shutil.copytree(kalman, lectures / "_static" / "elsewhere")
+        shutil.rmtree(kalman)
+        os.symlink("../elsewhere", kalman)
+        linked = [fig]
+    elif where == "the lectures folder":
+        shutil.copytree(lectures, series / "copy")
+        shutil.rmtree(lectures)
+        os.symlink("copy", lectures)
+        linked = None  # every file the tree holds
+    else:
+        os.symlink("lecture_specific/kalman", lectures / "_static" / "beside")
+        linked = ["lectures/_static/beside"]
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "-m", "a link where the delivery wrote files")
+    assert {"the file": kalman / "k.png", "a folder on the way to it": kalman, "the lectures folder": lectures,
+            "beside the tree": lectures / "_static" / "beside"}[where].is_symlink()
+
+    for strict in ([], ["--strict"]):
+        res, report = diff(repo, "dp", "--at", at, "--against", str(series), "--delivered", made_from, *strict)
+        assert res.returncode == 1, res.stdout
+        found = [d for d in classes(report) if d[0] not in ("unlisted", "unused")]
+        if linked is None:
+            assert {c for c, _ in found} == {"link"} and len(found) == report["files"] and report["equal"] == 0
+        else:
+            assert found == [("link", p) for p in linked]
+            assert report["equal"] == report["files"] - (0 if where == "beside the tree" else 1)
+        assert "a link" in res.stdout
+    if linked is not None:
+        res, report = diff(repo, "dp", "--against", str(series), "--base", str(series))
+        assert res.returncode == 1 and ("link", linked[0]) in classes(report), res.stdout
+
+
 # --------------------------------------------------------------------------- #
 # The input side (SF2)                                                        #
 # --------------------------------------------------------------------------- #

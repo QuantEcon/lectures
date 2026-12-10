@@ -71,7 +71,8 @@ in one is explained: each is ``bypassed``, a commit that did not come
 through the relay or a delivery that failed, whatever it would read as
 against the frozen series. It looks only at the files the tree holds: a
 page added beside them, or a file no delivered page names, is listed as
-left as it is, never a difference.
+left as it is, never a difference. A link is a difference wherever it is
+(``link``, below).
 
 ``tools/relay diff SITE`` runs the transform and compares the tree with the
 series' ``lectures/`` at its pin, ``mirror/<key>/`` (whose ``.pin`` must be
@@ -98,7 +99,10 @@ Every difference is classified:
   differs from the pool's although the pool was taken at the pin),
   ``added`` (a file the series does not have), ``asset``, ``toc``,
   ``config``, ``page``, ``bib-unresolved`` (a cited key in neither
-  bibliography), and after a delivery ``bypassed``;
+  bibliography), ``link`` (a link in the series' ``lectures/``, a file's or
+  a folder's, or a file the tree holds that is reached through one,
+  whatever bytes it gives: the relay never delivers a link, and refuses one
+  wherever it reads), and after a delivery ``bypassed``;
 * left as it is, which a delivery never touches: a series file the tree
   does not hold (``unlisted`` for a page its contents do not list,
   ``unused`` for a file no delivered page names, ``used`` for one a
@@ -133,6 +137,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -161,7 +166,7 @@ CONSUMER = "consumer"
 
 EXPLAINED = ("pool-lag", "copy-lag", "asset-stale", "lag", "link-form", "site-addition", "bib-append")
 UNEXPLAINED = ("spelling", "content", "added", "asset", "toc", "config", "page", "bib-unresolved", "used",
-               "bypassed")
+               "link", "bypassed")
 # A plain lecture name in a contents file: no folder, nothing that leaves one.
 SLUG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
@@ -617,6 +622,39 @@ def hunks(a: str, b: str):
     return out
 
 
+def link_at(theirs: Path, rel: str):
+    """The link ``theirs/rel`` is, or is reached through, relative to
+    ``theirs`` (``.`` for ``theirs`` itself), or None: a file's link or a
+    folder's, wherever it points and whether or not it resolves."""
+    if theirs.is_symlink():
+        return "."
+    at = theirs
+    for part in rel.split("/"):
+        at = at / part
+        if at.is_symlink():
+            return at.relative_to(theirs).as_posix()
+    return None
+
+
+def same(theirs: Path, rel: str, data: bytes) -> bool:
+    """``theirs/rel`` is a file of the series' own (no link, and reached
+    through none) holding ``data``."""
+    path = theirs / rel
+    return link_at(theirs, rel) is None and path.is_file() and path.read_bytes() == data
+
+
+def series_files(theirs: Path):
+    """Each file and each link in the series' ``lectures/``, a linked folder
+    not entered."""
+    out = []
+    for top, dirs, files in os.walk(theirs):
+        for name in dirs + files:
+            path = Path(top) / name
+            if path.is_symlink() or (name in files and path.is_file()):
+                out.append(path)
+    return sorted(out)
+
+
 def classify(tree: Tree, theirs: Path, root: Path, pin=None, delivered=False):
     """``[(class, path, detail)]`` for every difference between the tree and
     the series' ``lectures/`` at ``theirs``, and the series' files the tree
@@ -627,10 +665,18 @@ def classify(tree: Tree, theirs: Path, root: Path, pin=None, delivered=False):
     ledger = read_yaml(root / "sync" / "ledger.yml") or {}
     paths_norm, links_norm = normalisers(tree, root, ledger)
     assets = ledger.get("assets") or {}
-    out = []
+    out, links = [], set()
     for rel in sorted(tree.files):
         ours, kind = tree.files[rel], tree.kinds[rel]
         path = theirs / rel
+        link = link_at(theirs, rel)
+        if link is not None:
+            links.add(link)
+            out.append(("link", rel, ("a link where the tree holds a file, whatever bytes it gives: the relay never "
+                                      "delivers one") if link == rel else
+                        (f"reached through a link, lectures/{'' if link == '.' else link}, so the series holds no "
+                         "file of its own here, whatever bytes it gives")))
+            continue
         if path.is_file() and path.read_bytes() == ours:
             continue
         if kind == "lecture":
@@ -719,11 +765,13 @@ def classify(tree: Tree, theirs: Path, root: Path, pin=None, delivered=False):
                     src = None
                 if src:
                     produced_refs.add(src)
-    for path in sorted(p for p in theirs.rglob("*") if p.is_file()):
+    for path in series_files(theirs):
         rel = path.relative_to(theirs).as_posix()
-        if rel in tree.files or any(part.startswith(".") for part in rel.split("/")):
+        if rel in tree.files or rel in links or any(part.startswith(".") for part in rel.split("/")):
             continue
-        if rel.endswith(".md") and "/" not in rel:
+        if path.is_symlink():
+            out.append(("link", rel, "a link, which the relay never delivers, whatever it points to"))
+        elif rel.endswith(".md") and "/" not in rel:
             out.append(("unlisted", rel, "a page the contents do not list: left as it is"))
         elif rel in produced_refs:
             out.append(("used", rel, "a delivered page names it, and the tree does not hold it"))
@@ -879,7 +927,7 @@ def run(args) -> int:
                     print(f"  [{cls}] lectures/{rel}: {detail}")
         unexplained = sum(n for c, n in by.items() if c in UNEXPLAINED)
         explained = sum(n for c, n in by.items() if c in EXPLAINED)
-        equal = sum(1 for rel in tree.files if (theirs / rel).is_file() and (theirs / rel).read_bytes() == tree.files[rel])
+        equal = sum(1 for rel in tree.files if same(theirs, rel, tree.files[rel]))
         summary = (f"relay diff {args.site}: {len(tree.files)} files in the tree, {equal} equal to the series'; "
                    f"{unexplained} unexplained, {explained} explained"
                    + (f" ({', '.join(f'{c} {by[c]}' for c in EXPLAINED if by[c])})" if explained else "")
