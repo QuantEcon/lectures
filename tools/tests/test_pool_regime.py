@@ -9,6 +9,7 @@ and no check compares it with a series. The records here are made by
 series that owns lectures (``test_switch_source.py`` holds the two equal).
 """
 
+import hashlib
 import shutil
 
 import yaml
@@ -152,24 +153,50 @@ def test_toc_meets_a_switched_name(make_repo):
     assert res.returncode == 0, res.stderr
     assert "[mccall] SKIP: canonical in the pool (switched from intermediate on 2026-12-10); jax's copy is recorded as a watched copy" in res.stdout
 
-    # A copy no record names that is the same lecture (the text the pool
-    # was made from, though the pool has moved on) is skipped; the pool is
-    # never overwritten.
+    # A different lecture under the name, no record naming it, is the
+    # same-name collision (C1-12); nothing is written.
     append(repo, "lake", "A fix made in the pool.")
-    repo.lecture("jax", "lake", lecture_text("Lake"))
-    repo.toc("jax", ["mccall", "lake", "kesten"])
-    res = repo.promote("--toc", "jax")
-    assert res.returncode == 0, res.stderr
-    assert "[lake] SKIP: canonical in the pool (switched from intermediate on 2026-12-10), and jax's copy is the same lecture" in res.stdout
-
-    # A different lecture under the name is the same-name collision (C1-12).
     repo.lecture("jax", "lake", lecture_text("A different lake, in JAX"))
+    repo.toc("jax", ["mccall", "lake", "kesten"])
+    before = repo.ledger_path.read_bytes()
     res = repo.promote("--toc", "jax")
     assert res.returncode == 1
     assert ("[lake] FAILED: lectures/lake.md is canonical in the pool (switched from intermediate on 2026-12-10), "
             "and jax's copy of lake.md is a different lecture under the same name") in res.stderr
     assert repo.entry("lake")["canonical"] == "pool"
     assert repo.pool("mccall.md").read_bytes() == edited
+
+    # A copy no record names that is the same lecture (the text the pool
+    # was made from, though the pool has moved on) is skipped, never
+    # promoted over the pool, and recorded as a watched copy: its digest,
+    # the pool's then, and jax's pin (QuantEcon/project-monorepo#104, D3).
+    repo.lecture("jax", "lake", lecture_text("Lake"))
+    res = repo.promote("--toc", "jax", "--dry-run")
+    assert "[lake] watched: jax's copy would be recorded, and compared with the pool's lecture from now on" in res.stdout
+    assert repo.ledger_path.read_bytes() == before
+    res = repo.promote("--toc", "jax")
+    assert res.returncode == 0, res.stderr
+    assert "[lake] SKIP: canonical in the pool (switched from intermediate on 2026-12-10), and jax's copy is the same lecture" in res.stdout
+    assert "[lake] watched: jax's copy is recorded, and compared with the pool's lecture from now on" in res.stdout
+    entry = repo.entry("lake")
+    assert entry["sources"] == [{
+        "series": "jax", "path": "lake.md",
+        "digest": hashlib.sha256(lecture_text("Lake").encode()).hexdigest(),
+        "pool": hashlib.sha256(repo.pool("lake.md").read_bytes()).hexdigest(),
+    }]
+    assert entry["promoted_at"] == {"jax": repo.pin("jax")}
+    assert repo.pool("lake.md").read_text(encoding="utf-8").endswith("A fix made in the pool.\n")
+    assert repo.drift_check().returncode == 0
+
+    # Recorded, it is skipped as watched; edited to a different lecture
+    # since, it is the drift-check's `diverged`, never promoted over the pool.
+    repo.lecture("jax", "lake", lecture_text("A different lake, in JAX"))
+    res = repo.promote("--toc", "jax")
+    assert res.returncode == 0, res.stderr
+    assert "[lake] SKIP: canonical in the pool (switched from intermediate on 2026-12-10); jax's copy is recorded as a watched copy" in res.stdout
+    dc = repo.drift_check()
+    assert dc.returncode == 1
+    assert "[diverged] lectures/lake.md: the jax copy lectures/lake.md no longer matches the pool's lecture" in dc.stdout
 
     # A consumer's toc republishes the pool's lecture.
     repo.lecture("dp", "mccall", lecture_text("McCall"))
