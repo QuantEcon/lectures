@@ -93,6 +93,30 @@ def test_a_heads_inline_scripts_and_meta_tags_are_compared():
     assert h["meta_differs"] == {"og:title": ["Job Search VI", "Job Search VII"]}
 
 
+def test_a_repeated_head_asset_is_counted_and_its_place_in_the_order_compared():
+    a, b = ("js", "_static/a.js"), ("js", "_static/b.js")
+    # A repeat on both sides, in the same place, is the same.
+    h = vc.compare_heads(head(a, b, a), head(a, b, a))
+    assert h["same"] == ["js _static/a.js", "js _static/a.js", "js _static/b.js"] and h["order_same"]
+    assert h["count_differs"] == h["query_differs"] == h["only_ref"] == h["only_cand"] == []
+    # A script loaded twice (it runs twice) is counted, and its second place breaks the order.
+    h = vc.compare_heads(head(a, b), head(a, b, a))
+    assert h["count_differs"] == ["js _static/a.js: 1 -> 2"] and not h["order_same"]
+    assert h["same"] == ["js _static/b.js"] and h["query_differs"] == h["only_ref"] == h["only_cand"] == []
+    # The repeat moved: the counts agree and the order does not.
+    h = vc.compare_heads(head(a, b, a), head(a, a, b))
+    assert h["count_differs"] == [] and not h["order_same"]
+    # Every tag's query is compared, not only the last one's; a count that differs shows them.
+    h = vc.compare_heads(head(("js", "_static/a.js?v=2"), ("js", "_static/a.js?v=1")),
+                         head(("js", "_static/a.js?v=1"), ("js", "_static/a.js?v=1")))
+    assert h["query_differs"] == ["js _static/a.js: ?v=2, ?v=1 -> ?v=1, ?v=1"] and h["same"] == []
+    assert vc.compare_heads(head(THEME), head(THEME, THEME))["count_differs"] == [
+        "css _static/styles/theme.css: 1 -> 2 (?digest=abc -> ?digest=abc, ?digest=abc)"]
+    # A repeat on one side only is listed as often as it comes.
+    assert vc.compare_heads(head(a, a), head(b))["only_ref"] == ["js _static/a.js", "js _static/a.js"]
+    assert vc.compare_heads(head(b), head(a, a))["only_cand"] == ["js _static/a.js", "js _static/a.js"]
+
+
 # --- Diff statistics ------------------------------------------------------------
 
 def test_rows_close_together_are_one_band_and_the_largest_band_comes_first():
@@ -260,6 +284,15 @@ def test_the_summary_tables_the_pairs_and_lists_what_differs():
     assert "  - query_differs: css _static/styles/theme.css: ?digest=abc -> ?digest=new" in md
     assert "1 of 2 byte-identical." in md and "- differs: `_static/b.js`" in md
     assert "- requested only on cand: `_static/c.js`" in md
+
+
+def test_the_summary_lists_a_head_asset_whose_count_differs():
+    a, b = ("js", "_static/a.js"), ("js", "_static/b.js")
+    pair = {"page": "intro.html", "width": 1280, "ref": capture(), "cand": capture(),
+            "head": vc.compare_heads(head(a, b), head(a, b, a))}
+    md = vc.summary_markdown(results(pair))
+    assert "- **intro.html**: 1 assets identical incl. query; order same: False;" in md
+    assert "  - count_differs: js _static/a.js: 1 -> 2\n" in md
 
 
 def test_a_clean_comparison_says_none_where_nothing_failed():

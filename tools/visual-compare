@@ -40,7 +40,8 @@ height counts), as a share of pixels, with its main bands; a shift-aligned
 diff (rows hashed, runs of identical rows aligned with difflib) giving the
 regions that changed, robust to content moving down the page; a ``<head>``
 comparison (stylesheet, script, preload and icon URLs and their ``?digest=``
-and ``?v=`` values, inline scripts, meta tags, generator strings); and at
+and ``?v=`` values, a repeated tag counted and kept in its place in the order,
+inline scripts, meta tags, generator strings); and at
 the end every ``_static/`` file requested on both sides is fetched from both
 and its bytes compared (SHA-256). A failed request or console error is
 classified as on one side only, or on both, by its path relative to each
@@ -286,36 +287,50 @@ def parse_head(raw):
 
 def compare_heads(raw_ref, raw_cand):
     """The two pages' ``<head>``: each stylesheet, script, preload and icon
-    by its address less its query (the same, its query differing, or on one
-    side only), whether the shared ones come in the same order, the inline
-    scripts, the meta tags that differ and the generator."""
+    by its address less its query (the same, its query differing, on each
+    side a different number of times, or on one side only), whether the
+    shared ones come in the same order, repeats included, the inline
+    scripts, the meta tags that differ and the generator. A tag repeated
+    is counted, not collapsed: a script loaded twice runs twice."""
     a, b = parse_head(raw_ref), parse_head(raw_cand)
 
-    def index(assets):
-        out = {}
+    def tags(assets):
+        out = []
         for kind, url in assets:
             s = urllib.parse.urlsplit(url)
-            key = (kind, s.scheme + "://" + s.netloc + s.path if s.netloc else s.path)
-            out[key] = s.query
+            out.append(((kind, s.scheme + "://" + s.netloc + s.path if s.netloc else s.path), s.query))
         return out
 
-    ia, ib = index(a.assets), index(b.assets)
-    res = {"same": [], "query_differs": [], "only_ref": [], "only_cand": []}
+    def index(seq):
+        out = {}
+        for key, query in seq:
+            out.setdefault(key, []).append(query)
+        return out
+
+    ta, tb = tags(a.assets), tags(b.assets)
+    ia, ib = index(ta), index(tb)
+
+    def queries(qs):
+        return ", ".join(f"?{q}" for q in qs)
+
+    res = {"same": [], "query_differs": [], "count_differs": [], "only_ref": [], "only_cand": []}
     for k in ia.keys() | ib.keys():
         label = f"{k[0]} {k[1]}"
-        if k not in ib:
-            res["only_ref"].append(label + (f"?{ia[k]}" if ia[k] else ""))
-        elif k not in ia:
-            res["only_cand"].append(label + (f"?{ib[k]}" if ib[k] else ""))
-        elif ia[k] != ib[k]:
-            res["query_differs"].append(f"{label}: ?{ia[k]} -> ?{ib[k]}")
+        qa, qb = ia.get(k, []), ib.get(k, [])
+        if not qb:
+            res["only_ref"] += [label + (f"?{q}" if q else "") for q in qa]
+        elif not qa:
+            res["only_cand"] += [label + (f"?{q}" if q else "") for q in qb]
+        elif len(qa) != len(qb):
+            res["count_differs"].append(f"{label}: {len(qa)} -> {len(qb)}"
+                                        + (f" ({queries(qa)} -> {queries(qb)})" if any(qa + qb) else ""))
+        elif qa != qb:
+            res["query_differs"].append(f"{label}: {queries(qa)} -> {queries(qb)}")
         else:
-            res["same"].append(label + (f"?{ia[k]}" if ia[k] else ""))
+            res["same"] += [label + (f"?{q}" if q else "") for q in qa]
     for v in res.values():
         v.sort()
-    order_a = [k for k in ia if k in ib]
-    order_b = [k for k in ib if k in ia]
-    res["order_same"] = order_a == order_b
+    res["order_same"] = [k for k, _ in ta if k in ib] == [k for k, _ in tb if k in ia]
     ha = [hashlib.sha256(s.encode()).hexdigest()[:12] for s in a.inline]
     hb = [hashlib.sha256(s.encode()).hexdigest()[:12] for s in b.inline]
     res["inline_scripts"] = {"ref": len(ha), "cand": len(hb), "identical": ha == hb,
@@ -324,8 +339,8 @@ def compare_heads(raw_ref, raw_cand):
     res["meta_differs"] = {k: [a.meta.get(k), b.meta.get(k)] for k in a.meta.keys() | b.meta.keys()
                            if a.meta.get(k) != b.meta.get(k)}
     res["generator"] = [a.meta.get("generator"), b.meta.get("generator")]
-    res["digests"] = {"ref": sorted({q for (k, p), q in ia.items() if "digest=" in q}),
-                      "cand": sorted({q for (k, p), q in ib.items() if "digest=" in q})}
+    res["digests"] = {"ref": sorted({q for _, q in ta if "digest=" in q}),
+                      "cand": sorted({q for _, q in tb if "digest=" in q})}
     return res
 
 
@@ -534,7 +549,7 @@ def summary_markdown(res):
             continue
         L.append(f"- **{p['page']}**: {len(h['same'])} assets identical incl. query; order same: {h['order_same']}; "
                  f"inline scripts identical: {h['inline_scripts']['identical']}; generator {h['generator']}")
-        for k in ("query_differs", "only_ref", "only_cand"):
+        for k in ("query_differs", "count_differs", "only_ref", "only_cand"):
             for s in h[k]:
                 L.append(f"  - {k}: {s}")
         for s in h["inline_scripts"]["only_ref"]:
