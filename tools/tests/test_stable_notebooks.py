@@ -2,8 +2,9 @@
 (QuantEcon/project-monorepo#149).
 
 The fixtures stand in for sphinx-tojupyter's output: nbformat 4.5 notebooks,
-written as nbformat writes them, with random cell ids and a build date. No
-build is run.
+written as nbformat writes them, with random cell ids and a build date, as
+0.6.0 wrote them, and NOTEBOOK_1_0_1, a notebook 1.0.1 wrote, whose ids the
+tool's must equal. No build is run.
 """
 
 from __future__ import annotations
@@ -42,7 +43,8 @@ def cell(kind, *lines):
 
 
 def build(cells, minor=5, date=1764720000.123):
-    """One build of a notebook: fresh random ids, as sphinx-tojupyter gives."""
+    """One build of a notebook: fresh random ids, as sphinx-tojupyter 0.6.0
+    gave."""
     cells = copy.deepcopy(cells)
     for c in cells:
         if minor >= 5:
@@ -71,6 +73,135 @@ PAGE = [
     cell("code", "import numpy as np\n", "x = np.ones(3)"),
     cell("markdown", "More text."),
     cell("code", "print(x)"),
+]
+
+# A notebook sphinx-tojupyter 1.0.1 wrote, byte for byte: its jupyter builder
+# (Sphinx 7.4.7, myst-nb 1.4.0, nbformat 5.11.1) run on a MyST page with
+# PAGE's cells, then print(x) twice more as code with a paragraph print(x)
+# between, and print("é"). 1.0.1's ids are sha256(source)[:8], from its
+# stable_cell_ids: the paragraph shares the code cells' digest and is
+# numbered with them, -3 of four.
+NOTEBOOK_1_0_1 = r'''{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "id": "2bb3366e",
+   "metadata": {},
+   "source": [
+    "# A page\n",
+    "\n",
+    "Some text with an é."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "3f1565e9",
+   "metadata": {
+    "hide-output": false
+   },
+   "outputs": [],
+   "source": [
+    "import numpy as np\n",
+    "x = np.ones(3)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "d07e64c0",
+   "metadata": {},
+   "source": [
+    "More text."
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "a6794f6e",
+   "metadata": {
+    "hide-output": false
+   },
+   "outputs": [],
+   "source": [
+    "print(x)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "a6794f6e-2",
+   "metadata": {
+    "hide-output": false
+   },
+   "outputs": [],
+   "source": [
+    "print(x)"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "id": "a6794f6e-3",
+   "metadata": {},
+   "source": [
+    "print(x)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "a6794f6e-4",
+   "metadata": {
+    "hide-output": false
+   },
+   "outputs": [],
+   "source": [
+    "print(x)"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "id": "1a51c72d",
+   "metadata": {
+    "hide-output": false
+   },
+   "outputs": [],
+   "source": [
+    "print(\"é\")"
+   ]
+  }
+ ],
+ "metadata": {
+  "filename": "index.md",
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python"
+  },
+  "title": "A page"
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}'''
+
+# Ids from sphinx-tojupyter 1.0.1's own function,
+# sphinx_tojupyter.builder.stable_cell_ids, each source the one cell of a
+# notebook read through nbformat as 1.0.1's builder reads it (a list of lines
+# joined into one string). The tests' environment has neither 1.0.1 nor
+# Sphinx and nbformat to import it with, so the values are kept here.
+IDS_1_0_1 = [
+    ("code", ["import numpy as np\n", "x = np.ones(3)"], "3f1565e9"),
+    ("code", "import numpy as np\nx = np.ones(3)", "3f1565e9"),
+    ("markdown", "# A page\n\nSome text with an é.", "2bb3366e"),
+    ("code", "print(x)", "a6794f6e"),
+    ("markdown", "print(x)", "a6794f6e"),
+    ("code", "", "e3b0c442"),
+    ("markdown", "", "e3b0c442"),
+    ("code", "a = 1\nb = 2\n", "fe9c2dad"),
+    ("code", "x = 1\r\ny = 2", "8e801408"),
 ]
 
 
@@ -113,11 +244,12 @@ def test_ids_are_valid_and_unique_and_a_repeated_cell_is_numbered(tmp_path):
 
     assert all(VALID_ID.match(i) for i in ids)
     assert len(set(ids)) == len(ids)
-    # The fourth cell's source comes twice more as code, and once as markdown,
-    # which is another cell type, so another id.
+    # The fourth cell's source comes twice more as code and once as markdown.
+    # The type is not hashed, as 1.0.1 hashes none, so all four share a
+    # digest and are numbered in the order they come.
     assert ids[4] == ids[3] + "-2"
     assert ids[5] == ids[3] + "-3"
-    assert "-" not in ids[6] and ids[6] != ids[3]
+    assert ids[6] == ids[3] + "-4"
 
 
 def test_inserting_a_cell_moves_no_other_id():
@@ -148,6 +280,49 @@ def test_the_id_is_the_same_for_a_source_stored_as_one_string_or_as_lines():
     as_string = {"cell_type": "code", "source": "a = 1\nb = 2"}
 
     assert tool.content_id(as_lines) == tool.content_id(as_string)
+
+
+@pytest.mark.parametrize("kind, source, expected", IDS_1_0_1)
+def test_a_cells_id_is_the_one_sphinx_tojupyter_1_0_1_gives_it(kind, source, expected):
+    tool = load()
+
+    assert tool.content_id({"cell_type": kind, "source": source}) == expected
+
+
+def test_a_notebook_sphinx_tojupyter_1_0_1_wrote_is_left_byte_for_byte(tmp_path):
+    path = tmp_path / "page.ipynb"
+    path.write_bytes(NOTEBOOK_1_0_1.encode("utf-8"))
+    mtime = path.stat().st_mtime_ns
+
+    res = run(tmp_path)
+
+    assert res.returncode == 0, res.stderr
+    assert path.read_bytes() == NOTEBOOK_1_0_1.encode("utf-8")
+    assert path.stat().st_mtime_ns == mtime
+    assert "1 notebook(s) read, 0 given content ids" in res.stdout
+
+
+def test_two_builds_with_random_ids_become_1_0_1s_notebook_repeats_numbered_as_1_0_1_numbers_them(tmp_path):
+    paths = []
+    for name, date in (("a", 1764720000.123), ("b", None)):
+        nb = json.loads(NOTEBOOK_1_0_1)
+        for c in nb["cells"]:
+            c["id"] = uuid.uuid4().hex[:8]
+        if date is not None:
+            nb["metadata"]["date"] = date
+        paths.append(write(tmp_path / name / "page.ipynb", nb))
+    assert paths[0].read_bytes() != paths[1].read_bytes()
+
+    res = run(tmp_path / "a", tmp_path / "b")
+
+    assert res.returncode == 0, res.stderr
+    assert "2 notebook(s) read, 2 given content ids" in res.stdout
+    for path in paths:
+        assert path.read_text(encoding="utf-8") == NOTEBOOK_1_0_1
+    ids = [c["id"] for c in json.loads(NOTEBOOK_1_0_1)["cells"]]
+    assert len(set(ids)) == len(ids)
+    assert ids[3:7] == ["a6794f6e", "a6794f6e-2", "a6794f6e-3", "a6794f6e-4"]
+    assert json.loads(NOTEBOOK_1_0_1)["cells"][5]["cell_type"] == "markdown"
 
 
 def test_a_notebook_before_nbformat_4_5_gets_no_ids(tmp_path):

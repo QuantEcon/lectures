@@ -117,8 +117,9 @@ name: site-build
 #      lecture's _static/<slug>/ PDF, promote's rule 7) at the site's address,
 #      so they work in Colab or downloaded (QuantEcon/lectures#45), and
 #      tools/stable-notebooks gives each copied notebook's cells ids from
-#      their content and drops its build date, so an unchanged lecture gives
-#      the same file every build (QuantEcon/project-monorepo#149);
+#      their source and drops any build date, as sphinx-tojupyter 1.0.1
+#      already writes them, so an unchanged lecture gives the same file every
+#      build whatever the version (QuantEcon/project-monorepo#149);
 #   9. for a site whose site.yml publishes a pdf, installs ImageMagick and
 #      builds it the same way, with the pdflatex builder, strict, reusing the
 #      same environment, and copies it into _build/html/_pdf/, also made
@@ -743,12 +744,16 @@ jobs:
           KEY: ${{ matrix.site.key }}
         run: python tools/notebook-links --site "$KEY" _build/html/_notebooks
 
-      # sphinx-tojupyter gives every cell a random id and stamps the build
-      # time, so each release would rewrite every notebook in the companion
-      # repository: ids from each cell's content, and no date
-      # (QuantEcon/project-monorepo#149). A login shell, as for every tool
-      # from the staging on: on the GPU machine only a login shell has the
-      # environment's `python`.
+      # Each cell's id is a hash of its source and there is no build date, so
+      # an unchanged lecture gives the same notebook every build and a
+      # release rewrites only the changed ones in the companion repository
+      # (QuantEcon/project-monorepo#149). sphinx-tojupyter 1.0.1 writes the
+      # same ids and no metadata.date, so on its output the ids change only
+      # in a cell notebook-links rewrote, and dropping the date is a no-op.
+      # The step stays as a guard: 0.6.0 gave random ids and stamped the
+      # build time, and a later version could again. A login shell, as for
+      # every tool from the staging on: on the GPU machine only a login shell
+      # has the environment's `python`.
       - name: Give the notebooks stable ids and no build date
         if: ${{ steps.notebooks.outcome == 'success' }}
         shell: bash -l {0}

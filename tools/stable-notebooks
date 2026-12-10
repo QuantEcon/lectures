@@ -5,26 +5,36 @@
 # ///
 """tools/stable-notebooks — the same notebook from the same lecture, every build.
 
-A site's notebooks are written by sphinx-tojupyter, which gives every cell a
-new random id (nbformat 4.5) and stamps the notebook with the time of the
-build (``metadata.date``). So two builds of an unchanged lecture give
-different files, and each release rewrites every notebook in the site's
+A site's notebooks are written by sphinx-tojupyter. Its 0.6.0 gave every
+cell a new random id (nbformat 4.5) and stamped the notebook with the time
+of the build (``metadata.date``), so two builds of an unchanged lecture gave
+different files and each release rewrote every notebook in the site's
 companion ``.notebooks`` repository, the one its "Open in Colab" links read
 (QuantEcon/project-monorepo#149). This rewrites each notebook in place so that
-it depends on its content alone:
+it depends on its content alone, whichever version wrote it:
 
-* **A cell's id is a hash of its type and its source**, the first 8
-  hexadecimal digits of their SHA-256. A cell that repeats an earlier one, the
-  same type and source, gets the first's id with ``-2``, ``-3``, ... added, in
-  the order the cells come, so the ids stay unique within the notebook, as
-  nbformat requires (``^[a-zA-Z0-9-_]+$``, 1 to 64 characters). Inserting,
-  removing or editing a cell changes no other cell's id, unlike ids numbered
-  by position; the one exception is a repeated cell, whose later copies are
-  renumbered when an earlier copy is added, removed or edited. A notebook
-  older than nbformat 4.5 has no ids and is given none.
+* **A cell's id is a hash of its source**, the first 8 hexadecimal digits of
+  the SHA-256 of the source as UTF-8 (a source stored as a list of lines is
+  joined first), which is the id sphinx-tojupyter 1.0.1 gives it
+  (``stable_cell_ids`` in its ``builder.py``). The cell's type is not hashed,
+  so a markdown cell and a code cell with one source share a digest. A cell
+  whose digest an earlier cell has already had gets the first's id with
+  ``-2``, ``-3``, ... added, in the order the cells come, as 1.0.1 numbers
+  them, so the ids stay unique within the notebook, as nbformat requires
+  (``^[a-zA-Z0-9-_]+$``, 1 to 64 characters). Inserting, removing or editing
+  a cell changes no other cell's id, unlike ids numbered by position; the one
+  exception is a repeated source, whose later copies are renumbered when an
+  earlier copy is added, removed or edited. A notebook older than nbformat
+  4.5 has no ids and is given none.
 * **``metadata.date`` is removed.** Nothing reads it (a search of the
   QuantEcon organisation's code finds only sphinx-tojupyter setting it), and
   the companion's commit and the release already say when it was built.
+
+On sphinx-tojupyter 1.0.1's own output this is a no-op: its ids are these
+and it writes no ``metadata.date``. A cell tools/notebook-links rewrote
+first is the exception: it gets the id of its new source, where 1.0.1 hashed
+the old. The tool stays as a guard, so that a later version that went back
+to random ids or a build date would not bring the churn back unnoticed.
 
 Nothing else changes, and the file is written back the way nbformat writes
 it (one-space indent, sorted keys), so a notebook already stable is left
@@ -58,9 +68,8 @@ def source_text(cell):
 
 def content_id(cell):
     """The first ID_LENGTH hexadecimal digits of the SHA-256 of the cell's
-    type and source."""
-    key = cell.get("cell_type", "") + "\n" + source_text(cell)
-    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:ID_LENGTH]
+    source as UTF-8, as sphinx-tojupyter 1.0.1 makes a cell's id."""
+    return hashlib.sha256(source_text(cell).encode("utf-8")).hexdigest()[:ID_LENGTH]
 
 
 def has_ids(nb):
