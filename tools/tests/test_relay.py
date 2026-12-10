@@ -8,6 +8,7 @@ ledger by hand, to reach a guard promote never lets happen."""
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -212,6 +213,27 @@ def test_a_shared_file_goes_back_to_each_series_path(make_repo):
     assert tree(transformed(repo, "intro"))["_static/lecture_specific/common/f.png"] == FIG
 
 
+def test_a_series_copy_the_ledger_records_as_a_different_file_is_asset_stale(make_repo):
+    """jax holds intro's lecture, whose figure jax's copy has as another file
+    under the same name: the ledger records it ``differs: true``, the pool
+    keeps intro's, and the relay to jax delivers the pool's, explained."""
+    G = "_static/lecture_specific/eee/g.png"
+    repo = relay_repo(make_repo)
+    for key, data in (("intro", FIG), ("jax", FIG2)):
+        repo.lecture(key, "eee", lecture_text("E", refs=[G]))
+        repo.mirror_file(key, G, data)
+        site(repo, key, ["eee"])
+    promoted(repo, "intro", "jax")
+    rows = {s["series"]: s for s in repo.ledger()["assets"]["_static/eee/g.png"]["sources"]}
+    assert rows["jax"].get("differs") is True and not rows["jax"].get("stale_since")
+
+    res, report = diff(repo, "jax")
+
+    assert res.returncode == 0, res.stdout
+    assert classes(report) == [("asset-stale", f"lectures/{G}")]
+    assert "a different file" in res.stdout
+
+
 def test_jax_static_fig_goes_back_to_static_fig(make_repo):
     """jax keeps a lecture's figures in _static/fig/, which the pool moves to
     the lecture's own folder; a figure jax already keeps in the pool's form
@@ -342,11 +364,62 @@ def test_a_series_that_moved_ahead_of_the_pool_is_pool_lag(make_repo):
     promoted(repo, "intro")
     repo.move_pin("intro")
     repo.lecture("intro", "lec", lecture_text("L", "Newer text."))
+    series = repo.root / "mirror" / "intro" / "lectures" / "lec.md"
+    assert hashlib.sha256(series.read_bytes()).hexdigest() != repo.entry("lec")["sources"][0]["digest"]
 
     res, report = diff(repo, "intro")
 
     assert res.returncode == 0, res.stdout
     assert classes(report) == [("pool-lag", "lectures/lec.md")]
+    assert "its copy moved from the one the pool took" in res.stdout
+
+
+def test_a_pool_edit_is_content_while_the_series_copy_is_the_one_the_pool_took(make_repo):
+    """The audit's case (SF1): the pin moved since the pool took the lecture,
+    but the series' copy is still the one it took, the digest the ledger
+    records for it. A difference is then the pool's change, unexplained,
+    however far the pin moved."""
+    repo = relay_repo(make_repo)
+    repo.lecture("intro", "lec", lecture_text("L", "Text."))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    repo.move_pin("intro")
+    series = repo.root / "mirror" / "intro" / "lectures" / "lec.md"
+    assert hashlib.sha256(series.read_bytes()).hexdigest() == repo.entry("lec")["sources"][0]["digest"]
+    assert repo.entry("lec")["promoted_at"]["intro"] != repo.pin("intro")
+    repo.pool("lec.md").write_text(lecture_text("L", "Text, edited in the pool."), encoding="utf-8")
+
+    res, report = diff(repo, "intro")
+
+    assert res.returncode == 1, res.stdout
+    assert classes(report) == [("content", "lectures/lec.md")]
+    assert "intro's copy is the one the pool took at" in res.stdout
+
+
+@pytest.mark.parametrize("gap", ["only another series' item", "an item with no digest"])
+def test_pool_lag_needs_the_ledger_s_digest_of_the_series_copy(make_repo, gap):
+    """With no digest of the series' own copy in the ledger, nothing shows the
+    series moved, so a difference is unexplained even where it did; another
+    series' item is no evidence of it."""
+    repo = relay_repo(make_repo)
+    repo.lecture("intro", "lec", lecture_text("L", "Text."))
+    site(repo, "intro", ["lec"])
+    promoted(repo, "intro")
+    repo.move_pin("intro")
+    repo.lecture("intro", "lec", lecture_text("L", "Newer text."))
+    ledger = repo.ledger()
+    item = ledger["lectures/lec.md"]["sources"][0]
+    if gap == "an item with no digest":
+        del item["digest"]
+    else:
+        item["series"] = "programming"
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+
+    res, report = diff(repo, "intro")
+
+    assert res.returncode == 1, res.stdout
+    assert classes(report) == [("content", "lectures/lec.md")]
+    assert "the ledger records no digest of intro's copy" in res.stdout
 
 
 # --------------------------------------------------------------------------- #
@@ -460,6 +533,18 @@ def test_an_entry_after_a_keyless_block_on_the_line_before_is_still_read():
     assert list(relay.bib_entries(text)) == ["hidden", "seen"]
 
 
+def test_an_entry_ends_at_the_next_block_of_any_kind():
+    """A ``@comment``, ``@string`` or ``@preamble`` block, and the text after
+    it, is no part of the entry before it, so an entry appended from the pool
+    never carries one along."""
+    relay = load_relay()
+    one, two = "@article{one,\n  title={One}\n}", "@book{two,\n  title={Two}\n}"
+    text = (one + "\n\n@comment{jabref-meta: databaseType:bibtex;}\nA note.\n\n" + two
+            + "\n@string{jan = \"January\"}\n\n@preamble{\"\\newcommand{\\noop}[1]{}\"}\n")
+    assert relay.bib_entries(text) == {"one": one, "two": two}
+    assert relay.bibliography(None, text, ["two", "one"])[0] == one + "\n\n" + two + "\n"
+
+
 # --------------------------------------------------------------------------- #
 # Contents, configuration and the site's own pages                            #
 # --------------------------------------------------------------------------- #
@@ -493,6 +578,35 @@ def test_the_contents_as_published_and_the_configuration_as_the_series(make_repo
     res, report = diff(repo, "dp")
     assert res.returncode == 1
     assert ("toc", "lectures/_toc.yml") in classes(report)
+
+
+def test_a_marked_note_in_the_contents_is_dropped_and_an_added_lecture_s_files_are_site_additions(make_repo):
+    """A comment line holding the marker (a note on the addition) is the
+    monorepo's, so the published contents drop it, as they drop the marker
+    from the added entry; and a file only an added lecture uses is a site
+    addition, not a consumer's lag."""
+    repo = relay_repo(make_repo)
+    repo.lecture("intermediate", "mccall_model", lecture_text("mccall_model"))
+    fig = "_static/lecture_specific/mccall_risk/f.png"
+    repo.lecture("intermediate", "mccall_risk", lecture_text("mccall_risk", refs=[fig]))
+    repo.mirror_file("intermediate", fig, FIG)
+    repo.lecture("dp", "mccall_model", lecture_text("mccall_model"))
+    site(repo, "intermediate", ["mccall_model", "mccall_risk"])
+    site(repo, "dp", ["mccall_model"], added=["mccall_risk"], local_links=True)
+    toc = repo.root / "sites" / "dp" / "_toc.yml"
+    toc.write_text("# site addition: mccall_risk is intermediate's (sites/README.md)\n"
+                   + toc.read_text(encoding="utf-8"), encoding="utf-8")
+    promoted(repo, "intermediate", "dp")
+
+    out = tree(transformed(repo, "dp"))
+
+    assert out["_toc.yml"].decode("utf-8") == (
+        "format: jb-book\nroot: intro\nchapters:\n  - file: mccall_model\n  - file: mccall_risk\n")
+    assert out[fig] == FIG
+    res, report = diff(repo, "dp")
+    assert res.returncode == 0, res.stdout
+    assert classes(report) == [("site-addition", f"lectures/{fig}"), ("site-addition", "lectures/_toc.yml"),
+                               ("site-addition", "lectures/mccall_risk.md")]
 
 
 def test_a_page_of_the_site_that_differs_is_unexplained(make_repo):

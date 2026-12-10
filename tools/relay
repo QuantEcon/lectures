@@ -81,7 +81,9 @@ should be empty: the relay of the pool equals the series byte for byte.
 Every difference is classified:
 
 * explained, with what explains it: ``pool-lag`` (the series moved and the
-  pool has not taken it yet: the drift-check's refresh will),
+  pool has not taken it yet: the drift-check's refresh will; only where
+  the pin moved since the pool took the lecture and the series' copy is no
+  longer the one it took, the digest its ``sources`` item records),
   ``copy-lag`` (the series' copy of a lecture canonical in another series
   lags or differs from it: the drift-check watches it), ``asset-stale``
   (the series' copy of a shared file the ledger records as stale or as a
@@ -97,7 +99,9 @@ Every difference is classified:
 * unexplained: ``spelling`` (a lecture differs only in how an asset path,
   or in a series that is no consumer a link, is written, which the
   transform should reproduce), ``content`` (the series' own lecture
-  differs from the pool's although the pool was taken at the pin),
+  differs from the pool's and nothing shows the series moved: the pool
+  took it at the pin, or the series' copy is still the one the pool took,
+  or the ledger records no digest of it),
   ``added`` (a file the series does not have), ``asset``, ``toc``,
   ``config``, ``page``, ``bib-unresolved`` (a cited key in neither
   bibliography), ``link`` (a link in the series' ``lectures/``, a file's or
@@ -133,6 +137,7 @@ It never commits anything.
 from __future__ import annotations
 
 import argparse
+import bisect
 import difflib
 import importlib.machinery
 import importlib.util
@@ -165,6 +170,8 @@ CITE_RE = re.compile(r"\{(?:foot)?cite(?::[a-z]+)?\}`([^`]+)`")
 # on its next line and takes that entry's key as its own.
 BIB_ENTRY_RE = re.compile(r"^[ \t]*@([A-Za-z]+)\s*[{(]\s*([^,\s{}()@=]+)\s*,", re.M)
 NOT_ENTRIES = {"comment", "string", "preamble"}
+# A block's start, of any kind: an entry ends at the next, a @comment, @string or @preamble included.
+BIB_BLOCK_RE = re.compile(r"^[ \t]*@[A-Za-z]+\s*[{(]", re.M)
 DEFAULT_BIB = "_static/quant-econ.bib"
 CONSUMER = "consumer"
 
@@ -386,12 +393,15 @@ def bib_keys(text: str):
 
 def bib_entries(text: str):
     """``{key: entry text}`` in the file's order, each entry from its ``@``
-    line to the line before the next entry, trailing blank lines dropped."""
-    starts = [m for m in BIB_ENTRY_RE.finditer(text) if m.group(1).lower() not in NOT_ENTRIES]
+    line to the line before the next block of any kind (an entry, or a
+    ``@comment``, ``@string`` or ``@preamble``, which is no part of the entry
+    before it), trailing blank lines dropped."""
+    blocks = [m.start() for m in BIB_BLOCK_RE.finditer(text)] + [len(text)]
     out = {}
-    for i, m in enumerate(starts):
-        end = starts[i + 1].start() if i + 1 < len(starts) else len(text)
-        out.setdefault(m.group(2), text[m.start():end].rstrip())
+    for m in BIB_ENTRY_RE.finditer(text):
+        if m.group(1).lower() not in NOT_ENTRIES:
+            end = blocks[bisect.bisect_right(blocks, m.start())]
+            out.setdefault(m.group(2), text[m.start():end].rstrip())
     return out
 
 
@@ -642,6 +652,15 @@ def link_at(theirs: Path, rel: str):
     return None
 
 
+def recorded_digest(entry: dict, key: str):
+    """The sha256 of ``key``'s copy of a lecture when the pool took it, as the
+    ledger records it on the series' ``sources`` item (promote's digest of the
+    file's bytes), or None when it records none."""
+    item = next((s for s in entry.get("sources") or [] if isinstance(s, dict) and s.get("series") == key), {})
+    digest = item.get("digest")
+    return digest if isinstance(digest, str) and digest else None
+
+
 def same(theirs: Path, rel: str, data: bytes) -> bool:
     """``theirs/rel`` is a file of the series' own (no link, and reached
     through none) holding ``data``."""
@@ -715,8 +734,19 @@ def classify(tree: Tree, theirs: Path, root: Path, pin=None, delivered=False):
                     out.append(("copy-lag", rel, f"{len(content)} hunks: {tree.key}'s copy of a lecture canonical "
                                 f"in {entry.get('canonical')}, which the drift-check watches"))
                 elif pin and (entry.get("promoted_at") or {}).get(tree.key) not in (None, pin):
-                    out.append(("pool-lag", rel, f"{len(content)} hunks: promoted at "
-                                f"{entry['promoted_at'][tree.key][:7]}, the series is at {pin[:7]}"))
+                    # A pin that moved explains a difference only where the series' copy moved from the one the
+                    # pool took (its digest in the ledger): a copy still at it, or one the ledger records no
+                    # digest for, shows no change of the series', so the difference is the pool's.
+                    taken = entry["promoted_at"][tree.key][:7]
+                    recorded = recorded_digest(entry, tree.key)
+                    if recorded and PROMOTE.sha256_file(path) != recorded:
+                        out.append(("pool-lag", rel, f"{len(content)} hunks: promoted at {taken}, the series is at "
+                                    f"{pin[:7]}, and its copy moved from the one the pool took"))
+                    else:
+                        out.append(("content", rel, f"{len(content)} hunks of content (series lines {lines(content)}): "
+                                    + (f"{tree.key}'s copy is the one the pool took at {taken}, so the pool's text "
+                                       "changed" if recorded else f"the ledger records no digest of {tree.key}'s copy, "
+                                       "so nothing shows the series moved")))
                 else:
                     out.append(("content", rel, f"{len(content)} hunks of content (series lines {lines(content)})"))
             if spelt:
