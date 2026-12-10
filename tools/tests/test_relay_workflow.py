@@ -55,13 +55,37 @@ def run_script(script, env, tmp_path, path_dirs=(), cwd=None):
     out.write_text("", encoding="utf-8")
     script_file = tmp_path / "step.sh"
     script_file.write_text(script, encoding="utf-8")
-    full = {**{k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}, **env,
+    full = {**{k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GIT_CONFIG_"))}, **env,
             "GITHUB_OUTPUT": str(out),
             "PATH": os.pathsep.join([*map(str, path_dirs), os.environ.get("PATH", "")])}
     res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script_file)], env=full,
                          capture_output=True, text=True, cwd=str(cwd or tmp_path))
     outputs = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if "=" in line)
     return res, outputs
+
+
+def run_step(s, env, tmp_path, path_dirs=(), cwd=None):
+    """A step's script with its own static ``env:`` (the values that are no
+    expression, as the runner sets them) under the test's."""
+    static = {k: str(v) for k, v in (s.get("env") or {}).items() if "${{" not in str(v)}
+    return run_script(s["run"], {**static, **env}, tmp_path, path_dirs, cwd)
+
+
+def evaluate(expression, context, cancelled=False, failed=False):
+    """A step's ``if:``, as GitHub evaluates this grammar: ``always()``,
+    ``cancelled()``, ``success()``, ``failure()``, ``!``, ``&&``, ``||``,
+    ``==``, ``!=``, quoted strings and ``steps.<id>.outputs.<name>`` or
+    ``steps.<id>.outcome`` (an unset one is the empty string); with no status
+    function, GitHub reads it as ``success() && (...)``. ``failed``: an
+    earlier step failed; ``cancelled``: the run was cancelled."""
+    assert re.fullmatch(r"[\w\s()'!=&|.-]*", expression), f"not this grammar: {expression}"
+    implicit = not re.search(r"\b(?:always|cancelled|success|failure)\(\)", expression)
+    py = expression.replace("!cancelled()", "(not CANCELLED)").replace("cancelled()", "(CANCELLED)")
+    py = py.replace("always()", "(True)").replace("success()", "(not CANCELLED and not FAILED)")
+    py = py.replace("failure()", "(FAILED)").replace("&&", " and ").replace("||", " or ")
+    py = re.sub(r"steps\.[\w-]+\.(?:outputs\.[\w-]+|outcome)", lambda m: repr(context.get(m.group(0), "")), py)
+    value = bool(eval(py, {"__builtins__": {}}, {"CANCELLED": cancelled, "FAILED": failed, "True": True}))
+    return value and (not implicit or not (cancelled or failed))
 
 
 # --------------------------------------------------------------------------- #
@@ -327,7 +351,7 @@ def calls(log):
 def merge(tmp_path, **scenario):
     bin_dir, log, env = fake_gh(tmp_path, **scenario)
     env |= {"NUMBER": "7", "HEAD_SHA": "f" * 40, "BRANCH": "relay/dp-x", "MADE_ON": MADE_ON}
-    res, outputs = run_script(step("deliver", "Merge by rebase")["run"], env, tmp_path, [bin_dir])
+    res, outputs = run_step(step("deliver", "Merge by rebase"), env, tmp_path, [bin_dir])
     return res, outputs, calls(log)
 
 
@@ -392,12 +416,13 @@ def close(tmp_path, number="7", **scenario):
     bin_dir, log, env = fake_gh(tmp_path, **scenario)
     env |= {"NUMBER": number, "BRANCH": "relay/dp-x", "GITHUB_SERVER_URL": "https://github.com",
             "GITHUB_REPOSITORY": "QuantEcon/lectures", "GITHUB_RUN_ID": "1"}
-    res, outputs = run_script(step("deliver", "Close the pull request")["run"], env, tmp_path, [bin_dir])
+    res, outputs = run_step(step("deliver", "Close the pull request"), env, tmp_path, [bin_dir])
     assert res.returncode == 0, res.stdout + res.stderr
     return res, outputs, [c for c in calls(log) if c != "sleep" and not c.startswith("pr view")]
 
 
 OPEN_STATE, MERGED_STATE = json.dumps({"state": "OPEN"}), json.dumps({"state": "MERGED"})
+CLOSED_STATE = json.dumps({"state": "CLOSED"})
 
 
 @pytest.mark.parametrize("number, scenario, closing, outcome", [
@@ -415,19 +440,105 @@ def test_a_delivery_not_merged_leaves_no_pull_request_open_and_no_branch(tmp_pat
     assert outputs == {"outcome": outcome}
 
 
-def test_a_pull_request_github_reads_as_merged_is_not_closed(tmp_path):
-    res, outputs, made = close(tmp_path, states=[None, MERGED_STATE])
-    assert made == [] and outputs == {"outcome": "merged"}
-    assert "is merged, though this run could not read its merge commit" in res.stdout
+@pytest.mark.parametrize("states, outcome, said", [
+    # Merged, though its merge commit could not be read: never closed, and its branch is named.
+    ([None, MERGED_STATE], "merged", "is merged, though this run could not read its merge commit: it is left as it "
+     "is, with its branch relay/dp-x"),
+    # Closed already: gh would return 0 and leave the branch, so it is not called, and the branch is named.
+    ([CLOSED_STATE], "already-closed", "was closed already, unmerged: its branch relay/dp-x is left"),
+    # Never read: nothing is said to be unmerged, and nothing is closed.
+    ([None], "unknown", "the state of QuantEcon/test-lecture-dp#7 could not be read: it is left as it is, with its "
+     "branch relay/dp-x, so check by hand whether it merged"),
+])
+def test_a_pull_request_is_closed_only_when_a_read_says_it_is_open(tmp_path, states, outcome, said):
+    res, outputs, made = close(tmp_path, states=states)
+    assert made == [] and outputs == {"outcome": outcome}
+    assert said in res.stdout
+
+
+def summary(tmp_path, **env):
+    out = tmp_path / "summary.md"
+    base = {"SITE": "dp", "COMMIT": SHA, "REPOSITORY": "QuantEcon/test-lecture-dp", "MADE_ON": MADE_ON,
+            "GITHUB_STEP_SUMMARY": str(out)}
+    res, _ = run_step(step("deliver", "Write the summary"), {**base, **env}, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return out.read_text(encoding="utf-8").splitlines()
+
+
+PR = {"URL": "https://github.com/QuantEcon/test-lecture-dp/pull/7", "BRANCH": "relay/dp-x", "MERGE": "failure"}
+
+
+@pytest.mark.parametrize("env, line", [
+    ({**PR, "MERGED": "a" * 40, "MERGE": "success"}, f"- Merged by rebase as {'a' * 40}"),
+    ({**PR, "CLOSE": "merged"}, "- Merged, but its merge commit could not be read: not checked, so check it by hand; "
+     "its branch relay/dp-x is left in QuantEcon/test-lecture-dp"),
+    ({**PR, "CLOSE": "closed"}, "- Not merged (failure), and closed, with its branch"),
+    ({**PR, "CLOSE": "already-closed"}, "- Not merged: it was closed already, and its branch relay/dp-x is left in "
+     "QuantEcon/test-lecture-dp"),
+    ({**PR, "CLOSE": "open"}, "- Not merged (failure), and not closed: close it by hand, and delete its branch "
+     "relay/dp-x"),
+    ({**PR, "CLOSE": "unknown"}, "- Its state could not be read: check by hand whether it merged; its branch "
+     "relay/dp-x is left in QuantEcon/test-lecture-dp"),
+    ({"BRANCH": "relay/dp-x", "CLOSE": "deleted"}, "- No pull request was opened, and its branch relay/dp-x was "
+     "deleted"),
+    ({"BRANCH": "relay/dp-x", "CLOSE": "left"}, "- No pull request was opened, and its branch relay/dp-x is left in "
+     "QuantEcon/test-lecture-dp: delete it by hand"),
+    ({**PR, "MERGE": "cancelled"}, "- Not merged (cancelled), and the cleanup did not run: check "
+     "https://github.com/QuantEcon/test-lecture-dp/pull/7 by hand"),
+])
+def test_the_summary_says_what_became_of_the_pull_request(tmp_path, env, line):
+    lines = summary(tmp_path, **env)
+    assert line in lines, lines
+    assert sum(l.startswith(("- Merged", "- Not merged", "- Its state", "- No pull request")) for l in lines) == 1
+
+
+def test_the_summary_of_nothing_to_deliver_names_no_pull_request(tmp_path):
+    lines = summary(tmp_path, CHANGED="false", DELIVER="success")
+    assert "- Nothing to deliver: no pull request" in lines
+    assert not any(l.startswith(("- Merged", "- Not merged", "- Its state", "- No pull request was")) for l in lines)
+
+
+MERGED_OUT = "a" * 40
+
+
+@pytest.mark.parametrize("context, cancelled, failed, runs", [
+    # A merge that landed and then failed its parent check (A12's race): the check still runs.
+    ({"steps.deliver.outputs.changed": "true", "steps.merge.outputs.merged": MERGED_OUT,
+      "steps.merge.outcome": "failure"}, False, True, True),
+    ({"steps.deliver.outputs.changed": "true", "steps.merge.outputs.merged": MERGED_OUT,
+      "steps.merge.outcome": "success"}, False, False, True),
+    ({"steps.deliver.outputs.changed": "false", "steps.deliver.outcome": "success"}, False, False, True),
+    ({"steps.deliver.outputs.changed": "true", "steps.merge.outcome": "failure"}, False, True, False),
+    ({"steps.deliver.outcome": "failure"}, False, True, False),
+    ({"steps.deliver.outputs.changed": "true", "steps.merge.outputs.merged": MERGED_OUT}, True, False, False),
+])
+def test_the_check_runs_after_every_merge_that_landed_and_after_nothing_to_deliver(context, cancelled, failed,
+                                                                                  runs):
+    assert evaluate(step("deliver", "Check the series")["if"], context, cancelled, failed) is runs
+
+
+@pytest.mark.parametrize("context, cancelled, failed, runs", [
+    # The merge step failed, or the run was cancelled, with a branch pushed and nothing merged.
+    ({"steps.pr.outputs.branch": "relay/dp-x", "steps.merge.outcome": "failure"}, False, True, True),
+    ({"steps.pr.outputs.branch": "relay/dp-x"}, True, False, True),
+    ({"steps.pr.outputs.branch": "relay/dp-x", "steps.merge.outputs.merged": MERGED_OUT}, False, True, False),
+    ({}, False, True, False),
+])
+def test_the_cleanup_runs_for_a_pushed_branch_not_merged(context, cancelled, failed, runs):
+    assert evaluate(step("deliver", "Close the pull request")["if"], context, cancelled, failed) is runs
 
 
 def test_the_close_and_the_check_follow_the_merge():
-    assert step("deliver", "Close the pull request")["if"] == (
-        "always() && steps.pr.outputs.branch != '' && steps.merge.outputs.merged == ''")
     check = step("deliver", "Check the series")
-    assert check["if"].startswith("!cancelled() && ")
     assert ('tools/relay diff "$SITE" --at "$COMMIT" --against checked --delivered "$MADE_ON" --strict'
             in check["run"])
+
+
+def test_every_step_that_holds_the_token_runs_no_hook():
+    for name in ("Commit as the monorepo commit's author", "Merge by rebase", "Close the pull request"):
+        env = step("deliver", name)["env"]
+        assert (env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_VALUE_0"]) == (
+            "1", "core.hooksPath", "/dev/null"), name
 
 
 # --------------------------------------------------------------------------- #
@@ -436,20 +547,31 @@ def test_the_close_and_the_check_follow_the_merge():
 @pytest.fixture
 def fake_uv_script(tmp_path):
     """A ``uv`` first on PATH that runs ``uv run --script TOOL ARGS`` with this
-    interpreter, offline, and then, given ``STRAY``, writes that file, as a
-    tool that wrote more than it names would."""
+    interpreter, offline, and then, as a tool that wrote more than it should
+    would, writes the file ``STRAY`` and adds the paths ``NAME`` (a JSON
+    list) to the plan's."""
     bin_dir = tmp_path / "uv-bin"
     bin_dir.mkdir()
     (bin_dir / "uv").write_text(
-        f'#!/bin/bash\n[ "$1 $2" = "run --script" ] || exit 9\nshift 2\n"{sys.executable}" "$@"\nrc=$?\n'
-        '[ -z "$STRAY" ] || printf "stray\\n" > "$STRAY"\nexit $rc\n', encoding="utf-8")
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "assert args[:2] == ['run', '--script'], args\n"
+        "rc = subprocess.call([sys.executable, *args[2:]])\n"
+        "if os.environ.get('STRAY'):\n"
+        "    open(os.environ['STRAY'], 'w').write('stray\\n')\n"
+        "if os.environ.get('NAME'):\n"
+        "    plan = json.load(open('plan.json'))\n"
+        "    plan['paths'] = sorted(plan['paths'] + json.loads(os.environ['NAME']))\n"
+        "    json.dump(plan, open('plan.json', 'w'))\n"
+        "sys.exit(rc)\n", encoding="utf-8")
     (bin_dir / "uv").chmod(0o755)
     return bin_dir
 
 
 def deliver_step(repo, at, made_on, bin_dir, tmp_path, **env):
     env = {"SITE": "dp", "COMMIT": at, "MADE_ON": made_on, **env}
-    return run_script(step("deliver", "Transform, lint and overlay")["run"], env, tmp_path, [bin_dir], cwd=repo.root)
+    return run_step(step("deliver", "Transform, lint and overlay"), env, tmp_path, [bin_dir], cwd=repo.root)
 
 
 def target_of(repo, series):
@@ -531,6 +653,51 @@ def test_a_change_the_delivery_does_not_name_stops_it(make_repo, tmp_path, fake_
     assert outputs == {} and stray not in staged(target)
 
 
+@pytest.mark.parametrize("named, stray", [
+    # Written and named, as the review's case: the step refuses it before anything is staged.
+    ("README.md", "README.md"),
+    ("environment.yml", None),
+    ("lectures/../README.md", "README.md"),
+    ("/etc/hosts", None),
+    ("lectures//x.md", None),
+    ("lectures/./x.md", None),
+    (".relay/other.json", None),
+    ("lectures", None),
+    ("lectures/a\\b.md", None),
+    ("lectures/a\nb.md", None),
+])
+def test_a_path_the_delivery_names_outside_lectures_and_the_record_stops_it(make_repo, tmp_path, fake_uv_script,
+                                                                            named, stray):
+    repo = dp_repo(make_repo)
+    series, _ = series_checkout(repo, "dp")
+    target, made_on = target_of(repo, series)
+    env = {"NAME": json.dumps([named])} | ({"STRAY": str(target / stray)} if stray else {})
+
+    res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path, **env)
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "the delivery names a path outside lectures/ and .relay/delivered.json, or one that is not plain" in res.stdout
+    assert named in res.stdout.split("or one that is not plain, so nothing is delivered:", 1)[1]
+    assert outputs == {} and staged(target) == []
+
+
+def test_a_file_committed_with_other_bytes_than_written_stops_the_delivery(make_repo, tmp_path, fake_uv_script):
+    """A target whose `*.md text` rule would commit a CRLF page as LF is
+    refused before any token: the check after the merge would find it only
+    once the delivery had merged."""
+    repo = dp_repo(make_repo)
+    series = ignoring_series(repo, "", attributes="*.md text\n")
+    target, made_on = target_of(repo, series)
+    (repo.root / "sites" / "dp" / "intro.md").write_bytes(b"# dp, written with CRLF\r\nA page.\r\n")
+
+    res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path)
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert ("lectures/intro.md would be committed with other bytes than the delivery wrote, most likely by a rule in "
+            "the target's .gitattributes") in res.stdout
+    assert "or by LFS" in res.stdout and outputs == {}
+
+
 def test_what_is_staged_must_be_what_the_delivery_names(make_repo, tmp_path, fake_uv_script):
     """A target whose line-ending rule makes a written file the same as its
     main stages less than the delivery names: refused, not delivered short."""
@@ -564,8 +731,8 @@ def commit_step(repo, at, made_on, tmp_path, bin_dir, env):
     env = env | {"APP_SLUG": "quantecon-lectures", "SITE": "dp", "COMMIT": at, "MADE_ON": made_on,
                  "GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SERVER_URL": "https://github.com",
                  "GITHUB_REPOSITORY": "QuantEcon/lectures"}
-    return run_script(step("deliver", "Commit as the monorepo commit's author")["run"], env, tmp_path, [bin_dir],
-                      cwd=repo.root)
+    return run_step(step("deliver", "Commit as the monorepo commit's author"), env, tmp_path, [bin_dir],
+                    cwd=repo.root)
 
 
 def staged_delivery(make_repo, tmp_path, fake_uv_script):
@@ -580,15 +747,22 @@ def staged_delivery(make_repo, tmp_path, fake_uv_script):
 
 def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(make_repo, tmp_path, fake_uv_script):
     repo, series, target, at, made_on = staged_delivery(make_repo, tmp_path, fake_uv_script)
-    for hook in ("pre-commit", "commit-msg", "pre-push"):  # left in the clone: never run with the token
+    # Hooks an earlier step could have left in the clone: none may run while the token is in the step.
+    leaked = tmp_path / "leaked"
+    for hook in ("pre-commit", "commit-msg", "pre-push"):
         (target / ".git" / "hooks" / hook).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        (target / ".git" / "hooks" / hook).chmod(0o755)
+    for hook in ("post-checkout", "reference-transaction"):
+        (target / ".git" / "hooks" / hook).write_text(
+            f'#!/bin/sh\necho "{hook} $GH_TOKEN $GIT_CONFIG_VALUE_1" >> "{leaked}"\n', encoding="utf-8")
+    for hook in (target / ".git" / "hooks").iterdir():
+        hook.chmod(0o755)
     bin_dir, log, env = fake_gh(tmp_path)
     plan = plan_of(repo)
 
     res, outputs = commit_step(repo, at, made_on, tmp_path, bin_dir, env)
 
     assert res.returncode == 0, res.stdout + res.stderr
+    assert not leaked.exists(), leaked.read_text(encoding="utf-8")
     head = git(target, "rev-parse", "HEAD").strip()
     branch = f"relay/dp-{at[:12]}-77-2"
     assert outputs == {"head": head, "branch": branch, "url": "https://github.com/QuantEcon/test-lecture-dp/pull/7",

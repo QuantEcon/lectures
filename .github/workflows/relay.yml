@@ -219,17 +219,25 @@ jobs:
             echo "::error::tools/relay deliver stopped (exit $rc): its error is above"
             exit 1
           fi
+          # The delivery writes only under lectures/ and the record: before anything is staged, refuse any
+          # path it names elsewhere, or one that is not a plain relative path (no empty, `.` or `..` part).
+          plain='def plain: . == ".relay/delivered.json" or (type == "string" and (contains("\\") | not) and (contains("\n") | not) and (split("/") as $p | $p[0] == "lectures" and ($p | length) > 1 and all($p[1:][]; . != "" and . != "." and . != "..")));'
+          if ! jq -e "$plain"' .paths | type == "array" and all(.[]; plain)' plan.json > /dev/null; then
+            echo "::error::the delivery names a path outside lectures/ and .relay/delivered.json, or one that is not plain, so nothing is delivered:"
+            jq -r "$plain"' .paths[] | select(plain | not)' plan.json || true
+            exit 1
+          fi
           # Stage exactly the paths the delivery names, read literally, and with -f: a file the target's
           # .gitignore matches is still the series' file, and `git add` would otherwise leave it out.
           jq -j '.paths[] | . + "\u0000"' plan.json > paths.nul
           if [ -s paths.nul ]; then
             git -C target --literal-pathspecs add -A -f --pathspec-from-file="$PWD/paths.nul" --pathspec-file-nul
           fi
-          # Nothing else in the checkout may differ from what is staged: no change outside lectures/ and
-          # .relay/, and no file, ignored or not, that the delivery wrote and does not commit.
+          # Nothing else in the checkout may differ from what is staged: with the paths above, no change
+          # outside lectures/ and .relay/, and no file, ignored or not, that the delivery does not name.
           left=$(git -C target status --porcelain --ignored --untracked-files=all | grep -v '^. ' || true)
           if [ -n "$left" ]; then
-            echo "::error::the checkout holds changes the delivery does not commit (outside lectures/ and .relay/, or not among the paths it names), so nothing is delivered:"
+            echo "::error::the checkout holds changes the delivery does not commit (outside lectures/ and .relay/, or inside them and not among the paths it names), so nothing is delivered:"
             echo "$left"
             exit 1
           fi
@@ -240,6 +248,16 @@ jobs:
             diff <(echo "$named") <(echo "$staged") || true
             exit 1
           fi
+          # What is staged must be the bytes the delivery wrote: a .gitattributes rule (text, eol, ident,
+          # working-tree-encoding) or LFS would commit other bytes, which the check after the merge would find
+          # only once the delivery had merged.
+          while IFS= read -r -d '' path; do
+            [ -f "target/$path" ] || continue
+            if [ "$(git -C target rev-parse ":$path")" != "$(git -C target hash-object --no-filters -- "$path")" ]; then
+              echo "::error::$path would be committed with other bytes than the delivery wrote, most likely by a rule in the target's .gitattributes (text, eol, ident or working-tree-encoding) or by LFS, so nothing is delivered"
+              exit 1
+            fi
+          done < paths.nul
           if [ -z "$staged" ]; then
             echo "Nothing to deliver: the target's main already holds the tree, so no pull request is opened."
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -270,14 +288,19 @@ jobs:
           SITE: ${{ inputs.site }}
           COMMIT: ${{ inputs.commit }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
+          # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
+          # (and any gh starts), through the environment.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
         run: |
           bot_id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)
-          # git pushes with the App's token through this step's environment.
-          export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          # git pushes with the App's token through this step's environment, after the hooks setting.
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_1="http.https://github.com/.extraheader"
           basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$basic"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $basic"
           jq -j .message plan.json > message.txt
           title=$(jq -r .title plan.json)
           pr=$(jq -r '.pr // empty' plan.json)
@@ -290,14 +313,14 @@ jobs:
           GIT_AUTHOR_DATE="$(jq -r .author.date plan.json)" \
           GIT_COMMITTER_NAME="${APP_SLUG}[bot]" \
           GIT_COMMITTER_EMAIL="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com" \
-            git -C target -c core.hooksPath=/dev/null commit -q --cleanup=verbatim -F "$PWD/message.txt"
+            git -C target commit -q --cleanup=verbatim -F "$PWD/message.txt"
           head=$(git -C target rev-parse HEAD)
           # Recorded before the push, so a run stopped during it still deletes the branch.
           {
             echo "head=$head"
             echo "branch=$branch"
           } >> "$GITHUB_OUTPUT"
-          git -C target -c core.hooksPath=/dev/null push -q origin "$branch"
+          git -C target push -q origin "$branch"
           {
             echo "The relay's delivery of the site \`$SITE\` from QuantEcon/lectures@$COMMIT${pr:+ (QuantEcon/lectures#$pr)}: the series' \`lectures/\` tree as the pool holds it at that commit, overlaid on \`main\` at $MADE_ON. $written files written and $deleted deleted (only files the last record, \`.relay/delivered.json\`, lists), in one commit recorded under the monorepo commit's author."
             echo
@@ -320,6 +343,11 @@ jobs:
           HEAD_SHA: ${{ steps.pr.outputs.head }}
           BRANCH: ${{ steps.pr.outputs.branch }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
+          # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
+          # (and any gh starts), through the environment.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
         run: |
           state=""
           for _ in $(seq 1 24); do
@@ -371,8 +399,13 @@ jobs:
           REPOSITORY: ${{ needs.target.outputs.repository }}
           NUMBER: ${{ steps.pr.outputs.number }}
           BRANCH: ${{ steps.pr.outputs.branch }}
+          # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
+          # (and any gh starts), through the environment.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
         run: |
-          # Only a pull request GitHub says is not merged is closed.
+          # Only a pull request GitHub reads as open is closed, and only what a read says is reported.
           state=""
           if [ -n "$NUMBER" ]; then
             for _ in 1 2 3; do
@@ -381,22 +414,30 @@ jobs:
               sleep 5
             done
           fi
-          if [ "$state" = MERGED ]; then
-            echo "::error::$REPOSITORY#$NUMBER is merged, though this run could not read its merge commit: it is left as it is and the delivery is not checked, so check it by hand (tools/relay diff --delivered)"
+          if [ -z "$NUMBER" ]; then
+            if gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH" > /dev/null; then
+              echo "outcome=deleted" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::no pull request was opened, and $BRANCH could not be deleted in $REPOSITORY: delete it by hand"
+              echo "outcome=left" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "$state" = MERGED ]; then
+            echo "::error::$REPOSITORY#$NUMBER is merged, though this run could not read its merge commit: it is left as it is, with its branch $BRANCH, and the delivery is not checked, so check it by hand (tools/relay diff --delivered) and delete the branch"
             echo "outcome=merged" >> "$GITHUB_OUTPUT"
-          elif [ -n "$NUMBER" ]; then
+          elif [ "$state" = CLOSED ]; then
+            echo "::warning::$REPOSITORY#$NUMBER was closed already, unmerged: its branch $BRANCH is left in $REPOSITORY, so delete it by hand"
+            echo "outcome=already-closed" >> "$GITHUB_OUTPUT"
+          elif [ "$state" = OPEN ]; then
             if gh pr close "$NUMBER" -R "$REPOSITORY" --delete-branch \
               --comment "Not merged: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID says why. A later dispatch makes the delivery again."; then
               echo "outcome=closed" >> "$GITHUB_OUTPUT"
             else
-              echo "::warning::could not close $REPOSITORY#$NUMBER: close it by hand, unmerged"
+              echo "::warning::could not close $REPOSITORY#$NUMBER: close it by hand, unmerged, and delete its branch $BRANCH"
               echo "outcome=open" >> "$GITHUB_OUTPUT"
             fi
-          elif gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH" > /dev/null; then
-            echo "outcome=deleted" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::could not delete $BRANCH in $REPOSITORY: delete it by hand"
-            echo "outcome=left" >> "$GITHUB_OUTPUT"
+            echo "::error::the state of $REPOSITORY#$NUMBER could not be read: it is left as it is, with its branch $BRANCH, so check by hand whether it merged"
+            echo "outcome=unknown" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check the series against the relay of the pool at the commit
@@ -432,6 +473,7 @@ jobs:
           DELIVER: ${{ steps.deliver.outcome }}
           CHANGED: ${{ steps.deliver.outputs.changed }}
           URL: ${{ steps.pr.outputs.url }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
           MERGED: ${{ steps.merge.outputs.merged }}
           MERGE: ${{ steps.merge.outcome }}
           CLOSE: ${{ steps.close.outputs.outcome }}
@@ -462,12 +504,17 @@ jobs:
             [ -z "$URL" ] || echo "- Pull request: $URL"
             if [ -n "$MERGED" ]; then
               echo "- Merged by rebase as $MERGED"
-            elif [ "$CLOSE" = merged ]; then
-              echo "- Merged, but its merge commit could not be read: not checked, so check it by hand"
-            elif [ "$CLOSE" = closed ]; then
-              echo "- Not merged ($MERGE), and closed"
-            elif [ -n "$URL" ]; then
-              echo "- Not merged ($MERGE), and not closed: close it by hand"
+            else
+              case "$CLOSE" in
+                merged) echo "- Merged, but its merge commit could not be read: not checked, so check it by hand; its branch $BRANCH is left in $REPOSITORY" ;;
+                closed) echo "- Not merged ($MERGE), and closed, with its branch" ;;
+                already-closed) echo "- Not merged: it was closed already, and its branch $BRANCH is left in $REPOSITORY" ;;
+                open) echo "- Not merged ($MERGE), and not closed: close it by hand, and delete its branch $BRANCH" ;;
+                unknown) echo "- Its state could not be read: check by hand whether it merged; its branch $BRANCH is left in $REPOSITORY" ;;
+                deleted) echo "- No pull request was opened, and its branch $BRANCH was deleted" ;;
+                left) echo "- No pull request was opened, and its branch $BRANCH is left in $REPOSITORY: delete it by hand" ;;
+                *) [ -z "$URL$BRANCH" ] || echo "- Not merged ($MERGE), and the cleanup did not run: check ${URL:-$BRANCH} by hand" ;;
+              esac
             fi
             if [ -f post-check.json ]; then
               echo "- The check after the delivery ($CHECK): $(jq '.equal' post-check.json) of $(jq '.files' post-check.json) files equal, $(jq '.unexplained + .explained' post-check.json) differences"
