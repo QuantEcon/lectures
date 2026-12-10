@@ -245,6 +245,7 @@ def test_switch_frees_the_series_mirror(make_repo, upstreams, fake_uv):
     assert recorded[SHARED_GPU] == {
         "canonical": "intermediate", "digest": sha256(GPU_V1.encode()),
         "sources": [{"series": "intermediate", "path": "_admonition/gpu.md"}, {"series": "jax", "path": "_admonition/gpu.md"}],
+        "old_paths": [{"series": "programming", "path": "_admonition/gpu.md"}],
     }
     assert recorded[SHARED_COMMON]["canonical"] == "intro"
     assert [i["series"] for i in recorded[SHARED_COMMON]["sources"]] == ["intro"]
@@ -419,6 +420,7 @@ def test_a_file_record_no_lecture_uses_becomes_the_pools(make_repo):
     assert assets(repo)["_static/names/old.png"] == {
         "canonical": "pool", "switched_at": {"series": "programming", "pin": repo.pin("programming"), "date": today()},
         "digest": sha256(b"an old figure"), "sources": [],
+        "old_paths": [{"series": "programming", "path": "_static/lecture_specific/names/old.png"}],
     }
     assert names_series(repo, "programming") == []
 
@@ -735,7 +737,12 @@ def test_a_new_copy_under_the_name_merged_renamed_or_removed(make_repo, remedy):
     assert "[autodiff] switched: canonical programming -> pool\n" in res.stdout
     watched = "[autodiff] watched: intermediate's copy stays recorded\n" in res.stdout
     assert watched == (remedy == "merged")
-    assert "[autodiff] watched: jax's copy stays recorded\n" in res.stdout
+    # jax's copy, unmerged, is an earlier version of the merged lecture: the
+    # switch keeps it watched and says it is not the pool's lecture (C2-6).
+    assert "[autodiff] watched: jax's copy stays recorded" + (
+        "; it is not the pool's lecture as it stands (an earlier version): the drift-check reports it as "
+        "information (`stale-copy`)" if remedy == "merged" else ""
+    ) + "\n" in res.stdout
     assert repo.pool("autodiff.md").read_text(encoding="utf-8") == text
     assert names_series(repo, "programming") == []
 
@@ -910,15 +917,14 @@ def test_switch_refuses_a_shared_file_no_other_series_holds_at_the_pools_version
     assert assets(repo)[SHARED_GPU]["sources"] == [stale[1], {"series": "jax", "path": "_admonition/gpu.md"}]
 
 
-def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
-    # R4 with a copy recorded as a different file under the name (`differs`):
-    # intermediate holds programming's growth, with its own figure under the
-    # figure's name, and jax's growth_jax uses programming's figure.
-    # programming redraws it (jax's copy falls behind), and intermediate then
-    # takes the redrawn figure. Its copy is at the pool's version, which
-    # promote judges afresh each run (the drift-check's `asset-caught-up`);
-    # the switch does too, before the refresh records it, so the file moves to
-    # intermediate, its row recorded as current.
+def differs_caught_up(make_repo):
+    """R4 with a copy recorded as a different file under the name
+    (`differs`): intermediate holds programming's growth, with its own figure
+    under the figure's name, and jax's growth_jax uses programming's figure.
+    programming redraws it (jax's copy falls behind), and intermediate then
+    takes the redrawn figure, before the refresh records it. Returns the
+    repo, the figure's path in the series and in the pool, and the file's
+    rows as the refresh left them."""
     fig = "_static/lecture_specific/growth/fig.png"
     shared = "_static/_shared/growth/fig.png"
     repo = promoted(estate(make_repo))
@@ -942,6 +948,16 @@ def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
     repo.move_pin("intermediate")
     assert (f"[asset-caught-up] lectures/{shared}: the intermediate copy now matches the pool's version"
             in repo.drift_check().stdout)
+    return repo, fig, shared, stale
+
+
+def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
+    # intermediate's copy, recorded as a different file under the name, is at
+    # the pool's version, which promote judges afresh each run (the
+    # drift-check's `asset-caught-up`); the switch does too, before the
+    # refresh records it, so the file moves to intermediate, its row recorded
+    # as current.
+    repo, fig, shared, stale = differs_caught_up(make_repo)
 
     res = repo.promote("--switch", "programming")
 
@@ -955,6 +971,28 @@ def test_a_shared_file_moves_to_a_different_file_that_caught_up(make_repo):
     assert record["sources"] == [{"series": "intermediate", "path": fig}, stale[2]]
     assert names_series(repo, "programming") == []
     assert repo.drift_check().returncode == 0
+
+
+def test_a_caught_up_different_file_in_a_series_left_out_is_not_read(make_repo):
+    # The same copy, with intermediate left out of the run (`--exclude`): the
+    # run does not read it, so it is not taken, and the refusal says so,
+    # rather than that intermediate holds a different file, whose remedy (a
+    # copy brought up to the pool's version upstream) is already met. Run
+    # without the exclusion, the switch takes it (above).
+    repo, _, shared, _ = differs_caught_up(make_repo)
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming", "--exclude", "intermediate")
+
+    assert res.returncode == 1
+    assert (f"       [lectures/{shared}] is canonical in programming and still used by growth_jax from other "
+            "series, and no other series it is recorded in holds the pool's version (intermediate's copy is not read "
+            "in this run; jax's copy is not the pool's version): bring a copy up to the pool's version upstream, so "
+            "the file has a source once programming is no longer read\n") in res.stderr
+    assert "holds a different file under the name" not in res.stderr
+    assert files(repo) == before
+    assert repo.promote("--switch", "programming").returncode == 0
+    assert assets(repo)[shared]["canonical"] == "intermediate"
 
 
 def test_switch_lists_what_it_leaves_guarded(make_repo):
@@ -1527,6 +1565,45 @@ def test_the_re_run_refuses_a_canonical_map_line_naming_the_series(make_repo):
     assert repo.drift_check().returncode == 0
 
 
+def test_a_series_that_owned_nothing_refuses_a_canonical_map_line_on_a_re_run(make_repo):
+    # A series that owned no lecture at its switch (its one lecture canonical
+    # in intro, its copy recorded there) has none switched from it, and no
+    # records once it is cut over. A sync/canonical.yml line naming it is
+    # still the line of a cut-over series: refused on a re-run, not passed
+    # over by the re-run's own path.
+    repo = make_repo(["intro", "programming"])
+    for series in repo.order:
+        repo.lecture(series, "lake", lecture_text("Lake"))
+        repo.toc(series, ["lake"])
+        assert repo.promote("--toc", series).returncode == 0
+    assert repo.drift_check("--accept-toc", *repo.order).returncode == 0
+    assert repo.entry("lake")["canonical"] == "intro"
+    assert repo.promote("--switch", "programming").returncode == 0
+    pin = repo.pin("programming")
+    assert names_series(repo, "programming") == []
+    assert "switched_at" not in repo.entry("lake")
+    repo.write_canonical_map({"lake": "programming"})
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == 1
+    assert res.stderr == (
+        "error: programming is cut over (`cutover:` in sync/manifest.yml), but sync/canonical.yml names it:\n"
+        "       [sync/canonical.yml] names programming for lake\n"
+        "       Remove the line: a cut-over series' lectures are the pool's and no run reads its copies, so a line "
+        "naming it settles no collision. Then run `tools/promote --switch programming` again.\n"
+        "       Nothing was written.\n"
+    )
+    assert files(repo) == before
+
+    (repo.root / "sync" / "canonical.yml").unlink()
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == (f"programming: already cut over at {pin} ({today()}), at its pin; no file in lectures/ "
+                          "changed\n")
+
+
 def last_source(make_repo):
     """intro and programming own lectures, and dp republishes programming's
     numba. intro is cut over, so programming is the last series that owns
@@ -1631,6 +1708,38 @@ def test_a_hand_written_mark_completes_the_switch(make_repo):
     assert path.read_text(encoding="utf-8") == plain.replace(stanza, block.replace(typo, pin))
     assert repo.entry("numba")["canonical"] == "pool"
     assert repo.drift_check().returncode == 0
+
+
+def test_a_hand_written_mark_beside_a_canonical_map_line_meets_r2(make_repo):
+    # A mark written by hand beside the records is a first switch, not yet
+    # done: a sync/canonical.yml line naming the series meets R2, with R2's
+    # remedy (settle the collision upstream, then delete the line), as it
+    # would with no mark. The remedy for a cut-over series' line (remove it)
+    # would leave the collision unsettled and the lecture interim.
+    repo = promoted(estate(make_repo))
+    repo.lecture("programming", "mccall_model", lecture_text("A different McCall"))
+    repo.write_canonical_map({"mccall_model": "programming"})
+    assert repo.promote("mccall_model").returncode == 0
+    assert repo.entry("mccall_model")["interim"] is True
+    unmarked = repo.promote("--switch", "programming")
+    path = repo.root / "sync" / "manifest.yml"
+    stanza = "  programming:\n    repo: test/programming\n"
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        stanza, stanza + f"    cutover: {{date: '2026-12-10', pin: {repo.pin('programming')}}}\n"), encoding="utf-8")
+    before = files(repo)
+
+    res = repo.promote("--switch", "programming")
+
+    assert res.returncode == unmarked.returncode == 1
+    assert res.stderr == unmarked.stderr == (
+        "error: programming cannot be switched yet, so nothing was written:\n"
+        "       [sync/canonical.yml] names programming for mccall_model: settle the collision it settles upstream "
+        "(a rename or a merge) and delete the line first, since after the switch no series' copy competes for the "
+        "name\n"
+        "       [lectures/mccall_model.md] is interim: canonical in programming over differing copies "
+        "(intermediate) by sync/canonical.yml; settle the collision upstream first\n"
+    )
+    assert files(repo) == before
 
 
 def test_a_hand_written_mark_beside_lagging_pins_says_to_take_its_line_out(make_repo):

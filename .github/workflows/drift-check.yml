@@ -91,9 +91,11 @@ env:
   # last one listed, left with its own promotion (QuantEcon/project-monorepo#24).
   # A series with entries in the pool must not be listed: a refresh fails an
   # entry whose canonical series is excluded once that series' pin moves. A
-  # consumer (`dp`) is never listed: it cannot collide, and a refresh that
-  # excluded it would erase the `superseded` rows a `--toc dp` run writes
-  # (#19). With the list empty, the flag is left off.
+  # consumer (`dp`) is never listed: it cannot collide, so leaving it out gains
+  # nothing. A refresh keeps an excluded series' rows as they are, `superseded`
+  # rows among them, and its pins, so its copies are simply not re-read until
+  # it is listed no longer (#19; QuantEcon/project-monorepo#104, O1). With the
+  # list empty, the flag is left off.
   PROMOTE_EXCLUDE: ''
 
 jobs:
@@ -120,6 +122,10 @@ jobs:
           # A workflow_run event carries the default branch's current commit,
           # which already includes the pins the sync just pushed.
           ref: ${{ github.event_name == 'workflow_run' && github.event.repository.default_branch || github.ref }}
+          # The whole history: the check reads every version a pool lecture or
+          # file has had, so that a watched copy at an earlier one is behind the
+          # pool (stale-copy), not edited on its own (QuantEcon/project-monorepo#104).
+          fetch-depth: 0
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6

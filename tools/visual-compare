@@ -1,0 +1,952 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["playwright==1.65.3", "pillow", "numpy"]
+# ///
+"""tools/visual-compare — screenshot two builds of a site page by page and diff them.
+
+A content comparison (tools/site-compare) reads the pages' HTML and skips
+``_static/``, so a page whose HTML is right but which looks broken (a
+stylesheet, script or font that fails to load, a missing logo, a theme option
+set differently) would pass it. This closes that gap: it loads each page in a
+browser (Playwright's Chromium), screenshots it at a desktop and a phone
+width, and compares the shots, the ``<head>``'s assets and every ``_static/``
+file the pages load (QuantEcon/project-monorepo#80; first run by hand on dp's
+cutover candidate on 2026-12-05).
+
+Each side is a URL or a local directory. A local directory is served by an
+in-process HTTP server on 127.0.0.1 under ``/<prefix>/``, from a temporary
+folder holding a symlink to it (the tree itself is never touched), so
+root-relative links resolve as on GitHub Pages. The server stops when the tool
+exits. It binds a local port and launches Chromium, so in a sandbox it runs
+with the sandbox off.
+
+Per page and width (default 1280 and 390 px, viewport 900 px tall), each side
+is loaded in a fresh browser context: wait for network idle, then MathJax
+(``MathJax.startup.promise``) and ``document.fonts.ready``, scroll to the
+bottom and back, instantly (the theme's smooth scrolling otherwise leaves the
+fixed toolbar part-way down the shot), wait for every ``<img>``, then a fixed
+settle delay; then a full-page screenshot with animations disabled. Recorded
+per capture: failed requests (status >= 400 or network errors), console
+errors and page errors, the page's scroll height and width, broken images,
+the font faces loaded, MathJax containers and errors, theme landmarks
+(toolbar, logo, sidebar, page toc, launch and download buttons ...) present
+and visible with their boxes, a few computed styles, icon counts, every
+``_static/`` request, and the status of every same-site download link (PDF,
+notebook, source).
+
+Per pair: the raw pixel diff (the shorter shot padded with magenta so missing
+height counts), as a share of pixels, with its main bands; a shift-aligned
+diff (rows hashed, runs of identical rows aligned with difflib) giving the
+regions that changed, robust to content moving down the page; a ``<head>``
+comparison (stylesheet, script, preload and icon URLs and their ``?digest=``
+and ``?v=`` values, a repeated tag counted and kept in its place in the order,
+inline scripts, meta tags, generator strings); and at
+the end every ``_static/`` file requested on both sides is fetched from both
+and its bytes compared (SHA-256). A failed request or console error is
+classified as on one side only, or on both, by its path relative to each
+side's address.
+
+The browser, Pillow and NumPy are imported only when a comparison runs: the
+head comparison, the diff statistics, the classification and the report are
+plain functions (tools/tests/test_visual_compare.py).
+
+Usage
+-----
+    tools/visual-compare --reference URL|DIR --candidate URL|DIR --pages a.html,b.html --out DIR
+        [--candidate-only c.html] [--prefix lecture-dp] [--site-url URL] [--widths 1280,390]
+        [--viewport-height 900] [--settle-ms 1500] [--tolerance 0] [--sbs-scale 0.5]
+        [--max-regions 12] [--ref-label TEXT] [--cand-label TEXT] [--install-browser]
+
+``--install-browser`` first installs the Chromium build the pinned Playwright
+drives (``playwright install chromium``, into Playwright's own cache), which a
+first run needs. For example, dp's live site against a release, extracted:
+
+    tools/visual-compare --install-browser \\
+        --reference https://quantecon.github.io/lecture-dp/ --candidate /path/to/release/site \\
+        --ref-label 'live' --cand-label 'candidate' \\
+        --pages intro.html,short_path.html,status.html --candidate-only mccall_risk.html --out visual-dp
+
+A side compared with itself gives 0 differing pixels (the noise floor, 16 of
+16 pairs on 2026-12-05), so every difference reported is real.
+
+Outputs under ``--out``::
+
+    shots/{ref,cand}/<page>@<w>.png     full-page screenshots
+    sbs/<page>@<w>.png                  reference | candidate | diff, scaled
+                                        (changed regions boxed in orange)
+    sbs-parts/<page>@<w>-NN.png         the same cut into readable segments
+    top/<page>@<w>.png                  first viewport, full resolution
+    regions/<page>@<w>-NN.png           each aligned changed region, ref | cand,
+                                        full resolution (largest --max-regions)
+    contact-sheet.png                   every side-by-side, downscaled
+    results.json                        everything measured
+    summary.md                          tables generated from results.json
+
+``<page>`` is the page less its ``.html``, percent-encoded, so a page in a
+subfolder gets a flat name: ``sub/page.html`` at 390 px is ``sub%2Fpage@390``.
+
+Exits 0 when done (a difference is a finding, not a failure) and 2 on a
+usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import functools
+import hashlib
+import html.parser
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+PAD = (255, 0, 255)          # fills the shorter screenshot: missing height counts as a difference
+BOX = (255, 140, 0)          # aligned changed-region boxes
+GREY = (190, 190, 190)
+BAND_GAP = 24                # differing rows this close together are one band
+MERGE_GAP = 40               # an equal run of fewer rows joins the changed regions either side
+
+LANDMARKS = {
+    "toolbar": ".qe-toolbar",
+    "toolbar_qelogo": ".btn__qelogo",
+    "toolbar_search": ".btn__search",
+    "toolbar_fullscreen": ".btn__fullscreen",
+    "toolbar_contrast": ".btn__contrast",
+    "launch_button": "li.launch, .launch",
+    "download_pdf_book": ".download-pdf-book",
+    "download_pdf_file": ".download-pdf-file",
+    "sidebar": ".qe-sidebar",
+    "sidebar_nav": ".qe-sidebar__nav",
+    "logo_img": "img.logo-img",
+    "page_toc": ".qe-page__toc",
+    "page_header": ".qe-page__header",
+    "last_changed": ".qe-page__header-changed",
+    "notebook_header": "#qe-notebook-header",
+    "content": ".qe-page__content",
+    "footer": ".qe-page__footer",
+    "back_to_top": ".back-to-top-btn",
+}
+STYLE_PROBES = {
+    "body": ["fontFamily", "fontSize", "color", "backgroundColor"],
+    "h1": ["fontFamily", "fontSize", "fontWeight", "color"],
+    ".qe-toolbar": ["backgroundColor", "height", "position"],
+    ".qe-sidebar": ["width", "backgroundColor", "position"],
+    ".qe-page__content": ["maxWidth", "fontSize"],
+    ".qe-page__content a.reference": ["color"],
+    "div.highlight pre": ["fontFamily", "fontSize", "backgroundColor"],
+    "img.logo-img": ["width", "height"],
+}
+
+PROBE_JS = """([landmarks, styles]) => {
+  const vis = el => !!el && el.getClientRects().length > 0
+      && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+  const lm = {};
+  for (const [k, sel] of Object.entries(landmarks)) {
+    const el = document.querySelector(sel);
+    if (!el) { lm[k] = null; continue; }
+    const r = el.getBoundingClientRect();
+    lm[k] = {visible: vis(el), box: [Math.round(r.x), Math.round(r.y + window.scrollY), Math.round(r.width), Math.round(r.height)],
+             text: (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60)};
+  }
+  const st = {};
+  for (const [sel, props] of Object.entries(styles)) {
+    const el = document.querySelector(sel);
+    st[sel] = el ? Object.fromEntries(props.map(p => [p, getComputedStyle(el)[p]])) : null;
+  }
+  const imgs = [...document.images];
+  const fonts = [...document.fonts];
+  const ff = f => `${f.family.replace(/["']/g, '')} ${f.weight} ${f.style}`;
+  const links = [...document.querySelectorAll('a[href]')].map(a => a.href)
+      .filter(h => /\\.(pdf|ipynb|md|py|zip|csv|txt)(\\?|#|$)/i.test(h));
+  return {
+    title: document.title,
+    h1: (document.querySelector('h1') || {}).textContent || null,
+    scrollHeight: document.documentElement.scrollHeight,
+    scrollWidth: document.documentElement.scrollWidth,
+    images: imgs.length,
+    broken_images: imgs.filter(i => i.getAttribute('src') && i.complete && i.naturalWidth === 0).map(i => i.getAttribute('src')),
+    fonts_loaded: [...new Set(fonts.filter(f => f.status === 'loaded').map(ff))].sort(),
+    fonts_failed: [...new Set(fonts.filter(f => f.status === 'error').map(ff))].sort(),
+    stylesheets: document.styleSheets.length,
+    mjx_containers: document.querySelectorAll('mjx-container').length,
+    mjx_errors: document.querySelectorAll('mjx-merror, .MathJax_Error').length,
+    raw_tex_left: (document.querySelector('.qe-page__content') || document.body).innerText.split('\\\\begin{').length - 1,
+    fa_icons: document.querySelectorAll('svg.svg-inline--fa').length,
+    feather_icons: document.querySelectorAll('svg.feather').length,
+    download_links: [...new Set(links)],
+    landmarks: lm,
+    styles: st,
+  };
+}"""
+
+SETTLE_JS = """async () => {
+  const out = {};
+  if (window.MathJax && MathJax.startup && MathJax.startup.promise) {
+    await MathJax.startup.promise; out.mathjax = MathJax.version || 'ready';
+  } else out.mathjax = 'absent';
+  await document.fonts.ready;
+  // the theme sets html{scroll-behavior:smooth} whatever prefers-reduced-motion says, so a
+  // scroll back to the top can still be animating at the screenshot, and the fixed toolbar is
+  // then drawn part-way down a full-page shot (seen 2026-12-05): scroll instantly instead
+  document.documentElement.style.scrollBehavior = 'auto';
+  const step = Math.max(200, window.innerHeight - 100);
+  for (let y = 0; y < document.documentElement.scrollHeight; y += step) {
+    window.scrollTo({top: y, behavior: 'instant'}); await new Promise(r => setTimeout(r, 40));
+  }
+  window.scrollTo({top: 0, behavior: 'instant'});
+  for (let k = 0; k < 50 && window.scrollY !== 0; k++) {
+    window.scrollTo({top: 0, behavior: 'instant'}); await new Promise(r => setTimeout(r, 40));
+  }
+  await Promise.all([...document.images].filter(i => !i.complete).map(i =>
+    new Promise(r => { i.addEventListener('load', r); i.addEventListener('error', r); setTimeout(r, 15000); })));
+  await document.fonts.ready;
+  return out;
+}"""
+
+
+# ----------------------------------------------------------------- addresses
+
+def site_rel(url, base):
+    """The path of ``url`` relative to the site's address ``base``, or None
+    when it is elsewhere."""
+    if not base or not url.startswith(base):
+        return None
+    return urllib.parse.urlsplit(url[len(base):]).path
+
+
+def has_pages(path: Path) -> bool:
+    """Whether a local side holds HTML pages to serve."""
+    return (path / "index.html").exists() or any(path.glob("*.html"))
+
+
+def stem_of(page_name, width):
+    """The file-name stem of a page's images at a width: the page less its
+    ``.html``, percent-encoded with nothing kept safe, so a page in a
+    subfolder lands in the output folders under a flat name (``sub/page.html``
+    is ``sub%2Fpage@390``; the folders main() makes have no subfolders) and
+    no two pages share one."""
+    return urllib.parse.quote(page_name.removesuffix(".html"), safe="") + f"@{width}"
+
+
+# ----------------------------------------------------------------- <head>
+
+class _Head(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.in_head, self.done, self.in_script = False, False, False
+        self.assets, self.inline, self.meta, self._buf = [], [], {}, []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "head":
+            self.in_head = True
+        if not self.in_head or self.done:
+            return
+        if tag == "link" and a.get("href"):
+            rel = (a.get("rel") or "").lower()
+            if "stylesheet" in rel or "preload" in rel or "icon" in rel:
+                kind = "css" if "stylesheet" in rel else ("preload" if "preload" in rel else "icon")
+                self.assets.append((kind, a["href"]))
+            elif rel in ("canonical",):
+                self.meta["link:canonical"] = a["href"]
+        elif tag == "script":
+            if a.get("src"):
+                self.assets.append(("js", a["src"]))
+            else:
+                self.in_script, self._buf = True, []
+        elif tag == "meta":
+            key = a.get("name") or a.get("property")
+            if key:
+                self.meta[key] = a.get("content") or a.get("context")
+
+    def handle_data(self, data):
+        if self.in_script:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self.in_script:
+            self.in_script = False
+            self.inline.append("".join(self._buf).strip())
+        if tag == "head":
+            self.done = True
+
+
+def parse_head(raw):
+    p = _Head()
+    p.feed(raw[: raw.find("</head>") + 7] if "</head>" in raw else raw)
+    return p
+
+
+def compare_heads(raw_ref, raw_cand):
+    """The two pages' ``<head>``: each stylesheet, script, preload and icon
+    by its address less its query (the same, its query differing, on each
+    side a different number of times, or on one side only), whether the
+    shared ones come in the same order, repeats included, the inline
+    scripts, the meta tags that differ and the generator. A tag repeated
+    is counted, not collapsed: a script loaded twice runs twice."""
+    a, b = parse_head(raw_ref), parse_head(raw_cand)
+
+    def tags(assets):
+        out = []
+        for kind, url in assets:
+            s = urllib.parse.urlsplit(url)
+            out.append(((kind, s.scheme + "://" + s.netloc + s.path if s.netloc else s.path), s.query))
+        return out
+
+    def index(seq):
+        out = {}
+        for key, query in seq:
+            out.setdefault(key, []).append(query)
+        return out
+
+    ta, tb = tags(a.assets), tags(b.assets)
+    ia, ib = index(ta), index(tb)
+
+    def queries(qs):
+        return ", ".join(f"?{q}" for q in qs)
+
+    res = {"same": [], "query_differs": [], "count_differs": [], "only_ref": [], "only_cand": []}
+    for k in ia.keys() | ib.keys():
+        label = f"{k[0]} {k[1]}"
+        qa, qb = ia.get(k, []), ib.get(k, [])
+        if not qb:
+            res["only_ref"] += [label + (f"?{q}" if q else "") for q in qa]
+        elif not qa:
+            res["only_cand"] += [label + (f"?{q}" if q else "") for q in qb]
+        elif len(qa) != len(qb):
+            res["count_differs"].append(f"{label}: {len(qa)} -> {len(qb)}"
+                                        + (f" ({queries(qa)} -> {queries(qb)})" if any(qa + qb) else ""))
+        elif qa != qb:
+            res["query_differs"].append(f"{label}: {queries(qa)} -> {queries(qb)}")
+        else:
+            res["same"] += [label + (f"?{q}" if q else "") for q in qa]
+    for v in res.values():
+        v.sort()
+    res["order_same"] = [k for k, _ in ta if k in ib] == [k for k, _ in tb if k in ia]
+    ha = [hashlib.sha256(s.encode()).hexdigest()[:12] for s in a.inline]
+    hb = [hashlib.sha256(s.encode()).hexdigest()[:12] for s in b.inline]
+    res["inline_scripts"] = {"ref": len(ha), "cand": len(hb), "identical": ha == hb,
+                             "only_ref": [s[:160] for s, h in zip(a.inline, ha) if h not in hb],
+                             "only_cand": [s[:160] for s, h in zip(b.inline, hb) if h not in ha]}
+    res["meta_differs"] = {k: [a.meta.get(k), b.meta.get(k)] for k in a.meta.keys() | b.meta.keys()
+                           if a.meta.get(k) != b.meta.get(k)}
+    res["generator"] = [a.meta.get("generator"), b.meta.get("generator")]
+    res["digests"] = {"ref": sorted({q for _, q in ta if "digest=" in q}),
+                      "cand": sorted({q for _, q in tb if "digest=" in q})}
+    return res
+
+
+# ----------------------------------------------------------------- diff statistics
+
+def bands(rows, gap=BAND_GAP):
+    """The bands of differing rows, largest first: ``rows`` is each differing
+    row in order as (y, first differing column, last + 1, differing pixels),
+    and rows at most ``gap`` apart are one band, with its rows, its columns
+    and its pixels."""
+    out = []
+    for y, x0, x1, n in rows:
+        if out and y - (out[-1]["y"][1] - 1) <= gap:
+            b = out[-1]
+            b["y"][1] = y + 1
+            b["x"] = [min(b["x"][0], x0), max(b["x"][1], x1)]
+            b["pixels"] += n
+        else:
+            out.append({"y": [y, y + 1], "x": [x0, x1], "pixels": n})
+    out.sort(key=lambda b: -b["pixels"])
+    return out
+
+
+def raw_summary(pixels, width, height, band_list, bbox):
+    """The raw diff's statistics: the share of differing pixels, their
+    number and bounding box, and the eight largest bands."""
+    return {"pct": round(100.0 * pixels / (width * height), 3), "pixels": pixels,
+            "bbox": list(bbox) if bbox else None, "bands": band_list[:8], "n_bands": len(band_list)}
+
+
+def row_runs(hashes):
+    """Rows as runs of identical rows: each run's (hash, length), and each
+    run's first row, with the number of rows last."""
+    toks, starts, i = [], [], 0
+    while i < len(hashes):
+        j = i
+        while j < len(hashes) and hashes[j] == hashes[i]:
+            j += 1
+        toks.append((hashes[i], j - i))
+        starts.append(i)
+        i = j
+    starts.append(len(hashes))
+    return toks, starts
+
+
+def align_rows(hashes_a, hashes_b, merge_gap=MERGE_GAP):
+    """The regions that differ once identical runs of rows are aligned
+    (robust to content moving down the page), each as its rows on both sides;
+    an equal run of fewer than ``merge_gap`` rows between two changes joins
+    them into one region."""
+    ta, sa = row_runs(hashes_a)
+    tb, sb = row_runs(hashes_b)
+    sm = difflib.SequenceMatcher(None, ta, tb, autojunk=len(ta) + len(tb) > 40000)
+    regions = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        y = (sa[i1], sa[i2], sb[j1], sb[j2])
+        if tag == "equal":
+            if regions and (y[1] - y[0]) < merge_gap:
+                regions[-1]["_gap"] = True   # a small equal run: the next change joins this region
+            continue
+        if regions and regions[-1].get("_gap"):
+            r = regions[-1]
+            r["ref"][1], r["cand"][1] = y[1], y[3]
+            r["_gap"] = False
+        else:
+            regions.append({"ref": [y[0], y[1]], "cand": [y[2], y[3]], "_gap": False})
+    for r in regions:
+        r.pop("_gap", None)
+        r["ref"] = [int(v) for v in r["ref"]]
+        r["cand"] = [int(v) for v in r["cand"]]
+        r["rows"] = max(r["ref"][1] - r["ref"][0], r["cand"][1] - r["cand"][0])
+    return regions
+
+
+def aligned_summary(regions, height_a, height_b):
+    """The aligned diff's statistics: the rows its regions span (the longer
+    side of each) and their share of the taller shot."""
+    changed = sum(r["rows"] for r in regions)
+    return {"changed_rows": changed, "changed_rows_pct": round(100.0 * changed / max(height_a, height_b), 2),
+            "regions": regions}
+
+
+# ----------------------------------------------------------------- classification
+
+def error_keys(rec, base):
+    """A capture's failed requests and console and page errors, with the
+    side's address replaced by ``<site>/`` and its origin by ``<host>``, so
+    the same failure on both sides compares equal."""
+    s = urllib.parse.urlsplit(base)
+    origin = f"{s.scheme}://{s.netloc}"
+
+    def fix(u):
+        return u.replace(base, "<site>/").replace(origin, "<host>")
+    out = set()
+    for f in rec["failed"]:
+        out.add(f"failed {f.get('status') or f.get('error')} {fix(f['url'])}")
+    for e in rec["console_errors"] + rec["page_errors"]:
+        # the status text differs by server ('404 ()' on Pages, '404 (File not found)' locally)
+        out.add(f"error {fix(e).replace(' (File not found)', ' ()')}")
+    return out
+
+
+def one_sided(res):
+    """Each failed request or console or page error that one side of a pair
+    shows and the other doesn't, as (page, width, side, what)."""
+    out = []
+    for p in res["pairs"]:
+        r, c = p.get("ref"), p["cand"]
+        if not r:
+            continue
+        a, b = error_keys(r, res["reference"]), error_keys(c, res["candidate"])
+        out += [(p["page"], p["width"], "reference", s) for s in sorted(a - b)]
+        out += [(p["page"], p["width"], "candidate", s) for s in sorted(b - a)]
+    return out
+
+
+def static_requested(pairs):
+    """The ``_static/`` paths each side requested over the paired pages:
+    those both requested (their bytes are compared), and each side's own."""
+    sr = set().union(*[set(p["ref"]["static"]) for p in pairs if p.get("ref")])
+    sc = set().union(*[set(p["cand"]["static"]) for p in pairs if p.get("ref")])
+    return sr & sc, {"ref": sorted(sr - sc), "cand": sorted(sc - sr)}
+
+
+# ----------------------------------------------------------------- report
+
+def short(u, n=110):
+    return u if len(u) <= n else u[: n - 3] + "..."
+
+
+def summary_markdown(res):
+    """summary.md: the tables and lists, from results.json's content."""
+    L = [f"# Visual comparison: {res['ref_label']} vs {res['cand_label']}", "",
+         f"Run {res['started']} - {res['finished']}. Reference `{res['reference']}`; candidate `{res['candidate']}`.",
+         f"Tolerance {res['tolerance']} (per channel); settle {res['settle_ms']} ms; viewport height {res['viewport_height']}.", "",
+         "| page | width | ref h | cand h | raw diff % | aligned changed rows % | regions | failed (ref/cand) | console err (ref/cand) | broken img (ref/cand) | mjx err (ref/cand) |",
+         "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for p in res["pairs"]:
+        r, c = p.get("ref"), p["cand"]
+        rf = len(r["failed"]) if r else "-"
+        rc = len(r["console_errors"]) + len(r["page_errors"]) if r else "-"
+        rb = len(r["probe"]["broken_images"]) if r else "-"
+        rm = r["probe"]["mjx_errors"] if r else "-"
+        diff = p.get("raw", {}).get("pct", "-")
+        al = p.get("aligned", {}).get("changed_rows_pct", "-")
+        nreg = len(p.get("aligned", {}).get("regions", [])) if p.get("aligned") else "-"
+        L.append(f"| {p['page']} | {p['width']} | {r['probe']['scrollHeight'] if r else '-'} | {c['probe']['scrollHeight']} | {diff} | {al} | {nreg} | "
+                 f"{rf}/{len(c['failed'])} | {rc}/{len(c['console_errors']) + len(c['page_errors'])} | {rb}/{len(c['probe']['broken_images'])} | {rm}/{c['probe']['mjx_errors']} |")
+    off = [f"{p['page']}@{p['width']} {s}: {p[s]['scroll_y_at_shot']}" for p in res["pairs"] for s in ("ref", "cand")
+           if p.get(s) and p[s].get("scroll_y_at_shot")]
+    L += ["", "Captures not scrolled to the top at the screenshot (fixed toolbar drawn lower): " + ("; ".join(off) if off else "none.")]
+    L += ["", "## On one side only: failed requests and console/page errors", "",
+          "Paths are relative to each side's base, so a difference here is a difference between the builds.", ""]
+    sided = one_sided(res)
+    L += [f"- {page}@{width} {side} only: {short(s, 220)}" for page, width, side, s in sided] or ["None."]
+    L += ["", "## All failed requests and console errors", ""]
+    any_ = False
+    for p in res["pairs"]:
+        for side in ("ref", "cand"):
+            rec = p.get(side)
+            if not rec:
+                continue
+            for f in rec["failed"]:
+                any_ = True
+                L.append(f"- {p['page']}@{p['width']} {side}: {f.get('status') or f.get('error')} {short(f['url'])}")
+            for e in rec["console_errors"] + rec["page_errors"]:
+                any_ = True
+                L.append(f"- {p['page']}@{p['width']} {side} console: {short(e, 200)}")
+    if not any_:
+        L.append("None.")
+    L += ["", "## Aligned changed regions (ref rows -> cand rows, x range)", ""]
+    for p in res["pairs"]:
+        if not p.get("aligned"):
+            continue
+        regs = p["aligned"]["regions"]
+        L.append(f"- **{p['page']}@{p['width']}**: " + ("none" if not regs else "; ".join(
+            f"ref {r['ref'][0]}-{r['ref'][1]} -> cand {r['cand'][0]}-{r['cand'][1]}, x {r['x'][0]}-{r['x'][1]}" for r in regs[:15]))
+            + (f" (+{len(regs) - 15} more)" if len(regs) > 15 else ""))
+    L += ["", "## Landmarks, fonts, icons, styles (differences only)", ""]
+    for p in res["pairs"]:
+        if not p.get("ref"):
+            continue
+        a, b = p["ref"]["probe"], p["cand"]["probe"]
+        diffs = []
+        for k in LANDMARKS:
+            x, y = a["landmarks"].get(k), b["landmarks"].get(k)
+            if (x is None) != (y is None) or (x and y and (x["visible"] != y["visible"] or x.get("text") != y.get("text"))):
+                diffs.append(f"landmark {k}: {x} -> {y}")
+            elif x and y and (x["box"][2:] != y["box"][2:] or x["box"][0] != y["box"][0]):
+                diffs.append(f"landmark {k} box {x['box']} -> {y['box']}")
+        for sel in STYLE_PROBES:
+            if a["styles"].get(sel) != b["styles"].get(sel):
+                diffs.append(f"style {sel}: {a['styles'].get(sel)} -> {b['styles'].get(sel)}")
+        for k in ("fonts_loaded", "fonts_failed", "fa_icons", "feather_icons", "stylesheets", "images", "mjx_containers", "title", "h1", "scrollWidth"):
+            if a[k] != b[k]:
+                diffs.append(f"{k}: {a[k]} -> {b[k]}")
+        dl_a, dl_b = p["ref"]["download_checks"], p["cand"]["download_checks"]
+        if dl_a or dl_b:
+            diffs.append(f"download links: ref {dl_a} | cand {dl_b}")
+        L.append(f"- **{p['page']}@{p['width']}**: " + ("no differences" if not diffs else ""))
+        L += [f"  - {short(str(d), 400)}" for d in diffs]
+    L += ["", "## <head> comparison (per page, first width)", ""]
+    for p in res["pairs"]:
+        h = p.get("head")
+        if not h:
+            continue
+        L.append(f"- **{p['page']}**: {len(h['same'])} assets identical incl. query; order same: {h['order_same']}; "
+                 f"inline scripts identical: {h['inline_scripts']['identical']}; generator {h['generator']}")
+        for k in ("query_differs", "count_differs", "only_ref", "only_cand"):
+            for s in h[k]:
+                L.append(f"  - {k}: {s}")
+        for s in h["inline_scripts"]["only_ref"]:
+            L.append(f"  - inline only in ref: `{s[:120]}`")
+        for s in h["inline_scripts"]["only_cand"]:
+            L.append(f"  - inline only in cand: `{s[:120]}`")
+        for k, v in sorted(h["meta_differs"].items()):
+            L.append(f"  - meta {k}: {v[0]!r} -> {v[1]!r}")
+    L += ["", "## _static assets requested on both sides", ""]
+    a = res.get("assets", {})
+    same = sum(1 for v in a.values() if v["identical"])
+    L.append(f"{same} of {len(a)} byte-identical.")
+    for rel, v in sorted(a.items()):
+        if not v["identical"]:
+            L.append(f"- differs: `{rel}` ref {v['ref']} cand {v['cand']}")
+    only = res.get("static_only", {})
+    for side in ("ref", "cand"):
+        if only.get(side):
+            L.append(f"- requested only on {side}: " + ", ".join(f"`{x}`" for x in only[side]))
+    return "\n".join(L) + "\n"
+
+
+def write_summary(res, path: Path):
+    path.write_text(summary_markdown(res), encoding="utf-8")
+
+
+# ----------------------------------------------------------------- serving
+
+class _Quiet(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map,
+                      ".woff2": "font/woff2", ".woff": "font/woff", ".ttf": "font/ttf",
+                      ".svg": "image/svg+xml", ".mjs": "text/javascript", ".js": "text/javascript",
+                      ".ipynb": "application/x-ipynb+json", ".md": "text/markdown"}
+
+    def log_message(self, *args):
+        pass
+
+
+class _Server(http.server.ThreadingHTTPServer):
+    # the default listen backlog (5) drops Chromium's parallel connections
+    # (seen as net::ERR_CONNECTION_RESET on a _static/ script, 2026-12-05)
+    request_queue_size = 128
+    daemon_threads = True
+
+
+def resolve_side(spec, prefix, servers):
+    """A URL stays as it is (with a trailing slash); a directory is served under /<prefix>/."""
+    if spec.startswith(("http://", "https://")):
+        return spec if spec.endswith("/") else spec + "/"
+    root = tempfile.mkdtemp(prefix="visual-compare-")
+    os.symlink(Path(spec).resolve(), os.path.join(root, prefix))
+    httpd = _Server(("127.0.0.1", 0), functools.partial(_Quiet, directory=root))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    servers.append(httpd)
+    return f"http://127.0.0.1:{httpd.server_address[1]}/{prefix}/"
+
+
+# ----------------------------------------------------------------- images (Pillow, NumPy)
+
+def pad_to(im, w, h):
+    from PIL import Image
+    if im.size == (w, h):
+        return im
+    out = Image.new("RGB", (w, h), PAD)
+    out.paste(im, (0, 0))
+    return out
+
+
+def raw_diff(a, b, tol):
+    """The raw pixel diff of two shots, padded to the larger: its statistics
+    (raw_summary), the diff panel and the two padded shots."""
+    import numpy as np
+    from PIL import Image, ImageChops
+    w, h = max(a.width, b.width), max(a.height, b.height)
+    a, b = pad_to(a, w, h), pad_to(b, w, h)
+    d = ImageChops.difference(a, b)
+    r, g, bb = d.split()
+    m = ImageChops.lighter(ImageChops.lighter(r, g), bb).point(lambda v: 255 if v > tol else 0)
+    mask = np.asarray(m) > 0
+    rows = []
+    for y in np.flatnonzero(mask.any(axis=1)):
+        xs = np.flatnonzero(mask[y])
+        rows.append((int(y), int(xs[0]), int(xs[-1]) + 1, int(len(xs))))
+    stats = raw_summary(int(mask.sum()), w, h, bands(rows), m.getbbox())
+    faded = Image.blend(b, Image.new("RGB", b.size, (255, 255, 255)), 0.75)
+    panel = Image.composite(Image.new("RGB", b.size, (220, 0, 0)), faded, m)
+    return stats, panel, a, b
+
+
+def row_hashes(im):
+    import numpy as np
+    arr = np.asarray(im)
+    v = arr.reshape(arr.shape[0], -1)
+    return [hash(v[i].tobytes()) for i in range(v.shape[0])]
+
+
+def aligned_diff(a, b, merge_gap=MERGE_GAP):
+    """The shift-aligned diff of two shots: align_rows on their rows, each
+    region's differing columns, and aligned_summary."""
+    import numpy as np
+    regions = align_rows(row_hashes(a), row_hashes(b), merge_gap)
+    aa, ab = np.asarray(a), np.asarray(b)
+    for r in regions:
+        ra, rb = aa[r["ref"][0]:r["ref"][1]], ab[r["cand"][0]:r["cand"][1]]
+        h, w = r["rows"], max(aa.shape[1], ab.shape[1])
+        pa = np.full((h, w, 3), 255, np.uint8)
+        pb = pa.copy()
+        pa[:len(ra), :ra.shape[1]] = ra
+        pb[:len(rb), :rb.shape[1]] = rb
+        cols = np.flatnonzero((pa != pb).any(axis=2).any(axis=0))
+        r["x"] = [int(cols[0]), int(cols[-1] + 1)] if len(cols) else [0, w]
+    return aligned_summary(regions, a.height, b.height)
+
+
+def font(size):
+    from PIL import ImageFont
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def scale(im, s):
+    from PIL import Image
+    if s == 1:
+        return im
+    return im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.BOX)
+
+
+def side_by_side(panels, labels, s=1.0, header=30, gap=10, boxes=None):
+    from PIL import Image, ImageDraw
+    sc = [scale(p, s) for p in panels]
+    w = sum(p.width for p in sc) + gap * (len(sc) - 1)
+    h = header + max(p.height for p in sc)
+    out = Image.new("RGB", (w, h), GREY)
+    d = ImageDraw.Draw(out)
+    x = 0
+    for i, (p, lab) in enumerate(zip(sc, labels)):
+        out.paste(p, (x, header))
+        d.text((x + 4, 6), lab, fill=(0, 0, 0), font=font(16 if p.width >= 600 else 11))
+        for bx in (boxes or {}).get(i, []):
+            x0, y0, x1, y1 = [round(v * s) for v in bx]
+            d.rectangle([x + x0, header + y0, x + max(x1, x0 + 2), header + max(y1, y0 + 2)], outline=BOX, width=3)
+        x += p.width + gap
+    return out
+
+
+def save_parts(im, stem, outdir, max_h=2000):
+    paths = []
+    for k, y in enumerate(range(0, im.height, max_h)):
+        p = outdir / f"{stem}-{k:02d}.png"
+        im.crop((0, y, im.width, min(im.height, y + max_h))).save(p)
+        paths.append(p.name)
+    return paths
+
+
+def contact_sheet(cells, path, cell_w=330, cell_h=1500, limit_mb=5.0):
+    """cells: list of (label, image); a grid, one column per pair, palette PNG under limit_mb."""
+    from PIL import Image, ImageDraw
+    for cw, ch in ((cell_w, cell_h), (260, 1200), (200, 950), (150, 700)):
+        thumbs = []
+        for label, im in cells:
+            s = min(cw / im.width, ch / im.height)
+            thumbs.append((label, scale(im, s)))
+        cols = min(12, len(thumbs))
+        rows = (len(thumbs) + cols - 1) // cols
+        row_h = [max(t.height for _, t in thumbs[r * cols:(r + 1) * cols]) + 40 for r in range(rows)]
+        sheet = Image.new("RGB", (cols * (cw + 12), sum(row_h)), (255, 255, 255))
+        d = ImageDraw.Draw(sheet)
+        for i, (label, t) in enumerate(thumbs):
+            r, c = divmod(i, cols)
+            x, y = c * (cw + 12), sum(row_h[:r])
+            d.text((x + 2, y + 4), label, fill=(0, 0, 0), font=font(13))
+            sheet.paste(t, (x, y + 24))
+        sheet.convert("P", palette=Image.Palette.ADAPTIVE, colors=128).save(path, optimize=True)
+        if path.stat().st_size < limit_mb * 1e6:
+            return
+    print(f"warning: contact sheet still {path.stat().st_size / 1e6:.1f} MB", file=sys.stderr)
+
+
+# ----------------------------------------------------------------- browser (Playwright)
+
+def capture(browser, base, page_name, width, vh, settle_ms, png, site_url=None):
+    from PIL import Image
+    ctx = browser.new_context(viewport={"width": width, "height": vh}, device_scale_factor=1,
+                              reduced_motion="reduce", color_scheme="light", service_workers="block")
+    page = ctx.new_page()
+    rec = {"url": base + page_name, "failed": [], "console_errors": [], "page_errors": [], "static": {}}
+
+    def on_response(r):
+        if r.status >= 400:
+            rec["failed"].append({"url": r.url, "status": r.status})
+        rel = site_rel(r.url, base)
+        if rel is not None and rel.startswith("_static/"):
+            rec["static"][rel] = r.status
+
+    def on_console(m):
+        if m.type == "error":
+            loc = m.location.get("url", "") if m.location else ""
+            rec["console_errors"].append(f"{m.text}" + (f" [{loc}]" if loc else ""))
+
+    page.on("response", on_response)
+    page.on("requestfailed", lambda r: rec["failed"].append({"url": r.url, "status": None, "error": r.failure}))
+    page.on("console", on_console)
+    page.on("pageerror", lambda e: rec["page_errors"].append(str(e)))
+    t0 = time.time()
+    resp = page.goto(rec["url"], wait_until="load", timeout=120_000)
+    try:
+        page.wait_for_load_state("networkidle", timeout=60_000)
+    except Exception:
+        rec["networkidle_timeout"] = True
+    rec["status"] = resp.status if resp else None
+    rec["raw_html"] = resp.text() if resp else ""
+    rec.update(page.evaluate(SETTLE_JS))
+    try:
+        page.wait_for_load_state("networkidle", timeout=30_000)
+    except Exception:
+        pass
+    page.wait_for_timeout(settle_ms)
+    rec["scroll_y_at_shot"] = page.evaluate("() => { window.scrollTo({top: 0, behavior: 'instant'}); return window.scrollY; }")
+    rec["probe"] = page.evaluate(PROBE_JS, [LANDMARKS, STYLE_PROBES])
+    page.screenshot(path=str(png), full_page=True, animations="disabled", caret="hide")
+    with Image.open(png) as im:
+        rec["shot_size"] = list(im.size)
+    # same-site download links: fetch each with the context's request API
+    checks = {}
+    for href in rec["probe"]["download_links"]:
+        # a link written with the public address (site_url) is checked against this side
+        rel = site_rel(href, base) if site_rel(href, base) is not None else site_rel(href, site_url)
+        if rel is None:
+            continue
+        key = rel if href.startswith(base) else f"{rel} (absolute)"
+        try:
+            r = ctx.request.get(base + rel, timeout=60_000)
+            checks[key] = {"status": r.status, "bytes": len(r.body())}
+        except Exception as e:  # noqa: BLE001
+            checks[key] = {"status": None, "error": str(e)[:200]}
+    rec["download_checks"] = checks
+    rec["seconds"] = round(time.time() - t0, 1)
+    ctx.close()
+    return rec
+
+
+def compare_assets(pw, ref_base, cand_base, paths):
+    req = pw.request.new_context()
+    out = {}
+    for rel in sorted(paths):
+        row = {}
+        for side, base in (("ref", ref_base), ("cand", cand_base)):
+            try:
+                r = req.get(base + rel, timeout=60_000)
+                body = r.body()
+                row[side] = {"status": r.status, "bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()[:16]}
+            except Exception as e:  # noqa: BLE001
+                row[side] = {"status": None, "error": str(e)[:200]}
+        row["identical"] = row["ref"].get("sha256") is not None and row["ref"].get("sha256") == row["cand"].get("sha256")
+        out[rel] = row
+    req.dispose()
+    return out
+
+
+def compare_pair(args, out, browser, ref_base, cand_base, site_url, page_name, w, paired, first_width, cells):
+    """Capture one page at one width on both sides (or the candidate's only),
+    diff the shots, and save the images; the pair's record."""
+    from PIL import Image
+    stem = stem_of(page_name, w)
+    pair = {"page": page_name, "width": w}
+    if paired:
+        pair["ref"] = capture(browser, ref_base, page_name, w, args.viewport_height, args.settle_ms,
+                              out / "shots/ref" / f"{stem}.png", site_url)
+    pair["cand"] = capture(browser, cand_base, page_name, w, args.viewport_height, args.settle_ms,
+                           out / "shots/cand" / f"{stem}.png", site_url)
+    c_im = Image.open(out / "shots/cand" / f"{stem}.png").convert("RGB")
+    if paired:
+        r_im = Image.open(out / "shots/ref" / f"{stem}.png").convert("RGB")
+        raw, panel, pa, pb = raw_diff(r_im, c_im, args.tolerance)
+        pair["raw"] = raw
+        pair["aligned"] = al = aligned_diff(r_im, c_im)
+        boxes = {0: [(r["x"][0], r["ref"][0], r["x"][1], r["ref"][1]) for r in al["regions"]],
+                 1: [(r["x"][0], r["cand"][0], r["x"][1], r["cand"][1]) for r in al["regions"]]}
+        labels = [f"{args.ref_label} {page_name} @{w}", f"{args.cand_label}",
+                  f"diff {raw['pct']}% (aligned {al['changed_rows_pct']}% rows)"]
+        sbs = side_by_side([pa, pb, panel], labels, args.sbs_scale if w > 800 else 1.0, boxes=boxes)
+        vh = args.viewport_height
+        top = side_by_side([pa.crop((0, 0, pa.width, vh)), pb.crop((0, 0, pb.width, vh)),
+                            panel.crop((0, 0, panel.width, vh))], labels)
+        biggest = sorted(al["regions"], key=lambda r: -r["rows"])[: args.max_regions]
+        for k, r in enumerate(sorted(biggest, key=lambda r: r["ref"][0])):
+            m, cap = 60, 1800
+            y0a, y1a = max(0, r["ref"][0] - m), min(r_im.height, r["ref"][1] + m)
+            y0b, y1b = max(0, r["cand"][0] - m), min(c_im.height, r["cand"][1] + m)
+            side_by_side([r_im.crop((0, y0a, r_im.width, min(y1a, y0a + cap))),
+                          c_im.crop((0, y0b, c_im.width, min(y1b, y0b + cap)))],
+                         [f"ref rows {r['ref'][0]}-{r['ref'][1]}", f"cand rows {r['cand'][0]}-{r['cand'][1]}"],
+                         boxes={0: [(r["x"][0], r["ref"][0] - y0a, r["x"][1], r["ref"][1] - y0a)],
+                                1: [(r["x"][0], r["cand"][0] - y0b, r["x"][1], r["cand"][1] - y0b)]}
+                         ).save(out / "regions" / f"{stem}-{k:02d}.png")
+            r["crop"] = f"{stem}-{k:02d}.png"
+    else:
+        labels = [f"{args.cand_label} {page_name} @{w} (candidate only)"]
+        sbs = side_by_side([c_im], labels, args.sbs_scale if w > 800 else 1.0)
+        top = side_by_side([c_im.crop((0, 0, c_im.width, args.viewport_height))], labels)
+    sbs.save(out / "sbs" / f"{stem}.png")
+    top.save(out / "top" / f"{stem}.png")
+    pair["sbs_parts"] = save_parts(sbs, stem, out / "sbs-parts")
+    cells.append((f"{page_name} @{w}", scale(sbs, min(330 / sbs.width, 1500 / sbs.height))))
+    if paired and first_width:
+        pair["head"] = compare_heads(pair["ref"]["raw_html"], pair["cand"]["raw_html"])
+    for side in ("ref", "cand"):
+        if side in pair:
+            pair[side].pop("raw_html", None)
+    print(f"{stem}: raw {pair.get('raw', {}).get('pct', '-')}% aligned {pair.get('aligned', {}).get('changed_rows_pct', '-')}% "
+          f"failed {len(pair['ref']['failed']) if paired else '-'}/{len(pair['cand']['failed'])} "
+          f"console {len(pair['ref']['console_errors']) if paired else '-'}/{len(pair['cand']['console_errors'])}", flush=True)
+    return pair
+
+
+# ----------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="tools/visual-compare", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--reference", required=True, help="URL or local directory")
+    ap.add_argument("--candidate", required=True, help="URL or local directory")
+    ap.add_argument("--prefix", default="lecture-dp", help="path a local directory is served under")
+    ap.add_argument("--site-url", default=None, help="the site's public address (default: whichever side is a URL); "
+                    "links written with it are checked against each side")
+    ap.add_argument("--pages", required=True, help="comma-separated pages to compare")
+    ap.add_argument("--candidate-only", default="", help="comma-separated pages to screenshot on the candidate only")
+    ap.add_argument("--widths", default="1280,390")
+    ap.add_argument("--viewport-height", type=int, default=900)
+    ap.add_argument("--settle-ms", type=int, default=1500)
+    ap.add_argument("--tolerance", type=int, default=0, help="per-channel difference treated as equal")
+    ap.add_argument("--sbs-scale", type=float, default=0.5, help="side-by-side scale for widths over 800 px (narrower: 1.0)")
+    ap.add_argument("--max-regions", type=int, default=12)
+    ap.add_argument("--ref-label", default="reference")
+    ap.add_argument("--cand-label", default="candidate")
+    ap.add_argument("--install-browser", action="store_true",
+                    help="first install the Chromium build the pinned Playwright drives")
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args(argv)
+
+    for spec in (args.reference, args.candidate):
+        if not spec.startswith(("http://", "https://")) and not has_pages(Path(spec)):
+            print(f"visual-compare: {spec}: no HTML pages here", file=sys.stderr)
+            return 2
+    try:
+        widths = [int(w) for w in args.widths.split(",")]
+    except ValueError:
+        print(f"visual-compare: --widths takes whole numbers: {args.widths}", file=sys.stderr)
+        return 2
+    pages = [p for p in args.pages.split(",") if p]
+    cand_only = [p for p in args.candidate_only.split(",") if p]
+    if not pages + cand_only:
+        print("visual-compare: no pages named", file=sys.stderr)
+        return 2
+    if args.install_browser:
+        subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+    from playwright.sync_api import sync_playwright
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+
+    out = Path(args.out)
+    for sub in ("shots/ref", "shots/cand", "sbs", "sbs-parts", "top", "regions"):
+        (out / sub).mkdir(parents=True, exist_ok=True)
+    servers = []
+    ref_base = resolve_side(args.reference, args.prefix, servers)
+    cand_base = resolve_side(args.candidate, args.prefix, servers)
+    site_url = args.site_url or next((s for s in (args.reference, args.candidate) if s.startswith("http")), None)
+    if site_url and not site_url.endswith("/"):
+        site_url += "/"
+    res = {"reference": ref_base, "candidate": cand_base, "ref_label": args.ref_label, "cand_label": args.cand_label,
+           "tolerance": args.tolerance, "settle_ms": args.settle_ms, "viewport_height": args.viewport_height,
+           "started": time.strftime("%Y-%m-%d %H:%M:%S %Z"), "pairs": []}
+    print(f"reference {ref_base}\ncandidate {cand_base}", flush=True)
+    cells = []
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(chromium_sandbox=True)
+            res["browser"] = f"chromium {browser.version}"
+            for page_name in pages + cand_only:
+                for w in widths:
+                    res["pairs"].append(compare_pair(args, out, browser, ref_base, cand_base, site_url, page_name, w,
+                                                     page_name not in cand_only, w == widths[0], cells))
+            browser.close()
+            both, res["static_only"] = static_requested(res["pairs"])
+            res["assets"] = compare_assets(pw, ref_base, cand_base, both)
+    finally:
+        for s in servers:
+            s.shutdown()
+    contact_sheet(cells, out / "contact-sheet.png")
+    res["finished"] = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    (out / "results.json").write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+    write_summary(res, out / "summary.md")
+    print(f"done: {out / 'summary.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
