@@ -80,3 +80,20 @@
   checks: [pdf]
   pages: ["_pdf/*#arma"]
   lines: '^(?:(?:imaginarypart)+|part)$'
+
+- reason: >-
+    discrete_dp prints quantecon's RuntimeWarning ("max_iter attained
+    before convergence in compute_fixed_point") in both builds' HTML, on
+    stderr, where the warnings check finds no difference. In the PDF the
+    line starts with the environment's path, longer in the series'
+    (/home/runner/miniconda3/…) than in the monorepo's container
+    (/opt/conda/…), so the PDF breaks it at different places: the series'
+    leaves "compute_fixed_point" on a line of its own, the monorepo's
+    leaves "point". The PDF check sets aside a line found in the lecture's
+    outputs, but not one of under eight letters. Only that fragment is
+    expected; the rest of the section still blocks. Seen in the shadow of
+    publish-2026dec07 (shadow.yml run 48621178440, 2026-12-11), and on
+    2026-12-04, when the section was lag.
+  checks: [pdf]
+  pages: ["_pdf/*#discrete_dp"]
+  lines: '^point$'
