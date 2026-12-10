@@ -3,7 +3,10 @@ name: tests
 # Run the tools' test suite (tools/tests/). Each test builds a small scratch
 # repository in a temp dir — mirror, manifest, state, empty pool — and runs a
 # copy of tools/promote or tools/drift-check against it, so the suite needs no
-# network, no mirror reconstruction and no access to the real pool.
+# network and no mirror reconstruction. A few read the checkout's own files:
+# test_site_matrix.py the sites' site.yml, and test_stage_old_paths.py the
+# real sync/ledger.yml, sync/manifest.yml, lectures/ and sites/ (it pins
+# each site's old-path map).
 #
 # Dependencies are declared inline, as the tools themselves declare theirs
 # (PEP 723), so there is no project file or lockfile to keep in step.
@@ -23,6 +26,11 @@ on:
       - '.github/workflows/**'
       - '.github/dependabot.yml'
       - 'sites/*/site.yml'
+      # test_stage_old_paths.py pins each site's old-path map on the real
+      # ledger and tocs, so a change that shrinks or grows one runs the suite
+      # and fails until the pinned number is updated on purpose.
+      - 'sync/ledger.yml'
+      - 'sites/*/_toc.yml'
   workflow_dispatch:
 
 permissions:

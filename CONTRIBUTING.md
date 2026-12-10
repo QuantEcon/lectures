@@ -1,16 +1,30 @@
 # Contributing
 
-How this repository is laid out, and what each tool does, is in [README.md](README.md); the rules for a site's folder are in [sites/README.md](sites/README.md). This page says what runs on a pull request, and what its previews show.
+How this repository is laid out, and what each tool does, is in [README.md](README.md); the rules for a site's folder are in [sites/README.md](sites/README.md). This page says how to propose a change to a lecture, what runs on a pull request, and what its previews show.
+
+## Proposing a change to a lecture
+
+**Where a lecture is edited.** The pool, `lectures/`, holds each lecture once, as `lectures/<slug>.md`, however many sites list it. A lecture is edited here once its series has cut over, when its entry in [`sync/ledger.yml`](sync/ledger.yml) says `canonical: pool`. Until then it is edited in its series' own repository (the entry's `canonical:` names the series), and the nightly refresh brings the change here. A pull request that edits such a lecture's copy here fails the drift-check (`pool-edited`), which names the series. As of 9 December 2026 only dp has cut over, and dp owns no lecture; programming is next (QuantEcon/project-monorepo#86).
+
+**The change.** Work on a branch of this repository if you can push to it, or on a fork, and open a pull request to `main`.
+
+- **The lecture** is `lectures/<slug>.md`. Its own files (figures, data, includes) are in `lectures/_static/<slug>/`, and it refers to them file-relative: `_static/<slug>/figure.png`, never `/_static/...`. A file in another lecture's folder is not used from there: copy it into your lecture's folder (pool-check's `asset-owner` rule names the file and the place). A shared file, in `lectures/_static/_shared/`, is used as it is; other lectures use it too, so a change to it is @mmcky's to review.
+- **A new lecture** is a new `lectures/<slug>.md`, listed in the `_toc.yml` of each site that publishes it, `sites/<key>/_toc.yml`, with a line in `CODEOWNERS` that gives it the owners of its series' lectures. A site's own pages, configuration and branding are in `sites/<key>/` ([sites/README.md](sites/README.md)).
+- **A reference.** The bibliography, `lectures/_static/quant-econ.bib`, is generated from the series' own files today (`tools/bib-merge`), and a hand edit turns the drift-check's `bibliography` job red. Authors are to add entries by pull request once QuantEcon/project-monorepo#163 lands.
+
+**Review and merge.** GitHub asks the code owners ([`CODEOWNERS`](CODEOWNERS)) for a review: the series' team for a lecture of a series that has cut over, and @mmcky for the rest. The check to read is `all-checks` (below). Branch protection on `main` is the owner's to set, and `main` has none as of 9 December 2026; the plan (QuantEcon/project-monorepo#83) is that a merge needs `all-checks` green, the branch up to date with `main` (the pull request's "Update branch" button) and a code owner's approval.
 
 ## What runs on a pull request
 
 | Workflow | When | What it checks |
 | --- | --- | --- |
+| [`all-checks.yml`](.github/workflows/all-checks.yml) | every pull request, and every push to `main` | waits for every other workflow run on the commit and passes only when each passed (or nothing else ran): the one check branch protection is to require |
 | [`pool-check.yml`](.github/workflows/pool-check.yml) | the pull request touches the pool, the sites, the environment list, the ledger, the manifest or the tools it runs | the pool's and the sites' rules (`tools/pool-check`) and the `_shared/` index |
 | [`tests.yml`](.github/workflows/tests.yml) | it touches `tools/`, a site's `site.yml` or the workflows the tests read | `tools/tests` |
 | [`site-build.yml`](.github/workflows/site-build.yml) | it touches the pool, the sites or an input of the build | builds each site the change reaches, strictly: its HTML, and the notebooks and the PDF it publishes. Then it previews each site it built (below) |
+| [`drift-check.yml`](.github/workflows/drift-check.yml) | it touches `lectures/`, `sync/` or `tools/` | that the pool still equals its sources: each lecture whose series has not cut over equals that series' copy (`pool-edited` if not), and the bibliography step (`tools/bib-merge`): the merged bibliography is as generated and every key a lecture cites is in it. On a pull request it reports only: no issue, no refresh |
 
-A lecture's change builds the sites whose `_toc.yml` lists it, and a site's own file builds that site; [README.md](README.md) says which paths build which sites. No check is required to merge, since `main` has no branch protection, so read the checks before you merge.
+A lecture's change builds the sites whose `_toc.yml` lists it, and a site's own file builds that site; [README.md](README.md) says which paths build which sites. Every workflow but `all-checks` is path-filtered, so a pull request gets only the checks its change reaches, and `all-checks` is the one that always runs. Until branch protection requires it, a red check does not stop a merge, so read `all-checks` before you merge. It reads the other runs once, when they have all finished: if you re-run a failed check after that, re-run `all-checks` too.
 
 ## Previews
 
