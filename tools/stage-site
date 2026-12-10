@@ -81,17 +81,19 @@ there to copy, and are accepted as lost. The map comes from
 that are pool lectures:
 
 * each file such a lecture uses (its ``assets``), at the path the series'
-  own copy of it is recorded at (the file's ``sources`` item for the
-  series), unless that copy is recorded as a different file
-  (``differs: true``);
-* once the series is switched (``tools/promote --switch``), which takes the
-  series out of those records, each of the lecture's ``rewrites``, for a
-  lecture switched from the series (``switched_at``): its ``from``, read as
-  a path at the site (root-relative, ``./`` or the site's own address), to
-  its ``to``. The switch keeps no ``differs`` mark, so that rule holds
-  before the switch only, and it keeps no row of a lecture the site
-  publishes as a watched copy of another series' lecture, whose files are
-  then not copied.
+  own copy of it is recorded at: the file's ``sources`` item for the
+  series, or, once the series is switched (``tools/promote --switch``),
+  which takes the series out of ``sources``, the ``old_paths`` item for
+  the series that the switch leaves in its place (for a lecture the site
+  publishes as a watched copy of another series' lecture too); not a copy
+  recorded as a different file (``differs: true``, which both keep);
+* once the series is switched, each of the lecture's ``rewrites`` too, for
+  a lecture switched from the series (``switched_at``): its ``from``, read
+  as a path at the site (root-relative, ``./`` or the site's own address),
+  to its ``to``, unless the file's record marks that path ``differs``.
+  They and ``old_paths`` name the same moves, and each old path is copied
+  once; one recorded as moved to files that differ is listed as ambiguous
+  (below).
 
 Only a plain path under ``_static/`` is an old path the site served. A copy
 never overwrites: a destination that exists (a pool file, a file the site's
@@ -104,11 +106,14 @@ to copy; an old path recorded as moved to two files that differ; and an old
 path blocked, since another differs from it only in case, or it and another
 file staging writes would be a file and a folder at once, or a folder on its
 way is a link (never written through) or a file. So is a ledger that is not
-there. The counts and the warnings are printed, and, under GitHub Actions,
-written to the step's summary (``$GITHUB_STEP_SUMMARY``) as well. A
+there. The counts and the warnings are printed (the count of files copied
+into ``lectures/`` takes in these copies, as ``--clean``'s count of files
+removed does), and, under GitHub Actions, written to the step's summary
+(``$GITHUB_STEP_SUMMARY``) as well. A
 ``site.yml``, ``_toc.yml`` or ledger that is not YAML, as old paths read
-them, is an error (exit 2), before anything is copied (``--local-links``
-reads its files as before). Each copy is recorded like the site's files, so
+them, or a ledger not of the ledger's shape where the map reads it, is an
+error (exit 2), before anything is copied (``--local-links`` reads its
+files as before). Each copy is recorded like the site's files, so
 ``--clean`` removes it the same way.
 
 Usage
@@ -416,28 +421,44 @@ def at_site(ref: str, url) -> str:
     return ref[1:] if ref.startswith("/") else ref[2:] if ref.startswith("./") else ref
 
 
+def part(value, kind, where):
+    """``value``, a part of the ledger the map reads: an empty ``kind`` when
+    it is missing, and a ValueError naming ``where`` when it is not one."""
+    if value is None:
+        return kind()
+    if not isinstance(value, kind):
+        what = "a mapping" if kind is dict else "a list"
+        raise ValueError(f"{shown(LEDGER_PATH)} is not shaped as a ledger: {where} is not {what}")
+    return value
+
+
 def old_path_map(key: str, url, listed, ledger):
     """``{old path: {pool path, ...}}``: each file ``sync/ledger.yml`` records
     as moved from series ``key``'s ``_static/`` into the pool, for the pool
-    lectures in ``listed`` (see the module's docstring)."""
-    ledger = ledger if isinstance(ledger, dict) else {}
-    assets = ledger.get("assets") if isinstance(ledger.get("assets"), dict) else {}
+    lectures in ``listed`` (see the module's docstring). A ValueError when a
+    part of the ledger it reads is not of the ledger's shape."""
+    ledger = part(ledger, dict, "its top level")
+    assets = part(ledger.get("assets"), dict, "`assets`")
     found = {}
     for name in sorted(listed):
-        entry = ledger.get(f"lectures/{name}.md")
-        if not isinstance(entry, dict):
-            continue
-        moves = []
-        for new in entry.get("assets") or []:
-            meta = assets.get(new) if isinstance(new, str) else None
-            for item in (meta.get("sources") or []) if isinstance(meta, dict) else []:
-                if isinstance(item, dict) and item.get("series") == key and not item.get("differs"):
-                    moves.append((item.get("path"), new))
-        switched = entry.get("switched_at") if isinstance(entry.get("switched_at"), dict) else {}
+        lecture = f"lectures/{name}.md"
+        entry = part(ledger.get(lecture), dict, lecture)
+        moves, differ = [], []
+        for new in part(entry.get("assets"), list, f"{lecture}'s `assets`"):
+            meta = part(assets.get(new), dict, f"the file record {new}") if isinstance(new, str) else {}
+            # The series' own copy: its row before the switch, the path the
+            # switch keeps of it after (a file's record holds one or the other).
+            for field in ("sources", "old_paths"):
+                for item in part(meta.get(field), list, f"{new}'s `{field}`"):
+                    if isinstance(item, dict) and item.get("series") == key:
+                        (differ if item.get("differs") else moves).append((item.get("path"), new))
+        switched = part(entry.get("switched_at"), dict, f"{lecture}'s `switched_at`")
         if switched.get("series") == key:
-            for item in entry.get("rewrites") or []:
+            for item in part(entry.get("rewrites"), list, f"{lecture}'s `rewrites`"):
                 if isinstance(item, dict) and isinstance(item.get("from"), str):
-                    moves.append((at_site(item["from"], url), item.get("to")))
+                    move = (at_site(item["from"], url), item.get("to"))
+                    if move not in differ:
+                        moves.append(move)
         for old, new in moves:
             if served(old) and served(new):
                 found.setdefault(old, set()).add(new)
@@ -665,7 +686,10 @@ def stage(key: str, site: Path, local_links: bool = False) -> int:
         for path, new, _ in plan:
             shutil.copyfile(path, ORIGINALS_DIR / path.name)
             path.write_text(new, encoding="utf-8")
-    print(f"stage-site {key}: {len(pairs)} file(s) copied into lectures/ (recorded in {shown(RECORD_PATH)})")
+    # Every file copied, as --clean counts every file it removes.
+    print(f"stage-site {key}: {len(pairs) + len(copies)} file(s) copied into lectures/"
+          + (f", {len(copies)} of them to the series' old paths" if copies else "")
+          + f" (recorded in {shown(RECORD_PATH)})")
     if local_links:
         print(f"stage-site {key}: {sum(n for _, _, n in plan)} link(s) in {len(plan)} lecture(s) rewritten to "
               "lectures within the site")

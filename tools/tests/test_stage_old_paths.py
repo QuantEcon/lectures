@@ -2,6 +2,7 @@
 site's ``site.yml``; the owner's decision of 2026-12-05 on
 QuantEcon/project-monorepo#82), and pool-check's rule for the field."""
 
+import copy
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -135,8 +136,11 @@ def test_old_paths_copies_each_moved_file_the_site_lists_and_clean_removes_them(
         f"- `[missing] lectures/{OLD}/numba/gone.png: the ledger records it as moved to lectures/_static/numba/gone.png, "
         "which is not there to copy`\n\n"
     )
+    # The first line counts every file copied, as --clean counts every file
+    # it removes.
     assert res.stdout.splitlines() == [
-        "stage-site programming: 7 file(s) copied into lectures/ (recorded in _build/stage-site.json)",
+        "stage-site programming: 10 file(s) copied into lectures/, 3 of them to the series' old paths (recorded in "
+        "_build/stage-site.json)",
         f"  [missing] lectures/{OLD}/numba/gone.png: the ledger records it as moved to lectures/_static/numba/gone.png, "
         "which is not there to copy",
         "stage-site programming: old paths (site.yml old_paths): 3 file(s) copied to the series' old paths, 0 skipped "
@@ -309,9 +313,18 @@ def test_an_old_path_recorded_as_moved_to_two_files_is_copied_only_when_they_mat
     assert repo.pool(f"{OLD}/numba/pair.png").read_text() == "the same"
 
 
-def listed_map(repo, key="programming", listed=("about_py", "numba"), url=PROG_URL):
+def listed_map(repo, key="programming", listed=("about_py", "numba"), url=PROG_URL, ledger=None):
     tool = stage_site_module()
-    return tool.old_path_map(key, url, set(listed), repo.ledger())
+    return tool.old_path_map(key, url, set(listed), repo.ledger() if ledger is None else ledger)
+
+
+def without(ledger, field):
+    """A copy of ``ledger`` with ``field`` taken out of every record: a
+    lecture's (``rewrites``) or a file's (``old_paths``)."""
+    ledger = copy.deepcopy(ledger)
+    for record in [*ledger["assets"].values(), *(e for k, e in ledger.items() if k != "assets")]:
+        record.pop(field, None)
+    return ledger
 
 
 def promote_module():
@@ -390,9 +403,53 @@ def test_the_map_is_the_ledgers_record_for_the_series_and_the_lectures_listed(ma
     assert listed_map(repo) == {}
 
 
-def test_the_map_outlasts_the_series_switch_through_its_lectures_rewrites(make_repo):
-    # The switch takes the series out of every file's sources; its lectures
-    # keep their rewrites, with switched_at naming the series.
+def test_the_map_reads_each_files_old_paths_for_the_sites_own_series(make_repo):
+    # A switch moves each row of the series' that it removes into the file's
+    # old_paths, with differs: true for a different file, and does so for a
+    # watched copy's files too, whose lecture keeps no rewrites of the
+    # series. Here programming's rows are all in old_paths and no lecture is
+    # switched, so old_paths alone give the map.
+    repo = old_paths_repo(make_repo)
+    old_paths = {
+        "_static/about_py/fig.png": [source("programming", f"{OLD}/about_py/fig.png")],
+        "_static/_shared/sci/shared.png": [source("programming", f"{OLD}/sci/shared.png")],
+        # Another series' path, a different file, an include, a path that
+        # leaves lectures/_static/, and a lecture the site does not list.
+        "_static/numba/notes.pdf": [source("intro", f"{OLD}/numba/notes.pdf")],
+        "_static/numba/differs.png": [source("programming", f"{OLD}/numba/differs.png", differs=True)],
+        "_static/_shared/_admonition/gpu.md": [source("programming", "_admonition/gpu.md")],
+        "_static/numba/gone.png": [source("programming", f"{OLD}/../../gone.png")],
+        "_static/other/unlisted.png": [source("programming", f"{OLD}/other/unlisted.png")],
+    }
+    ledger = repo.ledger()
+    for dest, meta in ledger["assets"].items():
+        meta["sources"] = [i for i in meta["sources"] if i["series"] != "programming"]
+        meta["old_paths"] = old_paths[dest]
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+
+    assert listed_map(repo) == {
+        f"{OLD}/about_py/fig.png": {"_static/about_py/fig.png"},
+        f"{OLD}/sci/shared.png": {"_static/_shared/sci/shared.png"},
+    }
+    # intro's own: its sources row for shared.png, and its old path for notes.pdf.
+    assert listed_map(repo, key="intro") == {f"{OLD}/sci_intro/shared.png": {"_static/_shared/sci/shared.png"},
+                                             f"{OLD}/numba/notes.pdf": {"_static/numba/notes.pdf"}}
+    assert listed_map(repo, listed=("other",)) == {f"{OLD}/other/unlisted.png": {"_static/other/unlisted.png"}}
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert summary(res)[-1].endswith("2 file(s) copied to the series' old paths, 0 skipped as already present, 0 missing")
+    assert repo.pool(f"{OLD}/about_py/fig.png").read_bytes() == b"fig"
+    assert repo.pool(f"{OLD}/sci/shared.png").read_bytes() == b"shared"
+    assert not repo.pool(f"{OLD}/numba").exists()
+    assert not repo.pool(f"{OLD}/other").exists()
+
+
+def test_the_map_outlasts_the_series_switch_through_old_paths_and_rewrites(make_repo):
+    # The switch takes the series out of every file's sources, keeping each
+    # row's path in the file's old_paths; its lectures keep their rewrites,
+    # with switched_at naming the series.
     repo = old_paths_repo(make_repo)
     before = listed_map(repo)
     # The ledger's own rewrites, not the sources, before the switch: a lecture
@@ -413,16 +470,25 @@ def test_the_map_outlasts_the_series_switch_through_its_lectures_rewrites(make_r
     assert {k: ledger[f"lectures/{k}.md"]["assets"] for k in USES} == {k: sorted(v) for k, v in USES.items()}
     assert all(i["series"] != "programming" for meta in ledger["assets"].values() for i in meta["sources"])
     assert ledger["lectures/numba.md"]["switched_at"]["series"] == "programming"
+    assert ledger["assets"]["_static/numba/differs.png"]["old_paths"] == [
+        {"series": "programming", "path": f"{OLD}/numba/differs.png", "differs": True}]
 
     after = listed_map(repo)
 
-    # differs.png's copy was a different file, which the switch no longer
-    # records; its rewrite names the path the series' text used.
-    assert after == {**before, f"{OLD}/numba/differs.png": {"_static/numba/differs.png"}}
+    # The same map as before the switch: the two readings agree, each old path once,
+    # and differs.png's copy, a different file, stays out, by its mark in
+    # old_paths.
+    assert after == before
+    assert listed_map(repo, ledger=without(ledger, "rewrites")) == before
+    # The rewrites alone name differs.png's path too (the series' text used
+    # it), so its mark keeps it out of what they give.
+    assert listed_map(repo, ledger=without(ledger, "old_paths")) == {
+        **before, f"{OLD}/numba/differs.png": {"_static/numba/differs.png"}}
     # intro reads no rewrite of a lecture switched from programming, and only
-    # the site's own address is read as the site.
+    # the site's own address is read as the site in a rewrite.
     assert listed_map(repo, key="intro") == {}
-    assert f"{OLD}/numba/notes.pdf" not in listed_map(repo, url="https://python.quantecon.org/")
+    assert f"{OLD}/numba/notes.pdf" not in listed_map(repo, url="https://python.quantecon.org/",
+                                                     ledger=without(ledger, "old_paths"))
     # A rewrite whose `to` leaves lectures/_static/ is not a move.
     ledger = repo.ledger()
     ledger["lectures/numba.md"]["rewrites"].append({"from": f"{OLD}/numba/escape.png", "to": "_static/../../outside.png"})
@@ -433,7 +499,23 @@ def test_the_map_outlasts_the_series_switch_through_its_lectures_rewrites(make_r
 
     res = repo.stage_site("programming")
     assert res.returncode == 0, res.stdout + res.stderr
-    assert summary(res)[-1].endswith("4 file(s) copied to the series' old paths, 0 skipped as already present, 1 missing")
+    assert summary(res)[-1].endswith("3 file(s) copied to the series' old paths, 0 skipped as already present, 1 missing")
+    assert not repo.pool(f"{OLD}/numba/differs.png").exists()
+    assert repo.stage_site("--clean", "programming").returncode == 0
+
+    # Where the two readings disagree, the old path is recorded as moved to
+    # two files, listed as ambiguous when they differ, as before the switch.
+    ledger["assets"]["_static/numba/notes.pdf"]["old_paths"].append(
+        {"series": "programming", "path": f"{OLD}/about_py/fig.png"})
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not_copied(res, "ambiguous") == [
+        f"  [ambiguous] lectures/{OLD}/about_py/fig.png: the ledger records it as moved to "
+        "lectures/_static/about_py/fig.png and lectures/_static/numba/notes.pdf, which differ, so neither is copied"]
+    assert not repo.pool(f"{OLD}/about_py/fig.png").exists()
 
 
 def test_site_yml_old_paths_is_true_or_false_and_not_a_consumers(make_repo):
@@ -615,6 +697,47 @@ def test_a_malformed_site_yml_toc_or_ledger_is_a_clear_error_and_nothing_is_copi
         assert not (repo.root / "_build" / "stage-site.json").exists()
 
 
+def shape(ledger, where, value):
+    """``ledger`` with the part at ``where`` (keys, outermost first; none for
+    the whole) set to ``value``."""
+    if not where:
+        return value
+    part = ledger
+    for k in where[:-1]:
+        part = part[k]
+    part[where[-1]] = value
+    return ledger
+
+
+@pytest.mark.parametrize("where, said", [
+    ((), "its top level is not a mapping"),
+    (("assets",), "`assets` is not a mapping"),
+    (("lectures/numba.md",), "lectures/numba.md is not a mapping"),
+    (("lectures/numba.md", "assets"), "lectures/numba.md's `assets` is not a list"),
+    (("lectures/numba.md", "switched_at"), "lectures/numba.md's `switched_at` is not a mapping"),
+    (("lectures/numba.md", "rewrites"), "lectures/numba.md's `rewrites` is not a list"),
+    (("assets", "_static/numba/notes.pdf"), "the file record _static/numba/notes.pdf is not a mapping"),
+    (("assets", "_static/numba/notes.pdf", "sources"), "_static/numba/notes.pdf's `sources` is not a list"),
+    (("assets", "_static/numba/notes.pdf", "old_paths"), "_static/numba/notes.pdf's `old_paths` is not a list"),
+])
+def test_a_ledger_of_the_wrong_shape_is_a_clear_error_and_nothing_is_copied(make_repo, where, said):
+    # YAML, but not a ledger where old paths read it: an error naming the
+    # part, as for a ledger that is not YAML, not a traceback. numba is
+    # switched from programming, so its rewrites are read.
+    repo = old_paths_repo(make_repo)
+    before = staged(repo)
+    ledger = repo.ledger()
+    ledger["lectures/numba.md"]["switched_at"] = {"series": "programming", "pin": "0" * 40, "date": "2026-12-10"}
+    repo.ledger_path.write_text(yaml.safe_dump(shape(ledger, where, 5), sort_keys=False), encoding="utf-8")
+
+    res = repo.stage_site("programming")
+
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert res.stderr == f"error: sync/ledger.yml is not shaped as a ledger: {said}\n"
+    assert staged(repo) == before
+    assert not (repo.root / "_build" / "stage-site.json").exists()
+
+
 def test_a_missing_ledger_is_a_warning(make_repo):
     repo = old_paths_repo(make_repo)
     repo.ledger_path.unlink()
@@ -675,9 +798,8 @@ def test_each_sites_old_path_map_on_the_real_ledger_is_the_one_pinned_here():
     run force-pushes, a commit to the bot's branch is lost at the next run:
     review the change there, and update REAL_MAPS in a follow-up pull request
     to main, not on the bot's branch. If an old path a reader may hold was
-    dropped (a release's notebook names it; a switch, tools/promote --switch,
-    drops the old path of a watched copy's file), stop and have it decided
-    first: sites/README.md, "Files at the series' old paths"."""
+    dropped (a release's notebook names it), stop and have it decided first:
+    sites/README.md, "Files at the series' old paths"."""
     tool = stage_site_module()
     ledger = yaml.safe_load((REAL / "sync" / "ledger.yml").read_text(encoding="utf-8"))
     on = {p.parent.name for p in REAL_SITES.glob("*/site.yml")
@@ -691,16 +813,15 @@ def test_each_sites_old_path_map_on_the_real_ledger_is_the_one_pinned_here():
 
 
 @pytest.mark.parametrize("key", list(REAL_MAPS))
-def test_on_the_real_ledger_a_series_switch_keeps_its_map_but_one_file(make_repo, key):
+def test_on_the_real_ledger_a_series_switch_keeps_its_map(make_repo, key):
     """The series switched alone by tools/promote's own switch
-    (`--switch`), on a copy of the real ledger and pool: the switch keeps the
-    two fields stage-site reads after it (each switched lecture's `rewrites`,
-    unchanged, and `switched_at.series`), and the site's map is unchanged, but
-    for intermediate's `pandas_panel/venn_diag.png`, which intermediate
-    publishes as a watched copy of programming's lecture: its switch drops
-    that row, and nothing then records intermediate's path
-    (QuantEcon/lectures#158 would record it, in the file record's
-    `old_paths` in sync/ledger.yml, which stage-site does not read yet).
+    (`--switch`), on a copy of the real ledger and pool: the switch keeps
+    what stage-site reads after it (each switched lecture's `rewrites`,
+    unchanged, and `switched_at.series`, and each removed row's path in the
+    file record's `old_paths`), and the site's map is unchanged. Among it is
+    intermediate's `pandas_panel/venn_diag.png`, which intermediate
+    publishes as a watched copy of programming's lecture: no rewrite of
+    intermediate's names it, and only `old_paths` keeps its path.
 
     It simulates a switch that has not run. The series' copies are not in the
     checkout, so `real_switch` gives the scratch mirrors what the switch
@@ -738,4 +859,4 @@ def test_on_the_real_ledger_a_series_switch_keeps_its_map_but_one_file(make_repo
     before_map, after_map = real_map(tool, key, real), real_map(tool, key, after)
     # Each old path the switch drops, adds or maps elsewhere.
     changed = sorted(o for o in set(before_map) | set(after_map) if before_map.get(o) != after_map.get(o))
-    assert changed == ([f"{OLD}/pandas_panel/venn_diag.png"] if key == "intermediate" else [])
+    assert changed == []
