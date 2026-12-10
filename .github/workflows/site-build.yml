@@ -749,7 +749,8 @@ jobs:
       # release rewrites only the changed ones in the companion repository
       # (QuantEcon/project-monorepo#149). sphinx-tojupyter 1.0.1 writes the
       # same ids and no metadata.date, so on its output the ids change only
-      # in a cell notebook-links rewrote, and dropping the date is a no-op.
+      # in a cell notebook-links rewrote (and in later copies of that cell's
+      # source, renumbered), and dropping the date is a no-op.
       # The step stays as a guard: 0.6.0 gave random ids and stamped the
       # build time, and a later version could again. A login shell, as for
       # every tool from the staging on: on the GPU machine only a login shell
