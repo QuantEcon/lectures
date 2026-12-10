@@ -126,9 +126,11 @@ every file of the tree. Every other file of the series is left as it is,
 and a path that leaves DIR, or is a link or reached through one, stops the
 run before anything is written. A delivery that changes nothing writes
 nothing. ``--plan`` gets, as JSON, what it wrote and deleted, whether
-anything changed, the lint's refusals, and the commit to make: its title,
-the monorepo commit's subject neutralised (A11: closing keywords removed,
-with a colon after them too, and each bare ``#N`` written
+anything changed, the paths the commit holds (``paths``: those written and
+deleted, and the record when it changed), the lint's refusals, and the
+commit to make: its title, the monorepo commit's subject neutralised (A11:
+closing keywords removed, with a colon after them too, or ending a
+hyphenated word before a reference, and each bare ``#N`` written
 ``QuantEcon/lectures#N``); its message, the title, a blank line and the
 trailer ``Relayed-from: QuantEcon/lectures@<sha> (QuantEcon/lectures#N)``;
 and its author, the monorepo commit's, with its date. It makes no commit:
@@ -900,6 +902,10 @@ POOL_REPO = "QuantEcon/lectures"
 # since GitHub may read "tools/fix: #10" as one), with a colon after it if it has one: GitHub reads "Fixes: #10" as
 # closing #10, and a noun ("the fix: #10") too.
 CLOSING_RE = re.compile(r"(?<![\w-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![\w-])(?:\s*:)?", re.I)
+# A keyword that ends a hyphenated word ("hot-fix #12"), before a reference: whether GitHub reads it is unknown, so
+# it goes, with its hyphen. One the word goes on from ("fix-up", "closed-form"), or with no reference after it, stays.
+HYPHEN_CLOSING_RE = re.compile(r"(?<=\w)-(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![\w-])(?:\s*:)?"
+                               r"(?=\s*(?:(?:[\w.-]+/[\w.-]+)?#\d|https?://))", re.I)
 # A bare #N: not already owner/repo#N, an anchor in a path, or an HTML entity.
 BARE_REF_RE = re.compile(r"(?<![\w/.&#-])#(\d+)\b")
 # The pull request a pool commit came from: a squash merge's "title (#N)", or a merge commit's subject.
@@ -919,7 +925,7 @@ def neutralise(title: str) -> str:
     request. A title that began with a keyword begins with a capital."""
     text = re.sub(r"\s+", " ", title).strip()
     began = CLOSING_RE.match(text) is not None
-    text = CLOSING_RE.sub("", text)
+    text = CLOSING_RE.sub("", HYPHEN_CLOSING_RE.sub("", text))
     text = BARE_REF_RE.sub(lambda m: f"{POOL_REPO}#{m.group(1)}", text)
     text = re.sub(r"\(\s+", "(", re.sub(r"\s+\)", ")", text))
     text = re.sub(r"\s+", " ", text).strip()
@@ -1214,7 +1220,7 @@ def deliver(args, tmp: Path) -> int:
     message = commit_message(meta["subject"], sha_)
     plan = {"site": args.site, "pool_commit": sha_, "made_on": base_commit, **message, "author": meta["author"],
             "lint": [{"rule": r, "path": f"lectures/{p}", "detail": d} for r, p, d in problems],
-            "changed": False, "written": [], "deleted": [], "record": False, "unchanged": 0}
+            "changed": False, "written": [], "deleted": [], "record": False, "unchanged": 0, "paths": []}
     print(f"relay deliver {args.site}: the pool at {sha_[:7]} into {args.into}"
           + (f", made on {base_commit[:7]}" if base_commit else ""))
     if problems:
@@ -1224,6 +1230,8 @@ def deliver(args, tmp: Path) -> int:
     else:
         plan.update(overlay(tree, args.into))
         plan["changed"] = bool(plan["written"] or plan["deleted"] or plan["record"])
+        # The exact set of paths the commit holds, which the workflow stages, ignored or not, and checks.
+        plan["paths"] = sorted(plan["written"] + plan["deleted"] + ([RECORD] if plan["record"] else []))
         for heading, rows in (("Written", plan["written"]), ("Deleted (the last record lists them)", plan["deleted"])):
             if rows:
                 print(f"\n{heading}:")

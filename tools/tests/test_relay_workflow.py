@@ -4,17 +4,19 @@ delivery, run by hand, to the test double alone.
 The workflow is read as YAML and checked: its trigger, its allow-list of
 targets, its permissions job by job, where the App's secrets and token are,
 that no input is written into a script, and its concurrency. Then its
-scripts are run as they stand in the file: the refusal of a target the list
-does not pair with the site, the merge only onto the commit the delivery was
-made on (with a stand-in for gh), and the delivery itself, end to end on a
-scratch series, with nothing to deliver the second time."""
+scripts are run as they stand in the file, with stand-ins for gh and uv: the
+refusal of a target the list does not pair with the site and of a commit not
+on main; the delivery, end to end on a scratch series, staging exactly the
+paths it names (a file the target ignores too) and nothing the second time;
+the commit as the monorepo commit's author; the merge only onto the commit
+the delivery was made on, read back from GitHub; the cleanup of what it did
+not merge; and the check, on a fresh checkout of the merged commit."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -22,9 +24,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from conftest import git
+from conftest import GIT_ID, git
 from test_relay import pool_head
-from test_relay_deliver import commit_delivery, dp_repo, series_checkout
+from test_relay_deliver import commit_delivery, dp_repo, pool_commit_as, series_checkout
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -201,62 +203,159 @@ def test_one_group_per_target_never_cancelled_every_waiting_run_kept():
     assert all("concurrency" not in job for job in jobs().values())
 
 
-# --------------------------------------------------------------------------- #
-# The merge: by rebase, only onto the commit the delivery was made on (A12)   #
-# --------------------------------------------------------------------------- #
-FAKE_GH = """#!/bin/bash
-printf '%s\\n' "$*" >> "$GH_LOG"
-case "$*" in
-  "pr view "*"--json mergeable "*) echo "$FAKE_MERGEABLE" ;;
-  "pr view "*"--json mergeCommit "*) echo "$FAKE_MERGED" ;;
-  "pr merge "*) ;;
-  "pr close "*) ;;
-  "api -X DELETE "*) ;;
-  "api repos/"*"/git/ref/heads/main "*) echo "$FAKE_MAIN" ;;
-  "api repos/"*"/commits/"*) echo "$FAKE_PARENTS" ;;
-  *) echo "unexpected: $*" >&2; exit 9 ;;
-esac
-"""
+def test_the_token_reaches_only_the_steps_that_write_to_the_target():
+    holders = {s["name"]: s["env"]["GH_TOKEN"] for job in jobs().values() for s in job.get("steps") or []
+               if "GH_TOKEN" in (s.get("env") or {})}
+    assert sorted(holders) == sorted(step("deliver", name)["name"] for name in (
+        "Commit as the monorepo commit's author", "Merge by rebase", "Close the pull request"))
+    assert set(holders.values()) == {"${{ steps.app.outputs.token }}"}
+    assert "github.token" not in (WORKFLOWS / "relay.yml").read_text(encoding="utf-8")
 
 
-def fake_gh(tmp_path):
+# --------------------------------------------------------------------------- #
+# Only a merged pool state is delivered                                       #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("which, error", [
+    ("main", None), ("an ancestor", None),
+    ("a side branch", "is not on main (at "), ("no commit", "QuantEcon/lectures has no commit"),
+])
+def test_a_commit_that_is_not_on_main_is_refused(tmp_path, which, error):
+    pool = tmp_path / "pool"
+    pool.mkdir()
+    git(pool, "init", "-q", "-b", "main")
+    for name in ("first", "second"):
+        git(pool, *GIT_ID, "commit", "-q", "--allow-empty", "-m", name)
+    first = git(pool, "rev-parse", "HEAD~1").strip()
+    git(pool, "switch", "-q", "-c", "side", first)
+    git(pool, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "a pull request not merged")
+    side = git(pool, "rev-parse", "HEAD").strip()
+    git(pool, "switch", "-q", "main")
+    commit = {"main": git(pool, "rev-parse", "HEAD").strip(), "an ancestor": first, "a side branch": side,
+              "no commit": "0" * 40}[which]
+
+    res, _ = run_script(step("deliver", "Refuse a commit that is not on main")["run"],
+                        {"COMMIT": commit, "GITHUB_SHA": "main's"}, tmp_path, cwd=pool)
+
+    if error is None:
+        assert res.returncode == 0, res.stdout + res.stderr
+    else:
+        assert res.returncode == 1 and error in res.stdout, res.stdout + res.stderr
+
+
+# --------------------------------------------------------------------------- #
+# A stand-in for gh                                                           #
+# --------------------------------------------------------------------------- #
+FAKE_GH = '''#!{python}
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["GH_LOG"], "a", encoding="utf-8") as log:
+    log.write(" ".join(args) + "\\n")
+path = os.environ["FAKE_GH"]
+scenario = json.load(open(path, encoding="utf-8"))
+
+
+def take(key):
+    """The next answer to a read, the last one repeating; None is a read that fails."""
+    answers = scenario[key]
+    value = answers.pop(0) if len(answers) > 1 else answers[0]
+    json.dump(scenario, open(path, "w", encoding="utf-8"))
+    if value is None:
+        sys.exit(1)
+    print(value)
+
+
+fields = args[args.index("--json") + 1] if "--json" in args else ""
+if args[:2] == ["pr", "view"] and fields == "mergeable":
+    take("mergeable")
+elif args[:2] == ["pr", "view"] and fields == "state,mergeCommit":
+    take("views")
+elif args[:2] == ["pr", "view"] and fields == "state":
+    take("states")
+elif args[:2] == ["pr", "merge"]:
+    sys.exit(scenario["merge_rc"])
+elif args[:2] == ["pr", "close"]:
+    sys.exit(scenario["close_rc"])
+elif args[:2] == ["pr", "create"]:
+    body = open(args[args.index("--body-file") + 1], encoding="utf-8").read()
+    with open(os.environ["GH_LOG"], "a", encoding="utf-8") as log:
+        log.write("BODY " + json.dumps(body) + "\\n")
+    print(scenario["url"])
+elif args[:3] == ["api", "-X", "DELETE"]:
+    sys.exit(scenario["delete_rc"])
+elif args[0] == "api" and args[1].startswith("users/"):
+    print(scenario["user_id"])
+elif args[0] == "api" and args[1].endswith("/git/ref/heads/main"):
+    print(scenario["main"])
+elif args[0] == "api" and "/commits/" in args[1]:
+    print(scenario["parents"])
+else:
+    sys.exit(9)
+'''
+MERGED_VIEW = json.dumps({"state": "MERGED", "mergeCommit": {"oid": "a" * 40}})
+NULL_VIEW = json.dumps({"state": "MERGED", "mergeCommit": None})
+OPEN_VIEW = json.dumps({"state": "OPEN", "mergeCommit": None})
+
+
+def fake_gh(tmp_path, **scenario):
+    """``(bin dir, log, env)``: gh, sleep and base64 stand-ins first on PATH.
+    gh answers each read from ``scenario`` and logs every call (sleep too)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name, text in (("gh", FAKE_GH), ("sleep", "#!/bin/bash\n")):
-        (bin_dir / name).write_text(text, encoding="utf-8")
-        (bin_dir / name).chmod(0o755)
     log = tmp_path / "gh.log"
     log.write_text("", encoding="utf-8")
-    return bin_dir, log
+    for name, text in (("gh", FAKE_GH.replace("{python}", sys.executable)),
+                       ("sleep", f'#!/bin/bash\necho sleep >> "{log}"\n'),
+                       ("base64", "#!/bin/sh\ncat > /dev/null\necho ZmFrZQ==\n")):
+        (bin_dir / name).write_text(text, encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    answers = {"mergeable": ["MERGEABLE"], "main": MADE_ON, "merge_rc": 0, "views": [MERGED_VIEW],
+               "states": [json.dumps({"state": "OPEN"})], "parents": MADE_ON, "close_rc": 0, "delete_rc": 0,
+               "user_id": "1234", "url": "https://github.com/QuantEcon/test-lecture-dp/pull/7", **scenario}
+    (tmp_path / "gh.json").write_text(json.dumps(answers), encoding="utf-8")
+    return bin_dir, log, {"FAKE_GH": str(tmp_path / "gh.json"), "GH_LOG": str(log), "GH_TOKEN": "t",
+                          "REPOSITORY": "QuantEcon/test-lecture-dp"}
 
 
-def merge(tmp_path, main=MADE_ON, parents=MADE_ON, mergeable="MERGEABLE"):
-    bin_dir, log = fake_gh(tmp_path)
-    env = {"GH_TOKEN": "t", "REPOSITORY": "QuantEcon/test-lecture-dp", "NUMBER": "7", "HEAD_SHA": "f" * 40,
-           "BRANCH": "relay/dp-x", "MADE_ON": MADE_ON, "GH_LOG": str(log), "FAKE_MAIN": main,
-           "FAKE_PARENTS": parents, "FAKE_MERGED": "a" * 40, "FAKE_MERGEABLE": mergeable}
+def calls(log):
+    return log.read_text(encoding="utf-8").splitlines()
+
+
+# --------------------------------------------------------------------------- #
+# The merge: by rebase, only onto the commit the delivery was made on (A12),  #
+# and read back from GitHub                                                   #
+# --------------------------------------------------------------------------- #
+def merge(tmp_path, **scenario):
+    bin_dir, log, env = fake_gh(tmp_path, **scenario)
+    env |= {"NUMBER": "7", "HEAD_SHA": "f" * 40, "BRANCH": "relay/dp-x", "MADE_ON": MADE_ON}
     res, outputs = run_script(step("deliver", "Merge by rebase")["run"], env, tmp_path, [bin_dir])
-    return res, outputs, log.read_text(encoding="utf-8").splitlines()
+    return res, outputs, calls(log)
 
 
 def test_it_merges_by_rebase_while_main_is_still_the_commit_it_was_made_on(tmp_path):
-    res, outputs, calls = merge(tmp_path)
+    res, outputs, made = merge(tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert f"pr merge 7 -R QuantEcon/test-lecture-dp --rebase --match-head-commit {'f' * 40}" in calls
-    assert outputs == {"merged": "a" * 40}
+    assert f"pr merge 7 -R QuantEcon/test-lecture-dp --rebase --match-head-commit {'f' * 40}" in made
+    assert outputs == {"merged": "a" * 40} and "sleep" not in made
 
 
 def test_it_does_not_merge_once_main_has_moved(tmp_path):
-    res, outputs, calls = merge(tmp_path, main="b" * 40)
+    res, outputs, made = merge(tmp_path, main="b" * 40)
     assert res.returncode == 1
     assert f"main moved from {MADE_ON} to {'b' * 40} after the delivery was made, so it is not merged" in res.stdout
-    assert not any(c.startswith("pr merge") for c in calls) and outputs == {}
+    assert not any(c.startswith("pr merge") for c in made) and outputs == {}
 
 
-def test_it_does_not_merge_what_is_not_mergeable(tmp_path):
-    res, outputs, calls = merge(tmp_path, mergeable="CONFLICTING")
+def test_it_does_not_merge_what_is_not_mergeable_and_does_not_wait_for_it(tmp_path):
+    res, outputs, made = merge(tmp_path, mergeable=["CONFLICTING"])
     assert res.returncode == 1 and "is not mergeable (CONFLICTING)" in res.stdout
-    assert not any(c.startswith("pr merge") for c in calls) and outputs == {}
+    assert not any(c.startswith("pr merge") for c in made) and outputs == {}
+    assert "sleep" not in made and sum("mergeable" in c for c in made) == 1
+
+
+def test_it_waits_while_github_has_not_decided_whether_it_is_mergeable(tmp_path):
+    res, outputs, made = merge(tmp_path, mergeable=["UNKNOWN", "UNKNOWN", "MERGEABLE"])
+    assert res.returncode == 0 and outputs == {"merged": "a" * 40}
+    assert made.count("sleep") == 2
 
 
 def test_a_merge_onto_another_commit_fails_and_still_reports_the_merge(tmp_path):
@@ -267,19 +366,59 @@ def test_a_merge_onto_another_commit_fails_and_still_reports_the_merge(tmp_path)
     assert outputs == {"merged": "a" * 40}
 
 
-@pytest.mark.parametrize("number, call", [
-    ("7", "pr close 7 -R QuantEcon/test-lecture-dp --delete-branch --comment"),
-    ("", "api -X DELETE repos/QuantEcon/test-lecture-dp/git/refs/heads/relay/dp-x"),
+@pytest.mark.parametrize("merge_rc, views, reads", [
+    # The merge call fails after GitHub merged.
+    (1, [MERGED_VIEW], 1),
+    # A read fails, then GitHub has no merge commit yet (gh's empty line), then it has.
+    (0, [None, NULL_VIEW, MERGED_VIEW], 3),
+    (0, [OPEN_VIEW, MERGED_VIEW], 2),
 ])
-def test_a_delivery_not_merged_leaves_no_pull_request_open_and_no_branch(tmp_path, number, call):
-    bin_dir, log = fake_gh(tmp_path)
-    env = {"GH_TOKEN": "t", "REPOSITORY": "QuantEcon/test-lecture-dp", "NUMBER": number, "BRANCH": "relay/dp-x",
-           "GH_LOG": str(log), "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "QuantEcon/lectures",
-           "GITHUB_RUN_ID": "1"}
-    res, _ = run_script(step("deliver", "Close the pull request")["run"], env, tmp_path, [bin_dir])
+def test_a_merged_delivery_is_read_back_as_merged(tmp_path, merge_rc, views, reads):
+    res, outputs, made = merge(tmp_path, merge_rc=merge_rc, views=views)
     assert res.returncode == 0, res.stdout + res.stderr
-    calls = log.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 1 and calls[0].startswith(call)
+    assert outputs == {"merged": "a" * 40}
+    assert sum("state,mergeCommit" in c for c in made) == reads and made.count("sleep") == reads - 1
+    assert ("gh pr merge exited 1, and GitHub reads" in res.stdout) == (merge_rc == 1)
+
+
+@pytest.mark.parametrize("merge_rc, views", [(1, [OPEN_VIEW]), (0, [NULL_VIEW]), (0, [None])])
+def test_a_delivery_not_read_as_merged_with_its_commit_fails_and_names_no_merge(tmp_path, merge_rc, views):
+    res, outputs, made = merge(tmp_path, merge_rc=merge_rc, views=views)
+    assert res.returncode == 1 and "is not read as merged, with its merge commit" in res.stdout
+    assert outputs == {} and sum("state,mergeCommit" in c for c in made) == 12
+
+
+def close(tmp_path, number="7", **scenario):
+    bin_dir, log, env = fake_gh(tmp_path, **scenario)
+    env |= {"NUMBER": number, "BRANCH": "relay/dp-x", "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "QuantEcon/lectures", "GITHUB_RUN_ID": "1"}
+    res, outputs = run_script(step("deliver", "Close the pull request")["run"], env, tmp_path, [bin_dir])
+    assert res.returncode == 0, res.stdout + res.stderr
+    return res, outputs, [c for c in calls(log) if c != "sleep" and not c.startswith("pr view")]
+
+
+OPEN_STATE, MERGED_STATE = json.dumps({"state": "OPEN"}), json.dumps({"state": "MERGED"})
+
+
+@pytest.mark.parametrize("number, scenario, closing, outcome", [
+    ("7", {}, "pr close 7 -R QuantEcon/test-lecture-dp --delete-branch --comment", "closed"),
+    ("7", {"states": [None, OPEN_STATE]}, "pr close 7 -R QuantEcon/test-lecture-dp --delete-branch --comment",
+     "closed"),
+    ("7", {"close_rc": 1}, "pr close 7 -R QuantEcon/test-lecture-dp --delete-branch --comment", "open"),
+    ("", {}, "api -X DELETE repos/QuantEcon/test-lecture-dp/git/refs/heads/relay/dp-x", "deleted"),
+    ("", {"delete_rc": 1}, "api -X DELETE repos/QuantEcon/test-lecture-dp/git/refs/heads/relay/dp-x", "left"),
+])
+def test_a_delivery_not_merged_leaves_no_pull_request_open_and_no_branch(tmp_path, number, scenario, closing,
+                                                                         outcome):
+    _, outputs, made = close(tmp_path, number, **scenario)
+    assert len(made) == 1 and made[0].startswith(closing)
+    assert outputs == {"outcome": outcome}
+
+
+def test_a_pull_request_github_reads_as_merged_is_not_closed(tmp_path):
+    res, outputs, made = close(tmp_path, states=[None, MERGED_STATE])
+    assert made == [] and outputs == {"outcome": "merged"}
+    assert "is merged, though this run could not read its merge commit" in res.stdout
 
 
 def test_the_close_and_the_check_follow_the_merge():
@@ -287,9 +426,8 @@ def test_the_close_and_the_check_follow_the_merge():
         "always() && steps.pr.outputs.branch != '' && steps.merge.outputs.merged == ''")
     check = step("deliver", "Check the series")
     assert check["if"].startswith("!cancelled() && ")
-    assert ('tools/relay diff "$SITE" --at "$COMMIT" --against target --delivered "$MADE_ON" --strict'
+    assert ('tools/relay diff "$SITE" --at "$COMMIT" --against checked --delivered "$MADE_ON" --strict'
             in check["run"])
-    assert 'git -C target checkout -q --detach "$MERGED"' in check["run"]
 
 
 # --------------------------------------------------------------------------- #
@@ -298,40 +436,112 @@ def test_the_close_and_the_check_follow_the_merge():
 @pytest.fixture
 def fake_uv_script(tmp_path):
     """A ``uv`` first on PATH that runs ``uv run --script TOOL ARGS`` with this
-    interpreter, offline."""
+    interpreter, offline, and then, given ``STRAY``, writes that file, as a
+    tool that wrote more than it names would."""
     bin_dir = tmp_path / "uv-bin"
     bin_dir.mkdir()
     (bin_dir / "uv").write_text(
-        f'#!/bin/bash\n[ "$1 $2" = "run --script" ] || exit 9\nshift 2\nexec {sys.executable} "$@"\n',
-        encoding="utf-8")
+        f'#!/bin/bash\n[ "$1 $2" = "run --script" ] || exit 9\nshift 2\n"{sys.executable}" "$@"\nrc=$?\n'
+        '[ -z "$STRAY" ] || printf "stray\\n" > "$STRAY"\nexit $rc\n', encoding="utf-8")
     (bin_dir / "uv").chmod(0o755)
     return bin_dir
 
 
-def deliver_step(repo, at, made_on, bin_dir, tmp_path):
-    env = {"SITE": "dp", "COMMIT": at, "MADE_ON": made_on}
+def deliver_step(repo, at, made_on, bin_dir, tmp_path, **env):
+    env = {"SITE": "dp", "COMMIT": at, "MADE_ON": made_on, **env}
     return run_script(step("deliver", "Transform, lint and overlay")["run"], env, tmp_path, [bin_dir], cwd=repo.root)
+
+
+def target_of(repo, series):
+    """The workflow's clone of the target, at its main."""
+    target = repo.root / "target"
+    git(repo.root, "clone", "-q", str(series), str(target))
+    return target, git(target, "rev-parse", "HEAD").strip()
+
+
+def plan_of(repo):
+    return json.loads((repo.root / "plan.json").read_text(encoding="utf-8"))
+
+
+def staged(target):
+    return sorted(git(target, "diff", "--cached", "--name-only", "--no-renames").split())
 
 
 def test_the_delivery_step_delivers_then_finds_nothing_to_deliver(make_repo, tmp_path, fake_uv_script):
     repo = dp_repo(make_repo)
     series, _ = series_checkout(repo, "dp")
-    git(repo.root, "clone", "-q", str(series), str(repo.root / "target"))
-    target = repo.root / "target"
-    made_on = git(target, "rev-parse", "HEAD").strip()
+    target, made_on = target_of(repo, series)
     at = pool_head(repo)
 
     res, outputs = deliver_step(repo, at, made_on, fake_uv_script, tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
     assert outputs == {"changed": "true"}
-    staged = git(target, "diff", "--cached", "--name-only").split()
-    assert ".relay/delivered.json" in staged and "lectures/lqcontrol.md" in staged
-    assert all(p.startswith(("lectures/", ".relay/")) for p in staged)
+    assert staged(target) == plan_of(repo)["paths"]
+    assert ".relay/delivered.json" in staged(target) and "lectures/lqcontrol.md" in staged(target)
 
-    made_on = commit_delivery(target, json.loads((repo.root / "plan.json").read_text(encoding="utf-8")))
+    made_on = commit_delivery(target, plan_of(repo))
     res, outputs = deliver_step(repo, at, made_on, fake_uv_script, tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert outputs == {"changed": "false"} and "Nothing to deliver" in res.stdout
+    assert outputs == {"changed": "false"} and "Nothing to deliver" in res.stdout and plan_of(repo)["paths"] == []
+
+
+def ignoring_series(repo, ignore, attributes=None):
+    """dp's repository with ``.gitignore`` (and ``.gitattributes``) lines, and
+    without the lecture ``gone`` (when the site has it), which the delivery
+    then adds."""
+    series, _ = series_checkout(repo, "dp")
+    (series / ".gitignore").write_text(ignore, encoding="utf-8")
+    if attributes:
+        (series / ".gitattributes").write_text(attributes, encoding="utf-8")
+    (series / "lectures" / "gone.md").unlink(missing_ok=True)
+    git(series, "add", "-A")
+    if attributes:
+        git(series, "add", "--renormalize", ".")
+    git(series, *GIT_ID, "commit", "-q", "-m", "the series ignores some paths")
+    return series
+
+
+def test_a_delivered_file_the_target_ignores_is_committed(make_repo, tmp_path, fake_uv_script):
+    """S1: `git add -A` would leave a new file the target's .gitignore matches
+    out of the commit; the delivery stages every path it names."""
+    repo = dp_repo(make_repo, extra=("gone",))
+    series = ignoring_series(repo, "lectures/gone.md\n.relay/\n")
+    target, made_on = target_of(repo, series)
+
+    res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs == {"changed": "true"}
+    assert {"lectures/gone.md", ".relay/delivered.json"} <= set(staged(target))
+    assert staged(target) == plan_of(repo)["paths"]
+
+
+@pytest.mark.parametrize("stray", ["README.md", "notes.txt", "build.log", "lectures/stray.md", "lectures/build.log"])
+def test_a_change_the_delivery_does_not_name_stops_it(make_repo, tmp_path, fake_uv_script, stray):
+    """Outside lectures/ and .relay/, or inside and not named, ignored or not:
+    the checkout must hold nothing but what is staged."""
+    repo = dp_repo(make_repo)
+    series = ignoring_series(repo, "*.log\n")
+    target, made_on = target_of(repo, series)
+
+    res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path, STRAY=str(target / stray))
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "the checkout holds changes the delivery does not commit" in res.stdout and stray in res.stdout
+    assert outputs == {} and stray not in staged(target)
+
+
+def test_what_is_staged_must_be_what_the_delivery_names(make_repo, tmp_path, fake_uv_script):
+    """A target whose line-ending rule makes a written file the same as its
+    main stages less than the delivery names: refused, not delivered short."""
+    repo = dp_repo(make_repo)
+    series = ignoring_series(repo, "", attributes="*.md text eol=crlf\n")
+    target, made_on = target_of(repo, series)
+
+    res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path)
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "what is staged is not what the delivery names" in res.stdout and outputs == {}
 
 
 def test_the_delivery_step_fails_on_a_lint_refusal(make_repo, tmp_path, fake_uv_script):
@@ -339,10 +549,107 @@ def test_the_delivery_step_fails_on_a_lint_refusal(make_repo, tmp_path, fake_uv_
     lecture = repo.pool("kalman.md")
     lecture.write_text(lecture.read_text(encoding="utf-8") + "\nSee {doc}`nowhere:kalman`.\n", encoding="utf-8")
     series, _ = series_checkout(repo, "dp")
-    git(repo.root, "clone", "-q", str(series), str(repo.root / "target"))
-    made_on = git(repo.root / "target", "rev-parse", "HEAD").strip()
+    target, made_on = target_of(repo, series)
 
     res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path)
 
     assert res.returncode == 1 and "::error::the lint refused the delivery" in res.stdout
-    assert outputs == {} and git(repo.root / "target", "status", "--porcelain") == ""
+    assert outputs == {} and git(target, "status", "--porcelain") == ""
+
+
+# --------------------------------------------------------------------------- #
+# The commit, as the workflow makes it (A11)                                  #
+# --------------------------------------------------------------------------- #
+def commit_step(repo, at, made_on, tmp_path, bin_dir, env):
+    env = env | {"APP_SLUG": "quantecon-lectures", "SITE": "dp", "COMMIT": at, "MADE_ON": made_on,
+                 "GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SERVER_URL": "https://github.com",
+                 "GITHUB_REPOSITORY": "QuantEcon/lectures"}
+    return run_script(step("deliver", "Commit as the monorepo commit's author")["run"], env, tmp_path, [bin_dir],
+                      cwd=repo.root)
+
+
+def staged_delivery(make_repo, tmp_path, fake_uv_script):
+    repo = dp_repo(make_repo)
+    series, _ = series_checkout(repo, "dp")
+    target, made_on = target_of(repo, series)
+    at = pool_commit_as(repo, "Fixes: #12, tidy kalman (#34)")
+    res, outputs = deliver_step(repo, at, made_on, fake_uv_script, tmp_path)
+    assert res.returncode == 0 and outputs == {"changed": "true"}, res.stdout + res.stderr
+    return repo, series, target, at, made_on
+
+
+def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(make_repo, tmp_path, fake_uv_script):
+    repo, series, target, at, made_on = staged_delivery(make_repo, tmp_path, fake_uv_script)
+    for hook in ("pre-commit", "commit-msg", "pre-push"):  # left in the clone: never run with the token
+        (target / ".git" / "hooks" / hook).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (target / ".git" / "hooks" / hook).chmod(0o755)
+    bin_dir, log, env = fake_gh(tmp_path)
+    plan = plan_of(repo)
+
+    res, outputs = commit_step(repo, at, made_on, tmp_path, bin_dir, env)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    head = git(target, "rev-parse", "HEAD").strip()
+    branch = f"relay/dp-{at[:12]}-77-2"
+    assert outputs == {"head": head, "branch": branch, "url": "https://github.com/QuantEcon/test-lecture-dp/pull/7",
+                       "number": "7"}
+    shown = git(target, "log", "-1", "--format=%an <%ae>%n%aI%n%cn <%ce>%n%P%n%(trailers:key=Relayed-from,valueonly)")
+    assert shown.strip().splitlines() == [
+        "Ada Author <ada@example.org>", "2026-12-01T10:00:00+11:00",
+        "quantecon-lectures[bot] <1234+quantecon-lectures[bot]@users.noreply.github.com>", made_on,
+        f"QuantEcon/lectures@{at} (QuantEcon/lectures#34)"]
+    assert git(target, "log", "-1", "--format=%B") == plan["message"] + "\n"
+    assert git(series, "rev-parse", f"refs/heads/{branch}").strip() == head
+    made = calls(log)
+    create = next(c for c in made if c.startswith("pr create"))
+    assert create.startswith(f"pr create -R QuantEcon/test-lecture-dp --base main --head {branch} --title "
+                             f"{plan['title']} --body-file")
+    body = json.loads(next(c for c in made if c.startswith("BODY "))[len("BODY "):])
+    assert f"QuantEcon/lectures@{at} (QuantEcon/lectures#34)" in body
+    assert "project-monorepo" not in body and not re.search(r"(?<![\w/.-])#\d", body)
+
+
+def test_a_failed_push_still_names_the_branch_for_the_cleanup(make_repo, tmp_path, fake_uv_script):
+    repo, _, target, at, made_on = staged_delivery(make_repo, tmp_path, fake_uv_script)
+    git(target, "remote", "set-url", "origin", str(tmp_path / "nowhere.git"))
+    bin_dir, log, env = fake_gh(tmp_path)
+
+    res, outputs = commit_step(repo, at, made_on, tmp_path, bin_dir, env)
+
+    assert res.returncode != 0
+    assert outputs == {"head": git(target, "rev-parse", "HEAD").strip(), "branch": f"relay/dp-{at[:12]}-77-2"}
+    assert not any(c.startswith("pr create") for c in calls(log))
+
+
+# --------------------------------------------------------------------------- #
+# The check after the merge reads GitHub's commit, not the working tree (S1)  #
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("merged, returncode", [("every path", 0), ("without the ignored file", 1)])
+def test_the_check_reads_a_fresh_checkout_of_the_merged_commit(make_repo, tmp_path, fake_uv_script, merged,
+                                                               returncode):
+    repo = dp_repo(make_repo, extra=("gone",))
+    series = ignoring_series(repo, "lectures/gone.md\n")
+    target, made_on = target_of(repo, series)
+    at = pool_head(repo)
+    res, _ = deliver_step(repo, at, made_on, fake_uv_script, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    # GitHub, as a bare repository the workflow's https://github.com/ addresses reach.
+    github = tmp_path / "github"
+    bare = github / "QuantEcon" / "test-lecture-dp.git"
+    bare.parent.mkdir(parents=True)
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+    git(bare, "config", "uploadpack.allowAnySHA1InWant", "true")
+    if merged != "every path":  # what `git add -A` made of the delivery, with the file left in the working tree
+        git(target, "reset", "-q", "--", "lectures/gone.md")
+    git(target, *GIT_ID, "commit", "-q", "-m", "the delivery")
+    git(target, "push", "-q", str(bare), "HEAD:refs/heads/main")
+    assert (target / "lectures" / "gone.md").is_file()
+    env = {"SITE": "dp", "COMMIT": at, "REPOSITORY": "QuantEcon/test-lecture-dp", "MADE_ON": made_on,
+           "MERGED": git(target, "rev-parse", "HEAD").strip(), "GIT_CONFIG_COUNT": "1",
+           "GIT_CONFIG_KEY_0": f"url.{github.as_uri()}/.insteadOf", "GIT_CONFIG_VALUE_0": "https://github.com/"}
+
+    res, _ = run_script(step("deliver", "Check the series")["run"], env, tmp_path, [fake_uv_script], cwd=repo.root)
+
+    assert res.returncode == returncode, res.stdout + res.stderr
+    if returncode:
+        assert "lectures/gone.md" in res.stdout

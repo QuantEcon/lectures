@@ -110,6 +110,7 @@ def test_the_first_delivery_writes_the_tree_and_its_record_and_leaves_the_rest(m
     for rel in ("README.md", "lectures/old_page.md", "lectures/_static/lecture_specific/unused.png"):
         assert after[rel] == before[rel]
     assert plan["changed"] and plan["record"] and plan["deleted"] == []
+    assert plan["paths"] == sorted(plan["written"] + [".relay/delivered.json"])
     assert "lectures/lqcontrol.md" in plan["written"] and "lectures/kalman.md" not in plan["written"]
     assert plan["unchanged"] == len(expected) - len(plan["written"])
     record = json.loads((series / ".relay" / "delivered.json").read_text(encoding="utf-8"))
@@ -145,6 +146,7 @@ def test_a_delivery_deletes_only_what_the_last_record_lists_and_the_tree_lacks(m
 
     assert res.returncode == 0, res.stdout + res.stderr
     assert plan["deleted"] == ["lectures/lqcontrol.md"] and plan["changed"]
+    assert plan["paths"] == sorted(plan["written"] + plan["deleted"] + [".relay/delivered.json"])
     assert not (series / "lectures" / "lqcontrol.md").exists()
     for rel in ("old_page.md", "_static/lecture_specific/unused.png", "kalman.md", "intro.md"):
         assert (series / "lectures" / rel).is_file(), rel
@@ -181,8 +183,8 @@ def test_a_record_that_is_not_this_sites_stops_the_delivery_before_anything_is_w
     assert status(series) == "" and plan is None
 
 
-@pytest.mark.parametrize("where", ["a delivered file", "a folder on the way", "the record's folder", "the record",
-                                   "a recorded file to delete"])
+@pytest.mark.parametrize("where", ["a delivered file", "a folder on the way", "the record's folder",
+                                   "the record's folder, holding no record", "the record", "a recorded file to delete"])
 def test_a_link_in_the_way_stops_the_delivery_before_anything_is_written(make_repo, tmp_path, where):
     """The relay never writes, or deletes, through a link: a link planted in
     the checkout could otherwise send a write outside it."""
@@ -199,10 +201,13 @@ def test_a_link_in_the_way_stops_the_delivery_before_anything_is_written(make_re
     outside.mkdir()
     (outside / "lqcontrol.md").write_text("outside\n", encoding="utf-8")
     (outside / "delivered.json").write_text(json.dumps({"site": "dp", "files": []}), encoding="utf-8")
+    (tmp_path / "empty").mkdir()
     link, to = {
         "a delivered file": ("lectures/lqcontrol.md", outside / "lqcontrol.md"),
         "a folder on the way": ("lectures/_static", outside),
         "the record's folder": (".relay", outside),
+        # read_record finds no record there; only the overlay's check stops the write through the link.
+        "the record's folder, holding no record": (".relay", tmp_path / "empty"),
         "the record": (".relay/delivered.json", outside / "delivered.json"),
         "a recorded file to delete": ("lectures/planted.md", outside / "lqcontrol.md"),
     }[where]
@@ -213,12 +218,13 @@ def test_a_link_in_the_way_stops_the_delivery_before_anything_is_written(make_re
         path.unlink(missing_ok=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.symlink_to(to)
-    before, outside_before = files_of(series), files_of(outside)
+    before, outside_before, empty_before = files_of(series), files_of(outside), files_of(tmp_path / "empty")
 
     res, plan = deliver(repo, "dp", series, pool_head(repo), "--base-at", made_on)
 
     assert res.returncode == 2 and "is a link, or is reached through one" in res.stderr, res.stderr
     assert files_of(outside) == outside_before and files_of(series) == before and plan is None
+    assert files_of(tmp_path / "empty") == empty_before
 
 
 # --------------------------------------------------------------------------- #
@@ -263,6 +269,7 @@ def rules(problems):
 @pytest.mark.parametrize("text, files, found", [
     ("```{include} _admonition/gpu.md\n```\n", (), [("missing", "lec.md")]),
     ("```{include} _admonition/gpu.md\n```\n", ("_admonition/gpu.md",), []),
+    ("```{include} ../outside.md\n```\n", (), [("missing", "lec.md")]),
     ("```{figure} /_static/lecture_specific/lec/f.png\n```\n", (), [("missing", "lec.md")]),
     ("![a figure](_static/lecture_specific/lec/f.png)\n", ("_static/lecture_specific/lec/f.png",), []),
     ("{download}`notes <_static/lecture_specific/lec/n.pdf>`\n", (), [("missing", "lec.md")]),
@@ -298,6 +305,32 @@ def test_a_file_found_by_pattern_that_the_series_holds_and_the_tree_lacks_is_ref
     (series / "_static" / "lecture_specific" / "lec" / "data.csv").write_text("a\n", encoding="utf-8")
     problems = RELAY.lint(t, series)
     assert rules(problems) == [("missing", "lec.md")] and "the series holds a copy" in problems[0][2]
+
+
+def test_the_delivery_lints_against_the_series_it_is_made_on(make_repo):
+    """deliver gives the lint the checkout's lectures/: a pool lecture that
+    names, by pattern alone, a file the series holds and the tree lacks is
+    refused before anything is written."""
+    repo = relay_repo(make_repo)
+    repo.lecture("intermediate", "kalman", lecture_text("Kalman"))
+    site(repo, "intermediate", ["kalman"])
+    promoted(repo, "intermediate")
+    lecture = repo.pool("kalman.md")
+    lecture.write_text(lecture.read_text(encoding="utf-8")
+                       + "```{code-cell} ipython3\ndf = read('_static/lecture_specific/kalman/data.csv')\n```\n",
+                       encoding="utf-8")
+    series, _ = series_checkout(repo, "intermediate")
+    (series / "lectures" / "_static" / "lecture_specific" / "kalman").mkdir(parents=True)
+    (series / "lectures" / "_static" / "lecture_specific" / "kalman" / "data.csv").write_text("a\n", encoding="utf-8")
+    git(series, "add", "-A")
+    git(series, *GIT_ID, "commit", "-q", "-m", "a file the pool does not hold")
+    made_on = git(series, "rev-parse", "HEAD").strip()
+
+    res, plan = deliver(repo, "intermediate", series, pool_head(repo), "--base-at", made_on)
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert [(p["rule"], p["path"]) for p in plan["lint"]] == [("missing", "lectures/kalman.md")]
+    assert "the series holds a copy" in plan["lint"][0]["detail"] and status(series) == ""
 
 
 def test_the_lint_refuses_a_contents_entry_with_no_file_and_an_unresolved_citation():
@@ -370,6 +403,12 @@ def test_the_lint_is_clean_on_the_round_trip_of_every_series(make_repo):
     # After a slash, GitHub may still read a keyword, so it goes too.
     ("tools/fix: #5", "tools/ QuantEcon/lectures#5"),
     ("Update kalman", "Update kalman"),
+    # A keyword ending a hyphenated word goes, with its hyphen, before a reference; elsewhere it stays.
+    ("hot-fix #12", "hot QuantEcon/lectures#12"),
+    ("re-fix: #12 and auto-close #5", "re QuantEcon/lectures#12 and auto QuantEcon/lectures#5"),
+    ("bug-fix QuantEcon/lecture-dp#3", "bug QuantEcon/lecture-dp#3"),
+    ("a hot-fix for kalman", "a hot-fix for kalman"),
+    ("fix-up #3", "fix-up QuantEcon/lectures#3"),
 ])
 def test_the_title_is_neutralised(title, neutral):
     RELAY = load_relay()
@@ -438,7 +477,7 @@ def test_a_second_delivery_of_the_same_commit_changes_nothing(make_repo, base_at
 
     assert res.returncode == 0, res.stderr
     assert "nothing to deliver: the series already holds the tree" in res.stdout
-    assert (plan["changed"], plan["written"], plan["deleted"], plan["record"]) == (False, [], [], False)
+    assert (plan["changed"], plan["written"], plan["deleted"], plan["record"], plan["paths"]) == (False, [], [], False, [])
     assert status(series) == ""
     assert (series / ".relay" / "delivered.json").stat().st_mtime_ns == record
 

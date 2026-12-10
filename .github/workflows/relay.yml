@@ -20,7 +20,11 @@ name: relay
 #            commit's), lints the tree (a refusal writes nothing and fails
 #            the run), overlays it on the checkout (writing its files, and
 #            deleting only the files the last record, .relay/delivered.json,
-#            lists and the tree lacks) and writes the new record. A delivery
+#            lists and the tree lacks) and writes the new record. It stages
+#            exactly the paths the tool names (`paths` in its plan), with
+#            `git add -f`, so a file the target's .gitignore matches is
+#            committed too, and refuses the delivery unless what is staged is
+#            those paths and nothing else in the checkout changed. A delivery
 #            that changes nothing ends there, green, with no token minted and
 #            no pull request (E5). Otherwise it mints the App's token for the
 #            target alone, commits as the monorepo commit's author (committer
@@ -29,11 +33,15 @@ name: relay
 #            QuantEcon/lectures#N: A11) and no labels, and merges it by
 #            rebase only while the target's main is still M (A12): if main
 #            moved, it closes the pull request and fails, and a new dispatch
-#            makes the delivery again on the new main. Then
-#            `tools/relay diff --delivered M --strict` checks the merged
-#            commit (or, for nothing delivered, M) against the relay of the
-#            pool at the commit, and fails the run on any difference. The
-#            run's summary gives each step's outcome.
+#            makes the delivery again on the new main. After the merge call
+#            it reads the pull request again, with retries, and takes its
+#            merge commit only once GitHub says it is merged; it closes a
+#            pull request only when GitHub says it is not. Then
+#            `tools/relay diff --delivered M --strict` checks a fresh
+#            checkout from GitHub of the merged commit (or, for nothing
+#            delivered, of M), never the working tree the delivery wrote,
+#            against the relay of the pool at the commit, and fails the run
+#            on any difference. The run's summary gives each step's outcome.
 #
 # WHERE IT DELIVERS: TARGETS below, a fixed list of site=owner/name pairs
 # (A10). It starts with the test double alone, dp=QuantEcon/test-lecture-dp,
@@ -211,18 +219,32 @@ jobs:
             echo "::error::tools/relay deliver stopped (exit $rc): its error is above"
             exit 1
           fi
-          outside=$(git -C target status --porcelain -- ':!lectures' ':!.relay')
-          if [ -n "$outside" ]; then
-            echo "::error::the delivery changed files outside lectures/ and .relay/:"
-            echo "$outside"
+          # Stage exactly the paths the delivery names, read literally, and with -f: a file the target's
+          # .gitignore matches is still the series' file, and `git add` would otherwise leave it out.
+          jq -j '.paths[] | . + "\u0000"' plan.json > paths.nul
+          if [ -s paths.nul ]; then
+            git -C target --literal-pathspecs add -A -f --pathspec-from-file="$PWD/paths.nul" --pathspec-file-nul
+          fi
+          # Nothing else in the checkout may differ from what is staged: no change outside lectures/ and
+          # .relay/, and no file, ignored or not, that the delivery wrote and does not commit.
+          left=$(git -C target status --porcelain --ignored --untracked-files=all | grep -v '^. ' || true)
+          if [ -n "$left" ]; then
+            echo "::error::the checkout holds changes the delivery does not commit (outside lectures/ and .relay/, or not among the paths it names), so nothing is delivered:"
+            echo "$left"
             exit 1
           fi
-          git -C target add -A -- lectures .relay
-          if git -C target diff --cached --quiet; then
+          staged=$(git -C target diff --cached --name-only --no-renames -z | tr '\0' '\n' | LC_ALL=C sort)
+          named=$(jq -r '.paths[]' plan.json | LC_ALL=C sort)
+          if [ "$staged" != "$named" ]; then
+            echo "::error::what is staged is not what the delivery names, so nothing is delivered (a filter or line-ending rule in the target may have changed a file); named, then staged:"
+            diff <(echo "$named") <(echo "$staged") || true
+            exit 1
+          fi
+          if [ -z "$staged" ]; then
             echo "Nothing to deliver: the target's main already holds the tree, so no pull request is opened."
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            git -C target diff --cached --stat | tail -n 1
+            echo "Staged $(echo "$staged" | wc -l | tr -d ' ') paths, the ones the delivery names."
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -261,24 +283,25 @@ jobs:
           pr=$(jq -r '.pr // empty' plan.json)
           written=$(jq '.written | length' plan.json)
           deleted=$(jq '.deleted | length' plan.json)
-          branch="relay/$SITE-${COMMIT:0:12}-$GITHUB_RUN_ID"
+          branch="relay/$SITE-${COMMIT:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           git -C target switch -q -c "$branch"
           GIT_AUTHOR_NAME="$(jq -r .author.name plan.json)" \
           GIT_AUTHOR_EMAIL="$(jq -r .author.email plan.json)" \
           GIT_AUTHOR_DATE="$(jq -r .author.date plan.json)" \
           GIT_COMMITTER_NAME="${APP_SLUG}[bot]" \
           GIT_COMMITTER_EMAIL="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com" \
-            git -C target commit -q --cleanup=verbatim -F "$PWD/message.txt"
+            git -C target -c core.hooksPath=/dev/null commit -q --cleanup=verbatim -F "$PWD/message.txt"
           head=$(git -C target rev-parse HEAD)
-          git -C target push -q origin "$branch"
+          # Recorded before the push, so a run stopped during it still deletes the branch.
           {
             echo "head=$head"
             echo "branch=$branch"
           } >> "$GITHUB_OUTPUT"
+          git -C target -c core.hooksPath=/dev/null push -q origin "$branch"
           {
             echo "The relay's delivery of the site \`$SITE\` from QuantEcon/lectures@$COMMIT${pr:+ (QuantEcon/lectures#$pr)}: the series' \`lectures/\` tree as the pool holds it at that commit, overlaid on \`main\` at $MADE_ON. $written files written and $deleted deleted (only files the last record, \`.relay/delivered.json\`, lists), in one commit recorded under the monorepo commit's author."
             echo
-            echo "Made by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, which merges it by rebase while \`main\` is still $MADE_ON (QuantEcon/project-monorepo#81)."
+            echo "Made by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, which merges it by rebase while \`main\` is still $MADE_ON."
           } > pr-body.md
           url=$(gh pr create -R "$REPOSITORY" --base main --head "$branch" --title "$title" --body-file pr-body.md)
           echo "Opened $url"
@@ -301,7 +324,7 @@ jobs:
           state=""
           for _ in $(seq 1 24); do
             state=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json mergeable --jq .mergeable)
-            [ "$state" = MERGEABLE ] && break
+            [ -n "$state" ] && [ "$state" != UNKNOWN ] && break
             sleep 5
           done
           if [ "$state" != MERGEABLE ]; then
@@ -313,10 +336,26 @@ jobs:
             echo "::error::$REPOSITORY's main moved from $MADE_ON to $main after the delivery was made, so it is not merged (A12): dispatch the delivery again, and it is made on the new main"
             exit 1
           fi
+          set +e
           gh pr merge "$NUMBER" -R "$REPOSITORY" --rebase --match-head-commit "$HEAD_SHA"
-          merged=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)
+          rc=$?
+          set -e
+          # Read the pull request again, whatever the merge call said: it may have merged and then failed, and
+          # a read can fail, or come before GitHub records the merge commit (gh gives an empty line for none).
+          merged=""
+          for _ in $(seq 1 12); do
+            view=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json state,mergeCommit || true)
+            merged=$(jq -r 'select(.state == "MERGED") | .mergeCommit.oid // empty' <<< "$view" 2> /dev/null || true)
+            [ -n "$merged" ] && break
+            sleep 5
+          done
+          if [ -z "$merged" ]; then
+            echo "::error::$REPOSITORY#$NUMBER is not read as merged, with its merge commit (gh pr merge exited $rc)"
+            exit 1
+          fi
           echo "merged=$merged" >> "$GITHUB_OUTPUT"
           echo "Merged as $merged"
+          [ "$rc" = 0 ] || echo "::warning::gh pr merge exited $rc, and GitHub reads $REPOSITORY#$NUMBER merged"
           gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH" > /dev/null || echo "::warning::could not delete $BRANCH in $REPOSITORY"
           parents=$(gh api "repos/$REPOSITORY/commits/$merged" --jq '[.parents[].sha] | join(" ")')
           if [ "$parents" != "$MADE_ON" ]; then
@@ -325,6 +364,7 @@ jobs:
           fi
 
       - name: Close the pull request it did not merge, and delete its branch
+        id: close
         if: always() && steps.pr.outputs.branch != '' && steps.merge.outputs.merged == ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
@@ -332,13 +372,31 @@ jobs:
           NUMBER: ${{ steps.pr.outputs.number }}
           BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
+          # Only a pull request GitHub says is not merged is closed.
+          state=""
           if [ -n "$NUMBER" ]; then
-            gh pr close "$NUMBER" -R "$REPOSITORY" --delete-branch \
-              --comment "Not merged: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID says why. A later dispatch makes the delivery again." \
-              || echo "::warning::could not close $REPOSITORY#$NUMBER: close it by hand, unmerged"
+            for _ in 1 2 3; do
+              state=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json state | jq -r '.state // empty' || true)
+              [ -n "$state" ] && break
+              sleep 5
+            done
+          fi
+          if [ "$state" = MERGED ]; then
+            echo "::error::$REPOSITORY#$NUMBER is merged, though this run could not read its merge commit: it is left as it is and the delivery is not checked, so check it by hand (tools/relay diff --delivered)"
+            echo "outcome=merged" >> "$GITHUB_OUTPUT"
+          elif [ -n "$NUMBER" ]; then
+            if gh pr close "$NUMBER" -R "$REPOSITORY" --delete-branch \
+              --comment "Not merged: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID says why. A later dispatch makes the delivery again."; then
+              echo "outcome=closed" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::could not close $REPOSITORY#$NUMBER: close it by hand, unmerged"
+              echo "outcome=open" >> "$GITHUB_OUTPUT"
+            fi
+          elif gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH" > /dev/null; then
+            echo "outcome=deleted" >> "$GITHUB_OUTPUT"
           else
-            gh api -X DELETE "repos/$REPOSITORY/git/refs/heads/$BRANCH" > /dev/null \
-              || echo "::warning::could not delete $BRANCH in $REPOSITORY: delete it by hand"
+            echo "::warning::could not delete $BRANCH in $REPOSITORY: delete it by hand"
+            echo "outcome=left" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Check the series against the relay of the pool at the commit
@@ -348,14 +406,21 @@ jobs:
         env:
           SITE: ${{ inputs.site }}
           COMMIT: ${{ inputs.commit }}
+          REPOSITORY: ${{ needs.target.outputs.repository }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
           MERGED: ${{ steps.merge.outputs.merged }}
         run: |
-          if [ -n "$MERGED" ]; then
-            git -C target fetch -q origin "$MERGED"
-            git -C target checkout -q --detach "$MERGED"
+          # A fresh checkout of what GitHub holds (the merged commit, or M when nothing was delivered), never
+          # the working tree the delivery wrote, which can hold a file the commit does not; M too, the base.
+          sha=${MERGED:-$MADE_ON}
+          rm -rf checked
+          git init -q checked
+          git -C checked fetch -q --depth 1 --no-tags "https://github.com/$REPOSITORY.git" "$MADE_ON"
+          if [ "$sha" != "$MADE_ON" ]; then
+            git -C checked fetch -q --depth 1 --no-tags "https://github.com/$REPOSITORY.git" "$sha"
           fi
-          uv run --script tools/relay diff "$SITE" --at "$COMMIT" --against target --delivered "$MADE_ON" --strict --json post-check.json
+          git -C checked checkout -q --detach "$sha"
+          uv run --script tools/relay diff "$SITE" --at "$COMMIT" --against checked --delivered "$MADE_ON" --strict --json post-check.json
 
       - name: Write the summary
         if: always()
@@ -369,6 +434,7 @@ jobs:
           URL: ${{ steps.pr.outputs.url }}
           MERGED: ${{ steps.merge.outputs.merged }}
           MERGE: ${{ steps.merge.outcome }}
+          CLOSE: ${{ steps.close.outputs.outcome }}
           CHECK: ${{ steps.check.outcome }}
         run: |
           {
@@ -396,8 +462,12 @@ jobs:
             [ -z "$URL" ] || echo "- Pull request: $URL"
             if [ -n "$MERGED" ]; then
               echo "- Merged by rebase as $MERGED"
-            elif [ -n "$URL" ]; then
+            elif [ "$CLOSE" = merged ]; then
+              echo "- Merged, but its merge commit could not be read: not checked, so check it by hand"
+            elif [ "$CLOSE" = closed ]; then
               echo "- Not merged ($MERGE), and closed"
+            elif [ -n "$URL" ]; then
+              echo "- Not merged ($MERGE), and not closed: close it by hand"
             fi
             if [ -f post-check.json ]; then
               echo "- The check after the delivery ($CHECK): $(jq '.equal' post-check.json) of $(jq '.files' post-check.json) files equal, $(jq '.unexplained + .explained' post-check.json) differences"
