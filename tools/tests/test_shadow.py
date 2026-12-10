@@ -1516,6 +1516,21 @@ def test_a_cancelled_run_is_no_attempt(tool, scratch, monkeypatch, pool_holds):
     assert decide(tool, scratch[0])["state"] == "dispatch"
 
 
+def test_a_run_cancelled_after_its_comparison_is_done(tool, scratch, monkeypatch):
+    """A run cancelled in its report job, after its compare job succeeded,
+    compared the release: it is not dispatched again (Copilot's
+    4813457694). A cancelled run is no attempt only when it compared
+    nothing."""
+    jobs = [{"name": "matrix", "conclusion": "success"}, {"name": "compare", "conclusion": "success"},
+            {"name": "report", "conclusion": "cancelled"}]
+    gh = detect_gh(tool, runs=[shadow_run(1, conclusion="cancelled")], jobs={1: jobs})
+    monkeypatch.setattr(tool, "gh_api", gh)
+    monkeypatch.setattr(tool, "pool_behind", lambda *a: pytest.fail("a release done is not looked at again"))
+    got = decide(tool, scratch[0])
+    assert got["state"] == "done"
+    assert not any("/compare/" in c for c in gh.calls)
+
+
 def test_only_runs_of_this_site_and_release_on_main_count(tool, scratch, monkeypatch, pool_holds):
     """A run with no tag names no release, another tag or site is another
     shadow, a title that only starts like this one is not this one, and a
@@ -1789,6 +1804,28 @@ def test_a_change_too_large_to_name_is_compared_by_digest(tool):
     many = {**a_state(["a · text"]), "defects": None, "first": ["a · text"], "n": 900, "digest": "1" * 64}
     assert tool.classify(a_state(["a · text"]), many) == ("changed", [], [], True)
     assert tool.classify(many, {**many, "tag": "publish-2026dec09"}) == ("unchanged", [], [], False)
+
+
+@pytest.mark.parametrize("then, now", [(9, 0), (0, 9)])
+def test_a_recovery_from_a_state_too_large_to_list_says_the_defects_differ(tool, monkeypatch, then, now):
+    """A comparison too large to list, then a failed build, then a comparison
+    (or the reverse): the recovery says how many defects there were and are,
+    never "0 new defect(s), 0 cleared" (Copilot's 4813457707)."""
+    monkeypatch.setattr(tool, "MARKER_KEYS", 20)
+
+    def compared_with(n):
+        return tool.state_of({"summary": {"defect": n}, "differences": [
+            {"page": f"p{i}.html", "check": "text", "class": "defect"} for i in range(n)]})
+
+    meta = a_meta()
+    before = tool.current_state(meta, "compared", compared_with(then), None)
+    failed = tool.current_state(meta, "build-failed", None, before)
+    cur = tool.current_state(meta, "compared", compared_with(now), failed)
+    assert tool.classify(failed, cur) == ("recovered", [], [], True)
+    head = tool.comment_markdown("recovered", meta, cur, failed, [], [], True, {}).splitlines()[0]
+    assert head.startswith("**The build recovered**")
+    assert f"the defects differ ({then} then, {now} now), too many to list here" in head
+    assert "new defect(s)" not in head and "cleared" not in head
 
 
 def test_a_failed_build_carries_the_last_comparison(tool):
@@ -2083,6 +2120,28 @@ def test_the_runs_are_read_page_by_page(tool, scratch, monkeypatch):
     monkeypatch.setattr(tool, "gh_api", gh)
     assert decide(tool, scratch[0])["state"] == "done"
     assert [c for c in gh.calls if "/workflows/" in c] == [RUNS.format(page=1), RUNS.format(page=2)]
+
+
+def test_a_run_listed_on_two_pages_is_one_attempt(tool, scratch, monkeypatch, pool_holds):
+    """A dispatch that arrives between the reads of two pages moves every run
+    down one, so page 1's last run is page 2's first. It is still one
+    attempt: two runs that failed are not three, and do not stop the retries
+    (Copilot's 4813457674). Run 6, on page 1 alone, is kept too (the
+    review's nit 2)."""
+    others = [shadow_run(i, "shadow intro publish-2026dec08", conclusion="success") for i in range(1000, 1098)]
+    runs = others[:49] + [shadow_run(6)] + others[49:] + [shadow_run(7)]
+    gh = detect_gh(tool, runs=runs, jobs={6: compare_job("failure"), 7: compare_job("failure")})
+
+    def api(path, accept=None):
+        got = gh(path, accept)
+        if path == RUNS.format(page=1):
+            gh.runs.insert(0, shadow_run(2000, "shadow intro publish-2026dec09", status="queued", conclusion=None))
+        return got
+
+    monkeypatch.setattr(tool, "gh_api", api)
+    assert decide(tool, scratch[0])["state"] == "dispatch"
+    jobs = "repos/QuantEcon/lectures/actions/runs/{}/jobs?per_page=100"
+    assert [c for c in gh.calls if "/jobs" in c] == [jobs.format(6), jobs.format(7)]
 
 
 def test_more_runs_than_github_lists_is_an_error(tool, scratch, monkeypatch):
