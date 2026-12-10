@@ -1,0 +1,1005 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml", "myst-parser==3.0.1", "linkify-it-py"]
+# ///
+"""tools/relay — the pool's state for one series, put back into the series' layout.
+
+The relay (QuantEcon/project-monorepo#81) keeps a series repository's
+``lectures/`` folder current after the series cuts over, for the editions'
+translation sync and as a backup. This tool is its transform and the check
+run before each cutover; delivering the tree (the App's pull request, its
+lint, the queue and the notices) comes later. It reads the pool and never
+writes to it, to ``sync/`` or to the mirror.
+
+``tools/relay transform SITE --out DIR`` writes ``DIR/lectures/``, what
+the series' repository would hold for the site's state in the pool:
+
+* **the lectures** its ``sites/<key>/_toc.yml`` lists (a page of its own
+  aside), the copies it lists of another series' lectures included, each
+  with its ledger entry's ``rewrites`` undone. The rewrites take the
+  canonical copy to the pool copy, so undoing them gives the series'
+  spelling of every asset path. Where two spellings became one pool path
+  (``./_static/x`` and ``_static/x``), or a path was already written in
+  the pool's form, the series' own copy (the base, below) says which
+  spelling each occurrence takes, when it has the same number of them.
+  Replaying the rewrites over the result must give the pool's text back,
+  or the run stops. A consumer site with ``local_links: true`` (dp) first
+  has the links ``tools/stage-site --local-links`` rewrites for its build
+  rewritten the same way, so the tree holds the text the site publishes;
+* **the files they use,** each at the path its delivered reference names
+  in the series, with the pool file's bytes: an include, a figure, a
+  script, a data file. A reference the rewrites did not touch is at the
+  same path in both layouts;
+* **the site's own pages and files** (``sites/<key>/*.md`` and
+  ``sites/<key>/_static/``), as they are;
+* **the contents,** ``sites/<key>/_toc.yml`` as the site publishes it: each
+  ``# site addition`` comment line dropped and each added entry kept
+  without its marker (only dp's site adds one, ``mccall_risk``);
+* **the configuration,** ``sites/<key>/_config.yml`` with every line that
+  holds the marker removed: the series' own file, since the additions are
+  the monorepo build's;
+* **the bibliography,** at the path the configuration's
+  ``bibtex_bibfiles`` names (the key passed to Sphinx, ``sphinx:
+  config:``, which Jupyter Book 1 applies last, then its top-level key, as
+  every series sets it, then ``_static/quant-econ.bib``): the series' own file as it stands, with the pool's entry appended,
+  in the pool file's order, for each key a delivered page cites that the
+  file lacks (the owner's decision of 2026-12-04, "Own file + appended").
+  None when the series has no file and nothing is cited.
+
+Nothing else is delivered: not ``site.yml`` or ``compare-expected.yml``, not
+the pool's whole bibliography, not another series' lectures the site does
+not list, and nothing the pool holds for its own records.
+
+What it reads is held to what an archive at a commit (``--at``) holds: a
+contents entry must be a plain lecture name, a ledger path must stay in
+the pool, and a file that is a link, or is reached through one (``lectures/``
+or ``sites/<key>`` itself included), stops the run, in the pool, the
+site's folder and the base alike.
+
+The base is the series' tree the bibliography is appended to and the
+spellings are read from: ``mirror/<key>/`` at its pin by default (run
+``tools/sync <key>`` first), or ``--base DIR`` (a checkout of the series).
+
+After a cutover, ``diff SITE --at COMMIT --against DIR --delivered REV`` is
+the check after a delivery: COMMIT is the pool commit the delivery was
+made from (it is required, since a pool commit landing after the delivery
+would read as a bypass), DIR a checkout of the series holding the
+delivery, and REV the series' commit the delivery was made on, which is
+the base. The delivery wrote every file the tree holds, so no difference
+in one is explained: each is ``bypassed``, a commit that did not come
+through the relay or a delivery that failed, whatever it would read as
+against the frozen series. It looks only at the files the tree holds: a
+page added beside them, or a file no delivered page names, is listed as
+left as it is, never a difference. A link is a difference wherever it is
+(``link``, below).
+
+``tools/relay diff SITE`` runs the transform and compares the tree with the
+series' ``lectures/`` at its pin, ``mirror/<key>/`` (whose ``.pin`` must be
+the pin in ``sync/state.yml``), or ``--against DIR``. Before a cutover it
+should be empty: the relay of the pool equals the series byte for byte.
+Every difference is classified:
+
+* explained, with what explains it: ``pool-lag`` (the series moved and the
+  pool has not taken it yet: the drift-check's refresh will; only where
+  the pin moved since the pool took the lecture and the series' copy is no
+  longer the one it took, the digest its ``sources`` item records),
+  ``copy-lag`` (the series' copy of a lecture canonical in another series
+  lags or differs from it: the drift-check watches it), ``asset-stale``
+  (the series' copy of a shared file the ledger records as stale or as a
+  different file), ``lag`` (a consumer's copy republishes a lecture as it
+  stood when it copied it: tools/consumer-expected's rule, and the files
+  its newer text brings), ``link-form`` (a consumer's link to a lecture
+  written another way: its own series prefix, or an address the site's
+  local links make a link to the file; both name the same lecture: the
+  prefix is the series that holds it, the address one the site maps),
+  ``site-addition`` (what a marked addition to the site's contents
+  publishes) and ``bib-append`` (entries the bibliography rule appends, to
+  a series' file that is its base unchanged);
+* unexplained: ``spelling`` (a lecture differs only in how an asset path,
+  or in a series that is no consumer a link, is written, which the
+  transform should reproduce), ``content`` (the series' own lecture
+  differs from the pool's and nothing shows the series moved: the pool
+  took it at the pin, or the series' copy is still the one the pool took,
+  or the ledger records no digest of it),
+  ``added`` (a file the series does not have), ``asset``, ``toc``,
+  ``config``, ``page``, ``bib-unresolved`` (a cited key in neither
+  bibliography), ``link`` (a link in the series' ``lectures/``, a file's or
+  a folder's, or a file the tree holds that is reached through one,
+  whatever bytes it gives: the relay never delivers a link, and refuses one
+  wherever it reads), and after a delivery ``bypassed``;
+* left as it is, which a delivery never touches: a series file the tree
+  does not hold (``unlisted`` for a page its contents do not list,
+  ``unused`` for a file no delivered page names, ``used`` for one a
+  delivered page names but the tree does not hold, which is unexplained).
+
+Usage
+-----
+    tools/relay transform SITE --out DIR [--at COMMIT] [--base DIR [--base-at REV]]
+    tools/relay diff SITE [--at COMMIT] [--base DIR [--base-at REV]] [--against DIR [--at COMMIT --delivered REV]] [--strict] [--json FILE]
+
+``--at COMMIT`` reads the pool, the sites and the ledger at a commit of
+this repository instead of the working tree. ``--base-at REV`` reads the
+base from the history of ``--base``, a checkout of the series, at REV:
+after a cutover, the series' commit a delivery was made from, so the check
+after it does not read its bibliography and spellings from the tree it
+checks. ``--strict`` makes ``diff`` fail on any difference, explained or
+not: the gate at a series' freeze, where the first delivery must change
+nothing. The series' files a delivery leaves alone are no difference.
+
+Exit status: 0 done (``diff``: nothing unexplained, or with ``--strict``
+no difference), 1 ``diff`` found an unexplained difference (with
+``--strict``, any difference), 2 an error, a crash included (a missing or lagging mirror, a site
+that is no series, rewrites that do not invert, an output folder in use).
+It never commits anything.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import difflib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import traceback
+from collections import Counter
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+
+# drift-check's marker of a line a site adds to its series' files.
+SITE_ADDITION_RE = re.compile(r"(?:^|\s)# site addition\b")
+MARKER_SUFFIX_RE = re.compile(r"[ \t]+# site addition\b[^\r\n]*")
+# bib-merge's citation pattern.
+CITE_RE = re.compile(r"\{(?:foot)?cite(?::[a-z]+)?\}`([^`]+)`")
+# An entry's start in a .bib file (not @comment, @string or @preamble): as pybtex and bibtexparser read it, the
+# key may follow its brace on the next line, and the brace may be a parenthesis. The key holds no brace,
+# parenthesis, ``@`` or ``=``, so a block that opens with no key (``@comment{``) never runs on into the entry
+# on its next line and takes that entry's key as its own.
+BIB_ENTRY_RE = re.compile(r"^[ \t]*@([A-Za-z]+)\s*[{(]\s*([^,\s{}()@=]+)\s*,", re.M)
+NOT_ENTRIES = {"comment", "string", "preamble"}
+# A block's start, of any kind: an entry ends at the next, a @comment, @string or @preamble included.
+BIB_BLOCK_RE = re.compile(r"^[ \t]*@[A-Za-z]+\s*[{(]", re.M)
+DEFAULT_BIB = "_static/quant-econ.bib"
+CONSUMER = "consumer"
+
+EXPLAINED = ("pool-lag", "copy-lag", "asset-stale", "lag", "link-form", "site-addition", "bib-append")
+UNEXPLAINED = ("spelling", "content", "added", "asset", "toc", "config", "page", "bib-unresolved", "used",
+               "link", "bypassed")
+# A plain lecture name in a contents file: no folder, nothing that leaves one.
+SLUG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+class RelayError(Exception):
+    """The transform cannot be made: the run stops (exit 2)."""
+
+
+def load_tool(name: str, module: str):
+    loader = importlib.machinery.SourceFileLoader(module, str(TOOLS / name))
+    spec = importlib.util.spec_from_loader(module, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+PROMOTE = load_tool("promote", "qe_relay_promote")
+
+
+def read_yaml(path: Path):
+    return yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def plain_rel(rel, what: str) -> str:
+    """``rel`` when it is a normalised relative path that stays in its folder;
+    otherwise the run stops."""
+    if (not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel or rel == ".."
+            or rel.startswith("../") or posixpath.normpath(rel) != rel):
+        raise RelayError(f"{what}: {rel!r} is not a relative path inside its folder")
+    return rel
+
+
+def real_dir(top: Path, rel: str, what: str) -> Path:
+    """``top/rel``, refused when it, or a folder on the way to it, is a link:
+    ``lectures/`` or ``sites/<key>`` replaced by a link would otherwise pass
+    ``read_inside``, which checks only below the folder it is given."""
+    path = top / rel
+    if path.exists() and path.resolve() != top.resolve() / rel:
+        raise RelayError(f"{what}: {rel} is a link, or is reached through one, so what it holds is not the "
+                         "repository's own")
+    return path
+
+
+def read_inside(root: Path, rel: str, what: str) -> bytes:
+    """The bytes of ``root/rel``, refused when ``rel`` leaves ``root`` or the
+    file, or a folder on the way to it, is a link: the working tree is held
+    to what ``--at`` holds an archive to."""
+    plain_rel(rel, what)
+    path = root / rel
+    if path.resolve() != root.resolve() / rel:
+        raise RelayError(f"{what}: {rel} is a link, or is reached through one, so its bytes are not the "
+                         "repository's own")
+    return path.read_bytes()
+
+
+# --------------------------------------------------------------------------- #
+# Contents and configuration                                                  #
+# --------------------------------------------------------------------------- #
+def series_form(data: bytes) -> bytes:
+    """A site's file with every line holding the marker removed (drift-check's
+    ``strip_site_additions``): the series' own file."""
+    lines = data.decode("utf-8").splitlines(keepends=True)
+    return "".join(line for line in lines if not SITE_ADDITION_RE.search(line)).encode("utf-8")
+
+
+def published_form(data: bytes) -> bytes:
+    """A site's contents as it publishes them, in the series' form: a comment
+    line holding the marker dropped, an added line kept without it."""
+    out = []
+    for line in data.decode("utf-8").splitlines(keepends=True):
+        if not SITE_ADDITION_RE.search(line):
+            out.append(line)
+        elif not line.lstrip().startswith("#"):
+            out.append(MARKER_SUFFIX_RE.sub("", line, count=1))
+    return "".join(out).encode("utf-8")
+
+
+def toc_files(toc):
+    return [f[:-3] if f.endswith(".md") else f for f in PROMOTE.toc_file_slugs(toc or {})]
+
+
+# --------------------------------------------------------------------------- #
+# Undoing the ledger's rewrites                                               #
+# --------------------------------------------------------------------------- #
+def replay(text: str, rewrites) -> str:
+    """The rewrites as promote applies them: in order, each one non-rescanning
+    ``str.replace`` pass."""
+    for r in rewrites or []:
+        text = text.replace(r["from"], r["to"])
+    return text
+
+
+def scan(text: str, strings):
+    """Each occurrence of any of ``strings`` in ``text``, left to right, the
+    longest first where two start at one place, never overlapping."""
+    if not strings:
+        return []
+    pattern = re.compile("|".join(re.escape(s) for s in sorted(set(strings), key=lambda s: (-len(s), s))))
+    return list(pattern.finditer(text))
+
+
+def invert(text: str, rewrites, guide=None, where="") -> str:
+    """The text before ``rewrites``: each pool path put back as the series
+    wrote it. A pool path that one spelling became is that spelling. Where
+    several did, or where the series may have written the pool path itself,
+    the guide (the series' own copy) gives each occurrence's spelling in
+    order when it has as many occurrences; otherwise the commonest spelling
+    in the guide, or the ledger's first. Replaying the rewrites must give
+    ``text`` back."""
+    groups = {}
+    for r in rewrites or []:
+        groups.setdefault(r["to"], [])
+        if r["from"] not in groups[r["to"]]:
+            groups[r["to"]].append(r["from"])
+    if not groups:
+        return text
+    found = scan(text, groups)
+    count = Counter(m.group(0) for m in found)
+    owner = {}
+    for to, froms in groups.items():
+        for c in froms + [to]:
+            owner.setdefault(c, set()).add(to)
+    seen = {}
+    if guide is not None:
+        for m in scan(guide, owner):
+            tos = owner[m.group(0)]
+            if len(tos) == 1:
+                seen.setdefault(next(iter(tos)), []).append(m.group(0))
+    choices = {}
+    for to, froms in groups.items():
+        order = seen.get(to, [])
+        if order and len(order) == count[to]:
+            choices[to] = iter(order)
+        else:
+            used = Counter(s for s in order if s in froms)
+            best = max(froms, key=lambda f: (used[f], -froms.index(f)))
+            choices[to] = iter([best] * count[to])
+    out, at = [], 0
+    for m in found:
+        out.append(text[at:m.start()])
+        out.append(next(choices[m.group(0)]))
+        at = m.end()
+    out.append(text[at:])
+    result = "".join(out)
+    if replay(result, rewrites) != text:
+        raise RelayError(f"{where}: the ledger's rewrites do not give the pool's text back once undone, so the "
+                         "series' text cannot be made from it")
+    return result
+
+
+def series_path(written: str, kind: str = ""):
+    """The series path a reference names, relative to its ``lectures/``, or
+    None for one that names no file there. A published address
+    (``https://<site>.quantecon.org/_static/…``, promote's ``url`` kind, its
+    rule 7) names the file at its ``_static/`` path; any other address none."""
+    if kind == "url" or (not kind and PROMOTE.QE_URL_RE.fullmatch(written)):
+        at = written.find("/_static/")
+        if at < 0:
+            return None
+        literal = re.split(r"[?#]", written[at + 1:], maxsplit=1)[0]
+    else:
+        literal = written.split("#", 1)[0]
+    if not literal or (kind != "url" and PROMOTE.SCHEME_RE.match(literal)):
+        return None
+    try:
+        return PROMOTE.to_src_rel(literal)
+    except PROMOTE.PromoteError:
+        raise RelayError(f"a reference leaves the lectures folder: {written!r}") from None
+
+
+def used_files(text: str, rewrites, pool: Path, where=""):
+    """``{series path: pool path}`` for each file the series' ``text`` uses:
+    a path the rewrites took to the pool's layout goes back to where it
+    was; any other reference to a pool file under ``_static/`` (where the
+    pool keeps every file) is at the same path in both."""
+    moved = {}
+    for r in rewrites or []:
+        src = series_path(r["from"])
+        if src is not None:
+            moved[src] = plain_rel(r["to"], f"{where}: the ledger's rewrite of {r['from']!r}")
+    out = {}
+    for kind, written in PROMOTE.extract_refs(text):
+        if kind == "link" and written.split("#", 1)[0].endswith(".md"):
+            continue
+        try:
+            src = series_path(written, kind)
+        except RelayError:
+            if kind in ("link", "code-str"):
+                continue  # promote's heuristic kinds: not a file reference
+            raise RelayError(f"{where}: {kind} reference {written!r} leaves the lectures folder") from None
+        if src is None:
+            continue
+        if src in moved:
+            dest = moved[src]
+            if not (pool / dest).is_file():
+                raise RelayError(f"{where}: the pool has no {dest}, which the ledger's rewrites name for {written!r}")
+        elif src.startswith("_static/") and (pool / src).is_file():
+            dest = src
+        else:
+            continue
+        if posixpath.basename(src) == PROMOTE.BIB_BASENAME or src == PROMOTE.SHARED_INDEX:
+            continue
+        out[src] = dest
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# The bibliography                                                            #
+# --------------------------------------------------------------------------- #
+def bib_keys(text: str):
+    return [m.group(2) for m in BIB_ENTRY_RE.finditer(text) if m.group(1).lower() not in NOT_ENTRIES]
+
+
+def bib_entries(text: str):
+    """``{key: entry text}`` in the file's order, each entry from its ``@``
+    line to the line before the next block of any kind (an entry, or a
+    ``@comment``, ``@string`` or ``@preamble``, which is no part of the entry
+    before it), trailing blank lines dropped."""
+    blocks = [m.start() for m in BIB_BLOCK_RE.finditer(text)] + [len(text)]
+    out = {}
+    for m in BIB_ENTRY_RE.finditer(text):
+        if m.group(1).lower() not in NOT_ENTRIES:
+            end = blocks[bisect.bisect_right(blocks, m.start())]
+            out.setdefault(m.group(2), text[m.start():end].rstrip())
+    return out
+
+
+def cited(texts):
+    keys = []
+    for text in texts:
+        for m in CITE_RE.finditer(text):
+            for k in m.group(1).split(","):
+                k = k.strip()
+                if k and k not in keys:
+                    keys.append(k)
+    return keys
+
+
+def bibliography(base, pool_text: str, keys):
+    """``(text, appended, unresolved)``: the series' own file ``base`` (None
+    when it has none) with the pool's entry appended, in the pool's order,
+    for each of ``keys`` it lacks; the keys appended; and the keys neither
+    file holds."""
+    have = set(bib_keys(base or ""))
+    entries = bib_entries(pool_text)
+    need = [k for k in entries if k in keys and k not in have]
+    unresolved = [k for k in keys if k not in have and k not in entries]
+    if not need:
+        return base, [], unresolved
+    out = base or ""
+    if out and not out.endswith("\n"):
+        out += "\n"
+    for k in need:
+        out += ("\n" if out else "") + entries[k] + "\n"
+    return out, need, unresolved
+
+
+# --------------------------------------------------------------------------- #
+# The transform                                                               #
+# --------------------------------------------------------------------------- #
+class Tree:
+    """What the transform makes: ``files`` (series path -> bytes) and, for
+    each, what it is (``kinds``), with the facts ``diff`` classifies by."""
+
+    def __init__(self, key):
+        self.key = key
+        self.files, self.kinds, self.origin = {}, {}, {}
+        self.lectures = {}  # slug -> {"role", "entry"}
+        self.users = {}  # series path of a file -> the slugs whose text uses it
+        self.bib_path, self.appended, self.unresolved = None, [], []
+        self.bib_base = None  # the base's bibliography, its bytes, which the tree's starts as (None: it has none)
+        self.additions = set()  # slugs a marked contents addition lists
+        self.series_toc = b""  # the site's contents with its additions removed: the series' own
+        self.guided = []  # slugs whose spellings the series' own copy chose, against the ledger's first
+
+    def put(self, rel: str, data: bytes, kind: str, origin: str):
+        if rel.startswith("/") or rel.startswith("../") or "/../" in rel or rel in ("", ".", ".."):
+            raise RelayError(f"{origin}: {rel!r} is not a path inside lectures/")
+        if rel in self.files and self.files[rel] != data:
+            raise RelayError(f"two different files for lectures/{rel}: {self.origin[rel]} and {origin}")
+        self.files[rel] = data
+        self.kinds.setdefault(rel, kind)
+        self.origin.setdefault(rel, origin)
+
+
+def manifest_series(root: Path):
+    return ((read_yaml(root / "sync" / "manifest.yml") or {}).get("series")) or {}
+
+
+def transform(key: str, root: Path = ROOT, base: Path = None) -> Tree:
+    series = manifest_series(root)
+    if key not in series:
+        raise RelayError(f"{key} is not a series in sync/manifest.yml, so no series repository receives a relay")
+    site = real_dir(root, f"sites/{key}", "the site")
+    if not (site / "_toc.yml").is_file():
+        raise RelayError(f"sites/{key}/_toc.yml does not exist")
+    where_site = f"sites/{key}"
+    pool = real_dir(root, "lectures", "the pool")
+    base = base if base is not None else ROOT / "mirror" / key
+    base_lectures = real_dir(base, "lectures", "the base")
+    ledger = read_yaml(root / "sync" / "ledger.yml") or {}
+    consumer = (series.get(key) or {}).get("class") == CONSUMER
+    tree = Tree(key)
+
+    toc_raw = read_inside(site, "_toc.yml", where_site)
+    published = published_form(toc_raw)
+    tree.put("_toc.yml", published, "toc", f"sites/{key}/_toc.yml")
+    config = series_form(read_inside(site, "_config.yml", where_site))
+    tree.put("_config.yml", config, "config", f"sites/{key}/_config.yml")
+    own = {p.stem for p in site.glob("*.md")}
+    for p in sorted(site.glob("*.md")):
+        tree.put(p.name, read_inside(site, p.name, where_site), "page", f"sites/{key}/{p.name}")
+    static = site / "_static"
+    if static.is_dir():
+        for p in sorted(q for q in static.rglob("*") if (q.is_file() or q.is_symlink()) and not q.name.startswith(".")):
+            rel = p.relative_to(site).as_posix()
+            tree.put(rel, read_inside(site, rel, where_site), "page", f"sites/{key}/{rel}")
+
+    listed = [f for f in toc_files(yaml.safe_load(published)) if f not in own]
+    tree.series_toc = series_form(toc_raw)
+    tree.additions = set(listed) - set(toc_files(yaml.safe_load(tree.series_toc)))
+    local = {}
+    site_yml = yaml.safe_load(read_inside(site, "site.yml", where_site)) if (site / "site.yml").exists() else None
+    if consumer and (site_yml or {}).get("local_links"):
+        stage = load_tool("stage-site", "qe_relay_stage_site")
+        stage.POOL_DIR, stage.MANIFEST_PATH = pool, root / "sync" / "manifest.yml"
+        plan, refusal = stage.local_link_plan(key, site)
+        if refusal:
+            raise RelayError(refusal)
+        local = {path.stem: text for path, text, _ in plan}
+
+    for slug in listed:
+        if not SLUG_RE.fullmatch(slug) or ".." in slug:
+            raise RelayError(f"sites/{key}/_toc.yml lists {slug!r}, which is not a plain lecture name")
+        entry = ledger.get(f"lectures/{slug}.md")
+        path = pool / f"{slug}.md"
+        if not path.is_file():
+            raise RelayError(f"sites/{key}/_toc.yml lists {slug}, which is not in the pool")
+        if not isinstance(entry, dict):
+            raise RelayError(f"lectures/{slug}.md has no ledger entry")
+        canonical = entry.get("canonical")
+        mine = canonical == key or (canonical == "pool" and ((entry.get("switched_at") or {}).get("series") == key
+                                                              or "added_at" in entry))
+        role = "consumer" if consumer else ("own" if mine else "copy")
+        tree.lectures[slug] = {"role": role, "entry": entry}
+        pool_text = read_inside(pool, f"{slug}.md", "the pool").decode("utf-8")
+        text = local.get(slug, pool_text)
+        guide_path = base_lectures / f"{slug}.md"
+        guide = read_inside(base_lectures, f"{slug}.md", "the base").decode("utf-8") if guide_path.is_file() else None
+        rewrites = entry.get("rewrites") or []
+        theirs = invert(text, rewrites, guide, where=f"lectures/{slug}.md")
+        if guide is not None and rewrites:
+            try:
+                unguided = invert(text, rewrites, None, where=f"lectures/{slug}.md")
+            except RelayError:
+                unguided = None
+            if unguided != theirs:
+                tree.guided.append(slug)
+        tree.put(f"{slug}.md", theirs.encode("utf-8"), "lecture", f"lectures/{slug}.md")
+        for src, dest in sorted(used_files(theirs, rewrites, pool, where=f"lectures/{slug}.md").items()):
+            tree.put(src, read_inside(pool, dest, "the pool"), "file", f"lectures/{dest}")
+            tree.users.setdefault(src, set()).add(slug)
+            tree.origin.setdefault(src, f"lectures/{dest}")
+
+    tree.bib_path = plain_rel(bib_file(yaml.safe_load(config) or {}), f"sites/{key}/_config.yml's bibtex_bibfiles")
+    tree.bib_base = (read_inside(base_lectures, tree.bib_path, "the base")
+                     if (base_lectures / tree.bib_path).is_file() else None)
+    base_text = tree.bib_base.decode("utf-8") if tree.bib_base is not None else None
+    pool_bib = f"_static/{PROMOTE.BIB_BASENAME}"
+    texts = [tree.files[r].decode("utf-8") for r in tree.files if r.endswith(".md")]
+    bib, tree.appended, tree.unresolved = bibliography(
+        base_text, read_inside(pool, pool_bib, "the pool").decode("utf-8") if (pool / pool_bib).is_file() else "",
+        cited(texts))
+    if bib is not None:
+        tree.put(tree.bib_path, bib.encode("utf-8"), "bib", "the bibliography rule")
+    return tree
+
+
+def bib_file(config: dict) -> str:
+    """The bibliography a configuration names, as Jupyter Book 1 reads it: the
+    key passed to Sphinx (``sphinx: config:``), which it applies after the
+    top-level keys and so overrides them, then the top-level
+    ``bibtex_bibfiles``, as every series' file sets it, then the default."""
+    for files in (((config.get("sphinx") or {}).get("config") or {}).get("bibtex_bibfiles"), config.get("bibtex_bibfiles")):
+        if isinstance(files, str):
+            return files
+        if isinstance(files, list) and files and isinstance(files[0], str):
+            return files[0]
+    return DEFAULT_BIB
+
+
+def write_tree(tree: Tree, out: Path):
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise RelayError(f"{out} exists and is not an empty folder")
+    for rel, data in sorted(tree.files.items()):
+        dest = out / "lectures" / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+
+
+# --------------------------------------------------------------------------- #
+# The comparison                                                              #
+# --------------------------------------------------------------------------- #
+# A {doc} link with a series prefix (tools/stage-site's pattern).
+DOC_PREFIXED_RE = re.compile(r"\{doc\}`(?P<text>[^`<>]*<)?(?P<prefix>[\w.-]+):(?P<name>[\w-]+)(?P<close>>?)`")
+
+
+def normalisers(tree: Tree, root: Path, ledger: dict):
+    """``(paths, links)``: the text with the pool's asset layout set aside
+    (tools/consumer-expected's rules for it, and ``./``), and with that and
+    two forms of one link set aside too: a ``{doc}`` link prefixed with the
+    series that holds the lecture it names against the same link with no
+    prefix, and a link to a lecture's page at an address of a site the
+    site maps (or its own, or one that forwards) against a link to its
+    file, as ``tools/stage-site --local-links`` writes it."""
+    home = {}
+    for k, e in ledger.items():
+        if k.startswith("lectures/") and isinstance(e, dict):
+            canonical = e.get("canonical")
+            home[k[len("lectures/"):-3]] = ((e.get("switched_at") or {}).get("series") if canonical == "pool"
+                                            else canonical)
+    site = root / "sites" / tree.key
+    config = yaml.safe_load(read_inside(site, "_config.yml", f"sites/{tree.key}")) or {}
+    mapping = ((config.get("sphinx") or {}).get("config") or {}).get("intersphinx_mapping") or {}
+    site_yml = yaml.safe_load(read_inside(site, "site.yml", f"sites/{tree.key}")) if (site / "site.yml").exists() else {}
+    stage = load_tool("stage-site", "qe_relay_stage_site")
+    hosts = {v[0] if isinstance(v, (list, tuple)) and v else v for v in mapping.values()}
+    hosts |= {(site_yml or {}).get("url")} | set(stage.OLD_ADDRESSES)
+    hosts = sorted({h if h.endswith("/") else h + "/" for h in hosts if isinstance(h, str) and h.startswith("https://")})
+    address = (re.compile(r"\]\((?:" + "|".join(re.escape(h) for h in hosts) + r")(?P<name>[\w-]+)\.html\)")
+               if hosts else None)
+
+    def paths(text):
+        text = re.sub(r"(?<![\w./])\./(?=_static/|_admonition/)", "", text)
+        text = re.sub(r"/?_static/lecture_specific/", "_static/", text)
+        text = re.sub(r"/?_static/_shared/", "_static/", text)
+        return re.sub(r"(?<![\w/])/?_admonition/", "_static/_admonition/", text)
+
+    def doc(m):
+        if home.get(m.group("name")) != m.group("prefix"):
+            return m.group(0)
+        return "{doc}`" + (m.group("text") or "") + m.group("name") + m.group("close") + "`"
+
+    def links(text):
+        text = DOC_PREFIXED_RE.sub(doc, paths(text))
+        return address.sub(lambda m: f"]({m.group('name')}.md)", text) if address else text
+
+    return paths, links
+
+
+def hunks(a: str, b: str):
+    """The line hunks in which ``a`` (the series') and ``b`` (the tree's) differ."""
+    al, bl = a.splitlines(keepends=True), b.splitlines(keepends=True)
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, al, bl, autojunk=False).get_opcodes():
+        if op != "equal":
+            out.append(("".join(al[i1:i2]), "".join(bl[j1:j2]), i1 + 1))
+    return out
+
+
+def link_at(theirs: Path, rel: str):
+    """The link ``theirs/rel`` is, or is reached through, relative to
+    ``theirs`` (``.`` for ``theirs`` itself), or None: a file's link or a
+    folder's, wherever it points and whether or not it resolves."""
+    if theirs.is_symlink():
+        return "."
+    at = theirs
+    for part in rel.split("/"):
+        at = at / part
+        if at.is_symlink():
+            return at.relative_to(theirs).as_posix()
+    return None
+
+
+def recorded_digest(entry: dict, key: str):
+    """The sha256 of ``key``'s copy of a lecture when the pool took it, as the
+    ledger records it on the series' ``sources`` item (promote's digest of the
+    file's bytes), or None when it records none."""
+    item = next((s for s in entry.get("sources") or [] if isinstance(s, dict) and s.get("series") == key), {})
+    digest = item.get("digest")
+    return digest if isinstance(digest, str) and digest else None
+
+
+def same(theirs: Path, rel: str, data: bytes) -> bool:
+    """``theirs/rel`` is a file of the series' own (no link, and reached
+    through none) holding ``data``."""
+    path = theirs / rel
+    return link_at(theirs, rel) is None and path.is_file() and path.read_bytes() == data
+
+
+def series_files(theirs: Path):
+    """Each file and each link in the series' ``lectures/``, a linked folder
+    not entered."""
+    out = []
+    for top, dirs, files in os.walk(theirs):
+        for name in dirs + files:
+            path = Path(top) / name
+            if path.is_symlink() or (name in files and path.is_file()):
+                out.append(path)
+    return sorted(out)
+
+
+def classify(tree: Tree, theirs: Path, root: Path, pin=None, delivered=False):
+    """``[(class, path, detail)]`` for every difference between the tree and
+    the series' ``lectures/`` at ``theirs``, and the series' files the tree
+    does not hold. With ``delivered`` (the series holds a delivery of this
+    tree) no difference in a file the tree holds is explained: the delivery
+    wrote each, so a difference is a commit that did not come through the
+    relay, or a delivery that failed."""
+    ledger = read_yaml(root / "sync" / "ledger.yml") or {}
+    paths_norm, links_norm = normalisers(tree, root, ledger)
+    assets = ledger.get("assets") or {}
+    out, links = [], set()
+    for rel in sorted(tree.files):
+        ours, kind = tree.files[rel], tree.kinds[rel]
+        path = theirs / rel
+        link = link_at(theirs, rel)
+        if link is not None:
+            links.add(link)
+            out.append(("link", rel, ("a link where the tree holds a file, whatever bytes it gives: the relay never "
+                                      "delivers one") if link == rel else
+                        (f"reached through a link, lectures/{'' if link == '.' else link}, so the series holds no "
+                         "file of its own here, whatever bytes it gives")))
+            continue
+        if path.is_file() and path.read_bytes() == ours:
+            continue
+        if kind == "lecture":
+            slug = rel[:-3]
+            info = tree.lectures[slug]
+            if slug in tree.additions:
+                out.append(("site-addition", rel, "a lecture the site's contents add, as it publishes them"))
+                continue
+            if not path.is_file():
+                out.append(("added", rel, "a lecture the series does not have"))
+                continue
+            a, b = path.read_bytes().decode("utf-8"), ours.decode("utf-8")
+            parts = hunks(a, b)
+            spelt = [h for h in parts if paths_norm(h[0]) == paths_norm(h[1])]
+            linked = [h for h in parts if h not in spelt and links_norm(h[0]) == links_norm(h[1])]
+            content = [h for h in parts if h not in spelt and h not in linked]
+            lines = lambda hs: ", ".join(str(h[2]) for h in hs[:8]) + (" …" if len(hs) > 8 else "")
+            if linked and info["role"] == "consumer":
+                out.append(("link-form", rel, f"{len(linked)} hunks in which a link to a lecture is written another "
+                            f"way (series lines {lines(linked)}): the consumer's own prefix, or an address the site's "
+                            "local links make a link to the file; each names the same lecture"))
+            elif linked:
+                spelt += linked
+            if content:
+                entry = info["entry"]
+                if info["role"] == "consumer":
+                    out.append(("lag", rel, f"{len(content)} hunks of content (series lines {lines(content)}): "
+                                "the consumer's copy as it stood when it copied it (tools/consumer-expected's lag)"))
+                elif info["role"] == "copy":
+                    out.append(("copy-lag", rel, f"{len(content)} hunks: {tree.key}'s copy of a lecture canonical "
+                                f"in {entry.get('canonical')}, which the drift-check watches"))
+                elif pin and (entry.get("promoted_at") or {}).get(tree.key) not in (None, pin):
+                    # A pin that moved explains a difference only where the series' copy moved from the one the
+                    # pool took (its digest in the ledger): a copy still at it, or one the ledger records no
+                    # digest for, shows no change of the series', so the difference is the pool's.
+                    taken = entry["promoted_at"][tree.key][:7]
+                    recorded = recorded_digest(entry, tree.key)
+                    if recorded and PROMOTE.sha256_file(path) != recorded:
+                        out.append(("pool-lag", rel, f"{len(content)} hunks: promoted at {taken}, the series is at "
+                                    f"{pin[:7]}, and its copy moved from the one the pool took"))
+                    else:
+                        out.append(("content", rel, f"{len(content)} hunks of content (series lines {lines(content)}): "
+                                    + (f"{tree.key}'s copy is the one the pool took at {taken}, so the pool's text "
+                                       "changed" if recorded else f"the ledger records no digest of {tree.key}'s copy, "
+                                       "so nothing shows the series moved")))
+                else:
+                    out.append(("content", rel, f"{len(content)} hunks of content (series lines {lines(content)})"))
+            if spelt:
+                out.append(("spelling", rel, f"{len(spelt)} hunks that differ only in how an asset path or a link "
+                            f"is written (series lines {lines(spelt)})"))
+        elif kind == "file":
+            users = tree.users.get(rel, set())
+            record = assets.get(tree.origin[rel].split("/", 1)[1], {}) if tree.origin[rel].startswith("lectures/") else {}
+            row = next((s for s in record.get("sources") or [] if s.get("series") == tree.key), {})
+            if users & tree.additions:
+                out.append(("site-addition", rel, "a file of a lecture the site's contents add"))
+            elif any(tree.lectures[u]["role"] == "consumer" for u in users):
+                home = record.get("canonical") or "its home series"
+                out.append(("lag", rel, ("a file the series lacks" if not path.is_file() else "the series' copy differs")
+                            + f", used by {', '.join(sorted(users))}: the site publishes {home}'s, which the pool "
+                            "holds, and a consumer's copies are never followed"))
+            elif row.get("stale_since") or row.get("differs"):
+                out.append(("asset-stale", rel, "the ledger records the series' copy as "
+                            + ("stale" if row.get("stale_since") else "a different file")))
+            elif not path.is_file():
+                out.append(("added", rel, f"a file {', '.join(sorted(users))} uses that the series does not have"))
+            else:
+                out.append(("asset", rel, f"the series' copy differs from the pool's {tree.origin[rel]}"))
+        elif kind == "bib":
+            # Appended entries explain only a series' file that is the base unchanged: one that lost an entry,
+            # or the whole file, is a prefix of the tree's file too.
+            if tree.appended and (path.read_bytes() if path.is_file() else None) == tree.bib_base:
+                out.append(("bib-append", rel, f"{len(tree.appended)} entries appended: {', '.join(tree.appended)}"))
+            else:
+                out.append(("added" if not path.is_file() else "asset", rel, "the bibliography differs"))
+        elif kind == "toc":
+            if tree.additions and path.is_file() and path.read_bytes() == tree.series_toc:
+                out.append(("site-addition", rel, "the contents the site publishes add "
+                            + ", ".join(sorted(tree.additions)) + " (a marked addition), and are otherwise the series'"))
+            else:
+                out.append(("toc", rel, "the contents differ from the series'"))
+        else:
+            out.append((kind if path.is_file() else "added", rel, f"differs from {tree.origin[rel]}"))
+    for key in tree.unresolved:
+        out.append(("bib-unresolved", tree.bib_path, f"{key} is cited and in neither bibliography"))
+    if delivered:
+        out = [("bypassed", rel, f"not what the delivery of this tree wrote, which would otherwise read as {cls} "
+                f"({detail}): a commit that did not come through the relay, a delivery that failed, or the pool moved on "
+                "from the commit given as --at")
+               if cls in EXPLAINED else (cls, rel, detail) for cls, rel, detail in out]
+    produced_refs = set()
+    for rel, data in tree.files.items():
+        if rel.endswith(".md"):
+            for kind, written in PROMOTE.extract_refs(data.decode("utf-8")):
+                try:
+                    src = series_path(written, kind)
+                except RelayError:
+                    src = None
+                if src:
+                    produced_refs.add(src)
+    for path in series_files(theirs):
+        rel = path.relative_to(theirs).as_posix()
+        if rel in tree.files or rel in links or any(part.startswith(".") for part in rel.split("/")):
+            continue
+        if path.is_symlink():
+            out.append(("link", rel, "a link, which the relay never delivers, whatever it points to"))
+        elif rel.endswith(".md") and "/" not in rel:
+            out.append(("unlisted", rel, "a page the contents do not list: left as it is"))
+        elif rel in produced_refs:
+            out.append(("used", rel, "a delivered page names it, and the tree does not hold it"))
+        else:
+            out.append(("unused", rel, "no delivered page names it: left as it is"))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# Reading the pool at a commit                                                #
+# --------------------------------------------------------------------------- #
+def at_commit(commit: str, into: Path, repo: Path = ROOT, paths=("lectures", "sites", "sync"), what="the pool") -> str:
+    """Extract ``paths`` of ``repo`` at ``commit`` into ``into``; return the
+    commit's full SHA."""
+    try:
+        sha_ = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        data = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", sha_, *paths],
+                              check=True, capture_output=True).stdout
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise RelayError(f"cannot read {what} at {commit}: {(getattr(exc, 'stderr', b'') or b'').strip()!r}") from None
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        refuse_members(tar, f"the archive of {commit}")
+        extract_members(tar, into, f"the archive of {commit}")
+    return sha_
+
+
+def refuse_members(tar, what: str):
+    """Only plain files and folders, each inside the archive's root."""
+    for member in tar.getmembers():
+        if member.name.startswith("/") or ".." in member.name.split("/") or not (member.isfile() or member.isdir()):
+            raise RelayError(f"{what} holds {member.name!r}")
+
+
+def extract_members(tar, into: Path, what: str):
+    """Extract with tarfile's ``data`` filter, a second line behind
+    ``refuse_members``: it refuses a link that points outside ``into``, a
+    ``..`` path and a device or FIFO, but lets a link inside ``into``
+    through and strips a leading ``/``, which ``refuse_members`` refuses
+    first (and ``read_inside`` in the working tree)."""
+    if not hasattr(tarfile, "data_filter"):  # pragma: no cover - a Python without extraction filters
+        tar.extractall(into)
+        return
+    try:
+        tar.extractall(into, filter="data")
+    except tarfile.FilterError as exc:
+        raise RelayError(f"{what}: {exc}") from None
+
+
+def head() -> str:
+    try:
+        return subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True).stdout.strip()
+    except (subprocess.CalledProcessError, OSError):
+        return "unknown"
+
+
+# --------------------------------------------------------------------------- #
+# Command line                                                                #
+# --------------------------------------------------------------------------- #
+def build_parser():
+    p = argparse.ArgumentParser(prog="tools/relay", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="command", required=True)
+    t = sub.add_parser("transform", help="write the series-shaped lectures/ tree")
+    t.add_argument("site")
+    t.add_argument("--out", required=True, type=Path)
+    d = sub.add_parser("diff", help="compare the tree with the series at its pin")
+    d.add_argument("site")
+    d.add_argument("--against", type=Path, help="a series checkout (its root) to compare with, not the mirror")
+    d.add_argument("--json", type=Path)
+    d.add_argument("--strict", action="store_true", help="fail on any difference, explained or not: the gate at a "
+                   "series' freeze, where the first delivery must change nothing")
+    d.add_argument("--delivered", metavar="REV", help="the check after a delivery: --against holds a delivery of "
+                   "the tree at --at (required: the pool commit the delivery was made from), made on the series' "
+                   "commit REV, which is the base; no difference in a file the tree holds is explained, and only "
+                   "those files are checked")
+    for q in (t, d):
+        q.add_argument("--at", help="read the pool at this commit, not the working tree")
+        q.add_argument("--base", type=Path, help="the series tree the bibliography and spellings are read from "
+                       "(its root; default mirror/<site>/)")
+        q.add_argument("--base-at", metavar="REV", help="read the base from --base's git history at REV (after a "
+                       "cutover, the series' commit the delivery was made from), not its working tree")
+    return p
+
+
+def run(args) -> int:
+    for flag in ("at", "base_at", "delivered"):
+        value = getattr(args, flag, None)
+        if value is not None and not value.strip():
+            raise RelayError(f"--{flag.replace('_', '-')} is empty: it needs a commit (a variable a workflow "
+                             "passes may be unset)")
+    with tempfile.TemporaryDirectory(prefix="relay-") as tmp:
+        root, commit = ROOT, None
+        if args.at is not None:
+            root = Path(tmp) / "pool"
+            root.mkdir()
+            commit = at_commit(args.at, root)
+        state = read_yaml(root / "sync" / "state.yml") or {}
+        pin = (state.get(args.site) or {}).get("sha")
+        default_base = ROOT / "mirror" / args.site
+        base_commit = None
+        delivered = getattr(args, "delivered", None)
+        if delivered is not None:
+            if args.against is None:
+                raise RelayError("--delivered checks a series' checkout after a delivery, so it needs --against")
+            if args.at is None:
+                raise RelayError("--delivered needs --at, the pool commit the delivery was made from: read at "
+                                 "any other, a pool change since the delivery would read as a bypass")
+            if args.base is not None or args.base_at is not None:
+                raise RelayError("--delivered reads the base from --against at the commit the delivery was made "
+                                 "from, so it takes no --base or --base-at")
+            args.base, args.base_at = args.against, delivered
+        base = args.base or default_base
+        if args.base_at is not None:
+            if args.base is None:
+                raise RelayError("--base-at reads the series' history, so it needs --base, a checkout of the series")
+            base = Path(tmp) / "base"
+            base.mkdir()
+            base_commit = at_commit(args.base_at, base, repo=args.base, paths=("lectures",), what=f"{args.base}")
+        if args.base is None or (args.command == "diff" and args.against is None):
+            mark = default_base / ".pin"
+            got = mark.read_text(encoding="utf-8").strip() if mark.is_file() else None
+            if got != pin:
+                raise RelayError(f"mirror/{args.site} is at {got or 'nothing'}, its pin is {pin}: run "
+                                 f"`tools/sync {args.site}` first")
+        tree = transform(args.site, root, base)
+        where = f"the pool at {commit[:7]}" if commit else f"the working tree at {head()[:7]}"
+        if args.command == "transform":
+            write_tree(tree, args.out)
+            kinds = Counter(tree.kinds.values())
+            print(f"relay transform {args.site}: {len(tree.files)} files written to {args.out}/lectures from {where}: "
+                  f"{kinds['lecture']} lectures, {kinds['file']} files they use, {kinds['page']} of the site's own, "
+                  f"the contents, the configuration, "
+                  + (f"the bibliography ({len(tree.appended)} entries appended)" if tree.bib_path in tree.files
+                     else "no bibliography")
+                  + (f"; the series' own copy chose the spellings in {', '.join(tree.guided)}" if tree.guided else ""))
+            return 0
+        theirs_root = args.against or default_base
+        theirs = theirs_root / "lectures"
+        if not theirs.is_dir():
+            raise RelayError(f"{theirs} does not exist")
+        found = classify(tree, theirs, root, pin if args.against is None else None, delivered=delivered is not None)
+        series_at = f"{args.site} at {pin[:7]}" if args.against is None else f"{theirs_root}"
+        print(f"relay diff {args.site}: {where} against {series_at}"
+              + (f", the base read at {base_commit[:7]}" if base_commit else ""))
+        by = Counter(c for c, _, _ in found)
+        for heading, classes in (("Unexplained", UNEXPLAINED), ("Explained", EXPLAINED), ("Left as it is", ("unlisted", "unused"))):
+            rows = [f for f in found if f[0] in classes]
+            if rows:
+                print(f"\n{heading}:")
+                for cls, rel, detail in rows:
+                    print(f"  [{cls}] lectures/{rel}: {detail}")
+        unexplained = sum(n for c, n in by.items() if c in UNEXPLAINED)
+        explained = sum(n for c, n in by.items() if c in EXPLAINED)
+        equal = sum(1 for rel in tree.files if same(theirs, rel, tree.files[rel]))
+        summary = (f"relay diff {args.site}: {len(tree.files)} files in the tree, {equal} equal to the series'; "
+                   f"{unexplained} unexplained, {explained} explained"
+                   + (f" ({', '.join(f'{c} {by[c]}' for c in EXPLAINED if by[c])})" if explained else "")
+                   + f"; {by['unlisted'] + by['unused']} of the series' files left as they are")
+        differences = unexplained + explained
+        if args.strict:
+            summary += "; strict: " + (f"{differences} difference{'s' if differences != 1 else ''}, and any fails" if differences
+                                   else "no difference")
+        if tree.guided:
+            print(f"\nGuided: the series' own copy chose the spellings in {', '.join(tree.guided)}, where two became "
+                  "one pool path.")
+        print("\n" + summary)
+        if args.json:
+            args.json.write_text(json.dumps({
+                "site": args.site, "pool": commit or head(), "series_pin": pin if args.against is None else None,
+                "base_commit": base_commit, "strict": bool(args.strict), "delivered": delivered,
+                "guided": tree.guided,
+                "files": len(tree.files), "equal": equal, "unexplained": unexplained, "explained": explained,
+                "differences": [{"class": c, "path": f"lectures/{r}", "detail": d} for c, r, d in found],
+            }, indent=2) + "\n", encoding="utf-8")
+        return 1 if unexplained or (args.strict and differences) else 0
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return run(args)
+    except RelayError as exc:
+        print(f"relay {args.command} {args.site}: error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # a crash is an error, never an unexplained difference (exit 1)
+        traceback.print_exc()
+        print(f"relay {args.command} {args.site}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
