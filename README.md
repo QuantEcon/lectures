@@ -101,7 +101,7 @@ The repository is organised around three layers.
     ├── sync.yml         # daily job that refreshes the pinned SHAs (pin-only)
     ├── drift-check.yml  # runs after sync: drift issues, refresh PR (pool and bibliography), red on a pool edit or a refused refresh; the assets report
     ├── pool-check.yml   # runs tools/pool-check and the _shared/ index check on pull requests that touch the pool or the sites
-    ├── publish.yml      # by hand: builds one site with site-build.yml and releases it in its target repository with the App's token (a test double until the site's cutover)
+    ├── publish.yml      # by hand: builds one site with site-build.yml and releases it in its target repository with the App's token (its series' repository from the site's cutover; before it, a test double, if it has one)
     ├── site-build.yml   # builds the sites it names (all six) from the pool, strict: HTML, notebooks and, for five, the PDF; keeps them and the execution report; previews each site a pull request reaches and builds (CONTRIBUTING.md says which pull requests); publishes nothing itself (publish.yml calls it)
     ├── shadow.yml       # dispatched by shadow-detect.yml or by hand: builds one series' site with site-build.yml, stages it on Cloudflare Pages (dispatch-shadow) and compares it with the series' release, or its pages with the series' own build; comments on the series' standing issue when the classification changes; writes nothing to a series or a live site
     ├── shadow-detect.yml # after the sync and on a refresh's merge: dispatches shadow.yml for each series' newest release once it is pinned and the pool holds the pin
