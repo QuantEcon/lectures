@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from conftest import GIT_ID, TOOLS_DIR, git
 
@@ -643,3 +644,30 @@ def test_a_co_author_that_cannot_be_read_leaves_the_commit_without_its_trailer(m
     warnings = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))["warnings"]
     assert any("no-reply address could not be read" in w for w in warnings)
     assert any("based on jb2, not on main" in w for w in warnings)
+
+
+def test_a_change_to_another_series_file_at_its_pool_path_blocks_the_commit(make_repo, tmp_path):
+    # The pool's _static/_shared/d/other.txt is intro's file: programming's
+    # change to it is held for a hand, beside a clean a.md, and stops --commit.
+    repo = ported_repo(make_repo)
+    ledger = repo.ledger()
+    ledger.setdefault("assets", {})["_static/_shared/d/other.txt"] = {
+        "canonical": "intro", "digest": "x", "sources": [{"series": "intro", "path": "_static/lecture_specific/d/other.txt"}]}
+    repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    repo.pool("_static/_shared/d").mkdir(parents=True, exist_ok=True)
+    repo.pool("_static/_shared/d/other.txt").write_text("intro's\n", encoding="utf-8")
+    git(repo.root, "add", "-A")
+    git(repo.root, *GIT_ID, "commit", "-q", "-m", "intro's file")
+    diff, _ = series_diff(tmp_path, {"lectures/a.md": LECTURE, "lectures/_static/_shared/d/other.txt": "intro's\n"},
+                          {"lectures/a.md": LECTURE.replace("Some prose 5.", "Some prose five."),
+                           "lectures/_static/_shared/d/other.txt": "programming's\n"})
+    path = tmp_path / "pr.diff"
+    path.write_text(diff, encoding="utf-8")
+
+    res = port(repo, path, "--commit", "--co-author", "A Person <1+a@users.noreply.github.com>")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert status(repo, "lectures/_static/_shared/d/other.txt") == "by hand"
+    assert status(repo) == "applied"
+    assert repo.pool("_static/_shared/d/other.txt").read_text(encoding="utf-8") == "intro's\n"
+    assert git(repo.root, "log", "--format=%s", "-1").strip() == "intro's file"
