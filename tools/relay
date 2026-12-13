@@ -996,19 +996,30 @@ def pages(tree: Tree):
 TRANSLATION_ACTION = "quantecon/action-translation"
 # The action's own default (its action.yml).
 TRANSLATION_DOCS_DEFAULT = "lectures/"
-REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# owner/name, neither of them `.` or `..`.
+REPO_RE = re.compile(r"(?!\.\.?/)[A-Za-z0-9_.-]+/(?!\.\.?$)[A-Za-z0-9_.-]+")
+# A prefix the lint reads: what a {doc} or {ref} target's prefix can be.
+PREFIX_RE = re.compile(r"[\w.-]+")
 # The longest one read of an edition may take.
 EDITION_TIMEOUT = 120
+# git, anonymous wherever it runs: no credential helper and no extra header
+# from the user's or the system's configuration.
+ANONYMOUS_GIT = ["git", "-c", "credential.helper=", "-c", "http.extraHeader="]
 
 
 def mapped_prefixes(config) -> set:
     """The prefixes a parsed ``_config.yml`` maps: the keys of its
     ``intersphinx_mapping``, under ``sphinx: config:`` (Jupyter Book 1's
-    key passed to Sphinx, where every series sets it)."""
+    key passed to Sphinx, where every series sets it). Only a key a link's
+    prefix can be (``[\\w.-]+``) is kept: no other could match one, and an
+    edition's key is printed in the run's log, where a line break could
+    start a workflow command."""
     sphinx = config.get("sphinx") if isinstance(config, dict) else None
     inner = sphinx.get("config") if isinstance(sphinx, dict) else None
     mapping = inner.get("intersphinx_mapping") if isinstance(inner, dict) else None
-    return {str(k) for k in mapping} if isinstance(mapping, dict) else set()
+    if not isinstance(mapping, dict):
+        return set()
+    return {k for k in map(str, mapping) if PREFIX_RE.fullmatch(k)}
 
 
 def sync_editions(series: Path) -> list:
@@ -1019,7 +1030,9 @@ def sync_editions(series: Path) -> list:
     files' names. A step whose mode, target or folder is not a plain value
     (an expression, say), or a workflow that names the action and is not
     YAML, stops the run: the lint cannot say which editions it would check.
-    A reusable workflow the series calls is not followed: none does today."""
+    So does any other ``uses:`` of the action's repository, a job's (a
+    reusable workflow) or a step's (an action in a sub-folder): the relay
+    does not follow them, so it cannot say which editions they reach."""
     folder = series / ".github" / "workflows"
     link = link_below(series, ".github/workflows")
     if link is not None:
@@ -1045,13 +1058,23 @@ def sync_editions(series: Path) -> list:
         except yaml.YAMLError as exc:
             raise RelayError(f"{where} names {TRANSLATION_ACTION} and is not YAML ({exc}): the lint cannot say "
                              "which editions a delivery reaches") from None
+        def unfollowed(uses, kind):
+            raise RelayError(f"{where}: a {kind} uses {uses!r}, from {TRANSLATION_ACTION} but not its action "
+                             f"(`uses: {TRANSLATION_ACTION}@<ref>` in a step), and the relay does not follow it: the "
+                             "lint cannot say which editions a delivery reaches")
+
         jobs = data.get("jobs") if isinstance(data, dict) else None
         for job in (jobs.values() if isinstance(jobs, dict) else ()):
+            job_uses = job.get("uses") if isinstance(job, dict) else None
+            if isinstance(job_uses, str) and job_uses.strip().lower().startswith(TRANSLATION_ACTION):
+                unfollowed(job_uses, "job")
             steps = job.get("steps") if isinstance(job, dict) else None
             for step in (steps if isinstance(steps, list) else ()):
                 uses = step.get("uses") if isinstance(step, dict) else None
-                if not isinstance(uses, str) or uses.split("@", 1)[0].strip().lower() != TRANSLATION_ACTION:
+                if not isinstance(uses, str) or not uses.strip().lower().startswith(TRANSLATION_ACTION):
                     continue
+                if uses.split("@", 1)[0].strip().lower() != TRANSLATION_ACTION:
+                    unfollowed(uses, "step")
                 inputs = step.get("with") if isinstance(step.get("with"), dict) else {}
 
                 def plain(name, default=None):
@@ -1065,7 +1088,7 @@ def sync_editions(series: Path) -> list:
                     continue
                 repo = plain("target-repo")
                 if not REPO_RE.fullmatch(repo):
-                    raise RelayError(f"{where}: `target-repo` is {repo!r}, not owner/name")
+                    raise RelayError(f"{where}: `target-repo` is {repo!r}, not owner/name (neither `.` nor `..`)")
                 docs = plain_rel(plain("docs-folder", TRANSLATION_DOCS_DEFAULT).rstrip("/"),
                                  f"{where}: `docs-folder`")
                 found.append({"repo": repo, "docs_folder": docs, "workflow": path.name})
@@ -1076,8 +1099,9 @@ def edition_configs(found, tmp: Path) -> list:
     """Each edition's live configuration, as the lint reads it: its
     ``<docs-folder>/_config.yml`` on its default branch, read by git from
     ``https://github.com/<repo>.git``, anonymously and read-only (a clone of
-    one commit with no file fetched but that one, and no prompt for a
-    password), and the prefixes it maps. Returns ``found``'s items with the
+    one commit with no file fetched but that one; no prompt for a password,
+    and no credential helper or extra header from git's configuration, so
+    it is anonymous outside CI too), and the prefixes it maps. Returns ``found``'s items with the
     ``commit`` read and the ``prefixes``. Anything that stops a read (no such
     repository, no such file, a file that is not a YAML mapping, a timeout)
     stops the run: the lint never passes a delivery whose editions it could
@@ -1091,13 +1115,14 @@ def edition_configs(found, tmp: Path) -> list:
             shown = f"{ed['docs_folder']}/_config.yml"
             what = f"the edition {ed['repo']} (its sync is {ed['workflow']})"
             try:
-                subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--no-tags", "--single-branch",
+                subprocess.run([*ANONYMOUS_GIT, "clone", "--quiet", "--depth", "1", "--no-tags", "--single-branch",
                                 "--no-checkout", "--filter=blob:none", f"https://github.com/{ed['repo']}.git",
                                 str(where)], check=True, capture_output=True, text=True, env=env,
                                timeout=EDITION_TIMEOUT)
-                commit = subprocess.run(["git", "-C", str(where), "rev-parse", "HEAD"], check=True,
+                commit = subprocess.run([*ANONYMOUS_GIT, "-C", str(where), "rev-parse", "HEAD"], check=True,
                                         capture_output=True, text=True, env=env).stdout.strip()
-                text = subprocess.run(["git", "-C", str(where), "show", f"HEAD:{shown}"], check=True,
+                # A blob-less clone fetches the file now, from the same address.
+                text = subprocess.run([*ANONYMOUS_GIT, "-C", str(where), "show", f"HEAD:{shown}"], check=True,
                                       capture_output=True, text=True, env=env, timeout=EDITION_TIMEOUT).stdout
             except subprocess.CalledProcessError as exc:
                 raise RelayError(f"{what}: cannot read {shown} on its default branch "

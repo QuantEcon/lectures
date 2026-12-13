@@ -11,6 +11,7 @@ runs unchanged and offline."""
 from __future__ import annotations
 
 import os
+import subprocess
 
 import pytest
 
@@ -147,6 +148,9 @@ def test_the_editions_are_the_series_sync_targets(tmp_path):
                        "    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n",
         "ci.yml": "on: push\njobs: {}\n",
         "notes.txt": "QuantEcon/action-translation",
+        # Another repository's action, whose path merely contains the name.
+        "other.yml": sync_workflow("QuantEcon/s.de", "de").replace(
+            "QuantEcon/action-translation@v0", "someone/QuantEcon/action-translation@v0"),
     })
     assert RELAY.sync_editions(series) == [
         {"repo": "QuantEcon/s.fa", "docs_folder": "lectures", "workflow": "sync-translations-fa.yml"},
@@ -166,6 +170,20 @@ def test_a_series_with_no_sync_has_no_edition(tmp_path):
     (sync_workflow("${{ vars.EDITION }}", "fa"), "`target-repo`"),
     (sync_workflow("QuantEcon/s.fa", "fa", mode="${{ inputs.mode }}"), "`mode`"),
     (sync_workflow("not-a-repository", "fa"), "not owner/name"),
+    (sync_workflow("QuantEcon/..", "fa"), "not owner/name"),
+    (sync_workflow("../s.fa", "fa"), "not owner/name"),
+    (sync_workflow("./s.fa", "fa"), "not owner/name"),
+    (sync_workflow("QuantEcon/.", "fa"), "not owner/name"),
+    # No mode: the action requires one, and sync is not assumed.
+    (sync_workflow("QuantEcon/s.fa", "fa").replace("          mode: sync\n", ""), "`mode`"),
+    # The action's repository used some other way: a reusable workflow, an action in a sub-folder.
+    ("# QuantEcon/action-translation\non: push\njobs:\n  sync:\n"
+     "    uses: QuantEcon/action-translation/.github/workflows/sync.yml@v1\n"
+     "    with:\n      target-repo: QuantEcon/s.fa\n", "a job uses"),
+    (sync_workflow("QuantEcon/s.fa", "fa").replace("QuantEcon/action-translation@v0",
+                                                   "QuantEcon/action-translation/sync@v1"), "a step uses"),
+    (sync_workflow("QuantEcon/s.fa", "fa").replace("QuantEcon/action-translation@v0",
+                                                   "quantecon/ACTION-TRANSLATION/sync@v1"), "a step uses"),
     (sync_workflow("QuantEcon/s.fa", "fa", docs="../elsewhere"), "`docs-folder`"),
     ("# QuantEcon/action-translation\njobs: [unclosed\n", "is not YAML"),
     (sync_workflow("QuantEcon/s.fa", "fa").replace("          target-repo: QuantEcon/s.fa\n", ""), "`target-repo`"),
@@ -174,6 +192,15 @@ def test_a_sync_step_it_cannot_read_for_certain_stops_the_run(tmp_path, text, wh
     write_workflows(tmp_path, {"sync-translations-fa.yml": text})
     with pytest.raises(RELAY.RelayError, match=why):
         RELAY.sync_editions(tmp_path)
+
+
+def test_a_workflow_that_is_a_link_stops_the_run(tmp_path):
+    elsewhere = tmp_path / "elsewhere.yml"
+    elsewhere.write_text(sync_workflow("QuantEcon/s.fa", "fa"), encoding="utf-8")
+    write_workflows(tmp_path / "series", {"ci.yml": "on: push\njobs: {}\n"})
+    (tmp_path / "series" / ".github" / "workflows" / "sync-translations-fa.yml").symlink_to(elsewhere)
+    with pytest.raises(RELAY.RelayError, match="sync-translations-fa.yml is a link"):
+        RELAY.sync_editions(tmp_path / "series")
 
 
 def test_workflows_reached_through_a_link_stop_the_run(tmp_path):
@@ -211,6 +238,56 @@ def test_each_edition_s_configuration_is_read_from_its_default_branch(edition, u
     fa2 = upstreams.commit("s.fa", {"lectures/_config.yml": edition_config(["intermediate"])})
     got = RELAY.edition_configs(found("s.fa"), tmp_path / "again")
     assert (got[0]["commit"], got[0]["prefixes"]) == (fa2, ["intermediate"])
+
+
+def test_only_a_key_a_prefix_can_be_is_read(edition, upstreams, tmp_path, monkeypatch):
+    """A key with a line break could start a workflow command in the run's
+    log (``::error …``): it is no prefix a link can name, and is dropped."""
+    config = ("sphinx:\n  config:\n    intersphinx_mapping:\n"
+              "      \"jax\\n::error::planted\": [https://jax.quantecon.org/, null]\n"
+              "      \"a b\": [https://x.org/, null]\n"
+              "      intermediate: [https://python.quantecon.org/, null]\n")
+    assert RELAY.mapped_prefixes(__import__("yaml").safe_load(config)) == {"intermediate"}
+    for key, value in upstreams.env.items():
+        monkeypatch.setenv(key, value)
+    edition("s.fa", [], config=config)
+    (got,) = RELAY.edition_configs(found("s.fa"), tmp_path)
+    assert got["prefixes"] == ["intermediate"]
+
+
+def test_the_read_is_anonymous_and_from_github(tmp_path, monkeypatch):
+    """Every git call of the read resets the credential helpers and extra
+    headers git's configuration may set, and the clone names
+    https://github.com/<repo>.git."""
+    calls = []
+
+    def fake(args, **kwargs):
+        calls.append(list(args))
+        out = {"rev-parse": "0" * 40 + "\n", "show": "title: x\n"}.get(args[7] if args[5] == "-C" else "", "")
+        return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(RELAY.subprocess, "run", fake)
+    (got,) = RELAY.edition_configs(found("s.fa"), tmp_path)
+    assert got["commit"] == "0" * 40 and got["prefixes"] == []
+    assert [c[5] for c in calls] == ["clone", "-C", "-C"]
+    for call in calls:
+        assert call[:5] == ["git", "-c", "credential.helper=", "-c", "http.extraHeader="]
+    assert "https://github.com/test/s.fa.git" in calls[0]
+
+
+@pytest.mark.parametrize("which", [0, 2], ids=["clone", "show"])
+def test_a_read_that_times_out_stops_the_run(tmp_path, monkeypatch, which):
+    calls = []
+
+    def slow(args, **kwargs):
+        calls.append(args)
+        if len(calls) - 1 == which:
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return subprocess.CompletedProcess(args, 0, stdout="0" * 40 + "\n", stderr="")
+
+    monkeypatch.setattr(RELAY.subprocess, "run", slow)
+    with pytest.raises(RELAY.RelayError, match="cannot read lectures/_config.yml .*timed out"):
+        RELAY.edition_configs(found("s.fa"), tmp_path)
 
 
 @pytest.mark.parametrize("setup, why", [
@@ -298,6 +375,17 @@ def test_a_delivery_with_no_prefixed_link_passes_editions_that_map_nothing(make_
     res, plan = run_deliver(repo, upstreams, series, made_on)
     assert res.returncode == 0, res.stdout + res.stderr
     assert plan["lint"] == [] and [e["prefixes"] for e in plan["editions"]] == [[], []]
+
+
+def test_an_edition_s_key_with_a_line_break_never_reaches_the_log(make_repo, edition, upstreams):
+    repo, series, made_on = delivery_repo(make_repo)
+    edition("intermediate.fa", [], config=("sphinx:\n  config:\n    intersphinx_mapping:\n"
+                                           "      \"x\\n::error::planted\": [https://x.org/, null]\n"))
+    edition("intermediate.fr", ["intro"])
+    res, plan = run_deliver(repo, upstreams, series, made_on)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "::error" not in res.stdout + res.stderr
+    assert [e["prefixes"] for e in plan["editions"]] == [[], ["intro"]]
 
 
 def test_an_edition_it_cannot_read_stops_the_delivery_before_anything_is_written(make_repo, edition, upstreams):
