@@ -194,6 +194,49 @@ def test_a_sync_step_it_cannot_read_for_certain_stops_the_run(tmp_path, text, wh
         RELAY.sync_editions(tmp_path)
 
 
+def escaped(text, uses):
+    """``text`` with no comment naming the action, and its step's ``uses:``
+    written as ``uses`` (a YAML double-quoted string, escapes and all)."""
+    text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#")) + "\n"
+    text = text.replace("uses: QuantEcon/action-translation@v0", f"uses: {uses}")
+    assert "quantecon/action-translation" not in text.lower()
+    return text
+
+
+def test_an_escaped_name_is_read_as_the_action(tmp_path):
+    """Every workflow is parsed: a quoted escape (``\x2d`` for ``-``) does
+    not hide the action's step."""
+    write_workflows(tmp_path, {"sync-translations-fa.yml": escaped(
+        sync_workflow("QuantEcon/s.fa", "fa"), '"QuantEcon/action\\x2dtranslation@v0"')})
+    assert RELAY.sync_editions(tmp_path) == [
+        {"repo": "QuantEcon/s.fa", "docs_folder": "lectures", "workflow": "sync-translations-fa.yml"}]
+
+
+@pytest.mark.parametrize("uses, why", [
+    ('"QuantEcon\\/action-translation/sync@v1"', "a step uses"),
+    ('"QuantEcon/action\\x2dtranslation/sync@v1"', "a step uses"),
+])
+def test_an_escaped_name_does_not_hide_another_use_of_the_action(tmp_path, uses, why):
+    write_workflows(tmp_path, {"sync-translations-fa.yml": escaped(sync_workflow("QuantEcon/s.fa", "fa"), uses)})
+    with pytest.raises(RELAY.RelayError, match=why):
+        RELAY.sync_editions(tmp_path)
+
+
+def test_an_escaped_reusable_workflow_stops_the_run(tmp_path):
+    text = ('on: push\njobs:\n  sync:\n'
+            '    uses: "QuantEcon\\/action-translation/.github/workflows/sync.yml@v1"\n')
+    assert "quantecon/action-translation" not in text.lower()
+    write_workflows(tmp_path, {"sync.yml": text})
+    with pytest.raises(RELAY.RelayError, match="a job uses"):
+        RELAY.sync_editions(tmp_path)
+
+
+def test_a_workflow_that_is_not_yaml_and_names_no_action_is_left_alone(tmp_path):
+    write_workflows(tmp_path, {"broken.yml": "on: push\njobs: [unclosed\n",
+                               "sync-translations-fa.yml": sync_workflow("QuantEcon/s.fa", "fa")})
+    assert [e["repo"] for e in RELAY.sync_editions(tmp_path)] == ["QuantEcon/s.fa"]
+
+
 def test_a_workflow_that_is_a_link_stops_the_run(tmp_path):
     elsewhere = tmp_path / "elsewhere.yml"
     elsewhere.write_text(sync_workflow("QuantEcon/s.fa", "fa"), encoding="utf-8")
@@ -259,10 +302,11 @@ def test_the_read_is_anonymous_and_from_github(tmp_path, monkeypatch):
     """Every git call of the read resets the credential helpers and extra
     headers git's configuration may set, and the clone names
     https://github.com/<repo>.git."""
-    calls = []
+    calls, envs = [], []
 
     def fake(args, **kwargs):
         calls.append(list(args))
+        envs.append(kwargs["env"])
         out = {"rev-parse": "0" * 40 + "\n", "show": "title: x\n"}.get(args[7] if args[5] == "-C" else "", "")
         return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
 
@@ -273,6 +317,40 @@ def test_the_read_is_anonymous_and_from_github(tmp_path, monkeypatch):
     for call in calls:
         assert call[:5] == ["git", "-c", "credential.helper=", "-c", "http.extraHeader="]
     assert "https://github.com/test/s.fa.git" in calls[0]
+    for env in envs:
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull and env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+@pytest.mark.parametrize("where", ["global", "xdg", "system"])
+def test_no_rewrite_in_git_s_own_configuration_applies(edition, upstreams, tmp_path, monkeypatch, where):
+    """A user's or the system's git configuration that rewrites
+    https://github.com/ (to SSH, say; here to a path that does not exist,
+    by a longer prefix than the test's own, so it would win) is not read."""
+    for key, value in upstreams.env.items():
+        monkeypatch.setenv(key, value)
+    for key in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(key, raising=False)
+    fake = tmp_path / "fake-config"
+    rewrite = ('[url "file:///nonexistent/"]\n\tinsteadOf = https://github.com/test/\n'
+               '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic planted\n')
+    if where == "system":
+        fake.write_text(rewrite, encoding="utf-8")
+        monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(fake))
+    else:
+        home = tmp_path / "home"
+        target = home / ".gitconfig" if where == "global" else home / ".config" / "git" / "config"
+        target.parent.mkdir(parents=True)
+        target.write_text(rewrite, encoding="utf-8")
+        monkeypatch.setenv("HOME", str(home))
+        if where == "xdg":
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    fa = edition("s.fa", ["jax"])
+    # The rewrite is real: git, reading that configuration, follows it.
+    probe = subprocess.run(["git", "ls-remote", "https://github.com/test/s.fa.git"], capture_output=True, text=True)
+    assert probe.returncode != 0 and "nonexistent" in probe.stderr
+    (got,) = RELAY.edition_configs(found("s.fa"), tmp_path / "read")
+    assert (got["commit"], got["prefixes"]) == (fa, ["jax"])
 
 
 @pytest.mark.parametrize("which", [0, 2], ids=["clone", "show"])

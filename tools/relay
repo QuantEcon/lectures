@@ -1005,6 +1005,10 @@ EDITION_TIMEOUT = 120
 # git, anonymous wherever it runs: no credential helper and no extra header
 # from the user's or the system's configuration.
 ANONYMOUS_GIT = ["git", "-c", "credential.helper=", "-c", "http.extraHeader="]
+# ... and no global or system configuration at all: a URL-scoped header or
+# credential, or an `insteadOf` rewrite of https://github.com/ (to SSH, say),
+# is in neither the `-c` resets' reach nor wanted.
+ANONYMOUS_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 def mapped_prefixes(config) -> set:
@@ -1050,12 +1054,16 @@ def sync_editions(series: Path) -> list:
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
-        if TRANSLATION_ACTION not in text.lower():
-            continue
         where = f"{series.name}'s .github/workflows/{path.name}"
+        # Every workflow is parsed, and its `uses:` read from the parsed
+        # values, so no spelling in the text (a quoted escape, `\x2d` or
+        # `\/`) hides the action. The text decides only whether a file that
+        # is not YAML stops the run: one that names the action does.
         try:
             data = yaml.safe_load(text)
         except yaml.YAMLError as exc:
+            if TRANSLATION_ACTION not in text.lower():
+                continue
             raise RelayError(f"{where} names {TRANSLATION_ACTION} and is not YAML ({exc}): the lint cannot say "
                              "which editions a delivery reaches") from None
         def unfollowed(uses, kind):
@@ -1100,14 +1108,15 @@ def edition_configs(found, tmp: Path) -> list:
     ``<docs-folder>/_config.yml`` on its default branch, read by git from
     ``https://github.com/<repo>.git``, anonymously and read-only (a clone of
     one commit with no file fetched but that one; no prompt for a password,
-    and no credential helper or extra header from git's configuration, so
-    it is anonymous outside CI too), and the prefixes it maps. Returns ``found``'s items with the
+    and no global or system git configuration, nor any credential helper or
+    extra header, so it is anonymous and reads github.com outside CI too),
+    and the prefixes it maps. Returns ``found``'s items with the
     ``commit`` read and the ``prefixes``. Anything that stops a read (no such
     repository, no such file, a file that is not a YAML mapping, a timeout)
     stops the run: the lint never passes a delivery whose editions it could
     not check."""
     out, read = [], {}
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {**os.environ, **ANONYMOUS_ENV}
     for ed in found:
         key = (ed["repo"], ed["docs_folder"])
         if key not in read:
