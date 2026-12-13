@@ -44,11 +44,14 @@ name: relay
 #            on any difference. The run's summary gives each step's outcome.
 #
 # WHERE IT DELIVERS: TARGETS below, a fixed list of site=owner/name pairs
-# (A10). It starts with the test double alone, dp=QuantEcon/test-lecture-dp,
+# (A10). It started with the test double alone, dp=QuantEcon/test-lecture-dp,
 # for the end-to-end test (#81's design, section 7, E1 to E11). A live series
 # joins the list only by a change to this file, once the owner has set its
 # repository up for deliveries (its ruleset and the App's bypass: A12, and
-# the design's B2 to B7).
+# the design's B2 to B7). The first was programming,
+# QuantEcon/lecture-python-programming, when the relay was turned on for it
+# at its cutover (the cutover checklist's D12; QuantEcon/project-monorepo#86);
+# dp's pair is still the test double.
 #
 # THE TRIGGER is a person, by dispatch, from main. The design runs every
 # step on the test double first, so the trigger on a merged pool pull request
@@ -89,7 +92,7 @@ on:
         description: 'The site delivered'
         required: true
         type: choice
-        options: [dp]
+        options: [dp, programming]
       target:
         description: 'The repository delivered to, as owner/name: the one TARGETS pairs with the site'
         required: true
@@ -113,7 +116,7 @@ defaults:
 
 env:
   # site=owner/name: where each site may be delivered (A10).
-  TARGETS: dp=QuantEcon/test-lecture-dp
+  TARGETS: dp=QuantEcon/test-lecture-dp programming=QuantEcon/lecture-python-programming
 
 jobs:
   target:
