@@ -1,0 +1,144 @@
+name: relay-check
+
+# The relay's two scheduled checks (QuantEcon/project-monorepo#81 and #82).
+# Both are read-only: they write nothing to the pool, sync/ or a series'
+# repository. tools/relay-check does the work; see its docstring.
+#
+#   diff   for each series that owns lectures and has not cut over (no
+#          `class: consumer`, no `cutover:` mark in sync/manifest.yml), the
+#          relay of the pool against the series' lectures/ at its pin:
+#          `tools/relay diff SERIES --strict`. Any difference, explained or
+#          not, fails the job: before a series' cutover the relay must equal
+#          the series byte for byte, so its first delivery changes nothing
+#          (#81's first acceptance criterion; phase 5's exit criterion on
+#          QuantEcon/project-monorepo#7; the cutover checklist's A1). A run
+#          of green nights is the evidence. While a series' diff is not
+#          empty it has one `relay` issue here, updated each night and
+#          closed when the diff is empty (#81's design, section 2). A
+#          `pool-lag` difference (the series moved, and the drift-check's
+#          refresh pull request has not merged yet) still fails: the run
+#          after the refresh's merge is the one that counts.
+#   watch  for each series inside its watch after its cutover (from its
+#          `cutover:` mark's date through 14 days after it, 7 for a
+#          consumer; UTC), the commits on its default branch after the
+#          mark's own pin that touch lectures/, other than the relay's
+#          deliveries (the cutover checklist's E1). Each such commit is
+#          listed in the series' `cutover-watch` issue, and fails the job
+#          until it is ticked there as ported to the pool. A delivery is
+#          told from a stray commit by its trailer, its committer (the App)
+#          and the merger of its pull request (the App), read from GitHub.
+#
+# WHEN: after each drift-check that follows the nightly sync, so the pins
+# are fresh; and by hand. drift-check also runs on pull requests, and those
+# runs are left out. A run off main (by hand, from a branch) reports only:
+# no issue is opened, edited or closed.
+#
+# WATCH_THROUGH (below) moves the last day of a series' watch, as
+# SERIES=YYYY-MM-DD pairs (UTC, whitespace-separated): the checklist keeps
+# the daily watch on past its two weeks until the check before each
+# delivery is live.
+#
+# PERMISSIONS: none at the top. Each job reads the repository and keeps its
+# issues here (contents: read, issues: write). Neither holds a secret: the
+# series are cloned anonymously (each is public), and GITHUB_TOKEN reads
+# their public commits and pull requests.
+
+on:
+  workflow_run:
+    workflows: [drift-check]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# One run at a time, never cancelled, so two runs never edit one issue at once.
+concurrency:
+  group: relay-check
+  cancel-in-progress: false
+
+# bash, as `shell: bash` runs it, -eo pipefail.
+defaults:
+  run:
+    shell: bash
+
+env:
+  # SERIES=YYYY-MM-DD: a watch kept on to that day, in place of its default.
+  WATCH_THROUGH: ''
+
+jobs:
+  diff:
+    # After a drift-check, only one that did not run for a pull request.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Reconstruct the mirror of each series the relay is checked for
+        run: |
+          list=$(uv run --script tools/relay-check series)
+          read -ra series <<< "$list"
+          if [ "${#series[@]}" -eq 0 ]; then
+            echo "Every series that owns lectures has cut over: no mirror to reconstruct."
+            exit 0
+          fi
+          uv run --script tools/sync "${series[@]}"
+
+      - name: Compare the relay of the pool with each series
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          how=--print-issues
+          if [ "$GITHUB_REF" = refs/heads/main ]; then how=--issues; fi
+          uv run --script tools/relay-check diff --summary "$GITHUB_STEP_SUMMARY" --json relay-check-diff.json "$how"
+
+      - name: Keep the report
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-check-diff
+          path: relay-check-diff.json
+          if-no-files-found: ignore
+
+  watch:
+    # After a drift-check, only one that did not run for a pull request.
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Watch each series inside its watch after its cutover
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          how=--print-issues
+          if [ "$GITHUB_REF" = refs/heads/main ]; then how=--issues; fi
+          uv run --script tools/relay-check watch --through="$WATCH_THROUGH" --summary "$GITHUB_STEP_SUMMARY" --json relay-check-watch.json "$how"
+
+      - name: Keep the report
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-check-watch
+          path: relay-check-watch.json
+          if-no-files-found: ignore
