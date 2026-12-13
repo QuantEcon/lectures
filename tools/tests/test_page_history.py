@@ -23,32 +23,37 @@ from pathlib import Path
 import pytest
 import yaml
 
-from conftest import GIT_ID, git, lecture_text
-from test_cutover_mark import consumer_repo
+from conftest import GIT_ID, git, lecture_text, snapshot_text
+from test_cutover_mark import consumer_repo, load_tool
 from test_sites import config, make_site, pool_repo, site_yml, stage_site_module, write
 
 REAL = Path(__file__).resolve().parent.parent.parent
 OPTIONS = ("history_since", "history_snapshot", "history_path_map")
-SNAPSHOT = {"version": 1, "repository_url": "https://github.com/test/dp", "pin": "0" * 40, "max_entries": 50,
-            "paths": {"lectures/intro.md": [{"hash": "1" * 40, "author": "A", "timestamp": 1, "subject": "s"}]}}
 
 
 def theme_options(path):
     return yaml.safe_load(path.read_text(encoding="utf-8"))["sphinx"]["config"]["html_theme_options"]
 
 
+def mark_dp(repo, history=True):
+    """dp's ``cutover:`` mark at its pin; with ``history``, its snapshot at
+    that pin too (sync/history/dp.json), as the switch leaves them."""
+    repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-07", "pin": repo.pin("dp")}},
+                        history=history)
+
+
 def dp_site_repo(make_repo, mark=True, snapshot=True):
     """intro and dp, a consumer, with dp's site (two pages of its own) and,
     with ``mark``, dp's ``cutover:`` mark; with ``snapshot``, its
-    sync/history/dp.json. Not yet a git repository."""
+    sync/history/dp.json at dp's pin. Not yet a git repository."""
     repo = pool_repo(make_repo, series=("intro", "dp"), consumers=("dp",))
     make_site(repo, key="dp", toc=("intro", "solow", "status"), pages=("intro", "status"),
               cfg=config("dp", mapping={"intro": ["https://intro.quantecon.org/", None]}),
               meta=site_yml(local_links=True))
     if mark:
-        repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-07", "pin": repo.pin("dp")}})
-    if snapshot:
-        write(repo.root / "sync" / "history" / "dp.json", json.dumps(SNAPSHOT))
+        mark_dp(repo, history=snapshot)
+    elif snapshot:
+        repo.write_history("dp", repo.pin("dp"))
     return repo
 
 
@@ -84,7 +89,7 @@ def test_a_cut_over_series_stages_both_histories_and_the_map(make_repo):
     repo = dp_site_repo(make_repo, mark=False)
     init(repo.root)
     commit_all(repo.root, "before the cutover")
-    repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-07", "pin": repo.pin("dp")}})
+    mark_dp(repo)
     boundary = commit_all(repo.root, "dp cuts over")
     write(repo.pool("solow.md"), lecture_text("Solow, after the cutover"))
     commit_all(repo.root, "an edit after the cutover")
@@ -141,8 +146,7 @@ def test_a_switch_pull_requests_merge_commit_is_its_own_boundary(make_repo):
     init(repo.root)
     commit_all(repo.root, "main before the switch")
     git(repo.root, "checkout", "-q", "-b", "switch")
-    repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-07", "pin": repo.pin("dp")}})
-    write(repo.root / "sync" / "history" / "dp.json", json.dumps(SNAPSHOT))
+    mark_dp(repo)
     commit_all(repo.root, "sync: dp cuts over")
     git(repo.root, "checkout", "-q", "main")
     write(repo.pool("other.md"), lecture_text("Other"))
@@ -160,19 +164,30 @@ def test_a_switch_pull_requests_merge_commit_is_its_own_boundary(make_repo):
     assert git(repo.root, "rev-list", "--count", f"{merge}..HEAD") == "0\n"
 
 
-@pytest.mark.parametrize("case", ["uncommitted", "shallow", "no-git", "no-snapshot"])
+SNAPSHOT_CASES = {
+    "no-snapshot": (None, "sync/history/dp.json is not there (`tools/promote --switch dp` writes it)"),
+    "another pin": (snapshot_text("dp", "0" * 40), f"sync/history/dp.json is at {'0' * 40}, not the mark's pin"),
+    "another repository": (snapshot_text("other", "PIN"),
+                           "sync/history/dp.json is of https://github.com/test/other, not https://github.com/test/dp"),
+    "not a snapshot": ("{}", "sync/history/dp.json is not a page-history snapshot"),
+}
+
+
+@pytest.mark.parametrize("case", ["uncommitted", "shallow", "no-git", *SNAPSHOT_CASES])
 def test_without_its_boundary_or_snapshot_the_series_history_is_left_out(make_repo, tmp_path, case):
     # The theme warns, failing a strict build, on a history_since that does
     # not resolve and on a shallow clone with a snapshot; and either option
     # alone would show a page's history wrongly. So the staged config takes
-    # neither, only the map, and staging says why and goes on.
-    repo = dp_site_repo(make_repo, mark=False, snapshot=case != "no-snapshot")
+    # neither, only the map, and staging says why and goes on. A snapshot
+    # that is not the mark's (another pin, another repository) counts as
+    # missing: it would drop or add commits unseen.
+    repo = dp_site_repo(make_repo, mark=False)
     root = repo.root
     if case != "no-git":
         init(root)
         commit_all(root, "before the cutover")
     if case == "shallow":
-        repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-07", "pin": repo.pin("dp")}})
+        mark_dp(repo)
         commit_all(root, "dp cuts over")
         write(repo.pool("solow.md"), lecture_text("Solow, later"))
         commit_all(root, "later")
@@ -181,12 +196,18 @@ def test_without_its_boundary_or_snapshot_the_series_history_is_left_out(make_re
         # The clone holds the tracked files; the snapshot is tracked too.
         root = clone
         reason = "the boundary needs full history, and this clone is shallow"
+    elif case in SNAPSHOT_CASES:
+        text, reason = SNAPSHOT_CASES[case]
+        mark_dp(repo, history=False)
+        snapshot = repo.root / "sync" / "history" / "dp.json"
+        if text is None:
+            snapshot.unlink()
+        else:
+            write(snapshot, text.replace("PIN", repo.pin("dp")))
+        commit_all(root, "dp cuts over")
     else:
-        repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-07", "pin": repo.pin("dp")}})
-        if case == "no-snapshot":
-            commit_all(root, "dp cuts over")
-        reason = {"uncommitted": "no commit adds the mark", "no-git": "is not a git repository",
-                  "no-snapshot": "sync/history/dp.json is not there (`tools/promote --switch dp` writes it)"}[case]
+        mark_dp(repo)
+        reason = {"uncommitted": "no commit adds the mark", "no-git": "is not a git repository"}[case]
     summary = tmp_path / "summary.md"
 
     res = subprocess.run([sys.executable, str(root / "tools" / "stage-site"), "dp"], capture_output=True, text=True,
@@ -221,6 +242,23 @@ def test_a_config_staging_cannot_place_the_options_in_stops_before_anything_is_c
     assert "sites/dp/_config.yml: staging adds the page-history options to its html_theme_options block" in res.stderr
     assert sorted(p.relative_to(repo.root).as_posix() for p in repo.pool("").rglob("*")) == before
     assert not (repo.root / "_build" / "stage-site.json").exists()
+
+
+def test_options_that_would_land_outside_sphinx_config_stop_staging(make_repo):
+    # An html_theme_options block that is not sphinx.config's (here, at the
+    # top level): the options would land where the theme never reads them,
+    # so the copy, read back, is not the site's config with them added.
+    repo = dp_site_repo(make_repo)
+    cfg = yaml.safe_load(config("dp", mapping={"intro": ["https://intro.quantecon.org/", None]}))
+    cfg["html_theme_options"] = cfg["sphinx"]["config"].pop("html_theme_options")
+    write(repo.root / "sites/dp/_config.yml", yaml.safe_dump(cfg, sort_keys=False))
+
+    res = repo.stage_site("dp")
+
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert ("sites/dp/_config.yml: staging could not add the page-history options to sphinx.config.html_theme_options "
+            "alone") in res.stderr
+    assert not (repo.root / "_build" / "stage-site.json").exists() and not repo.pool("_config.yml").exists()
 
 
 @pytest.mark.parametrize("key", sorted(p.name for p in (REAL / "sites").iterdir() if (p / "_config.yml").is_file()))
@@ -270,7 +308,8 @@ for path in git("ls-tree", "-r", "--name-only", full).splitlines():
     if fnmatch.fnmatchcase(path, opts["--paths"]):
         log = git("log", "--format=%H%x1f%an%x1f%ct%x1f%s", "--follow", full, "--", path)
         paths[path] = [dict(zip(("hash", "author", "timestamp", "subject"), line.split("\x1f"))) for line in log.splitlines()]
-data = {{"version": 1, "repository_url": opts["--repository-url"], "pin": full, "max_entries": 50, "paths": paths}}
+data = {{"version": 1, "repository_url": opts["--repository-url"], "pin": os.environ.get("FAKE_GENERATOR_PIN") or full,
+        "max_entries": 50, "paths": paths}}
 open(opts["--out"], "w").write(json.dumps(data, indent=1) + "\n")
 '''
 
@@ -340,8 +379,56 @@ def test_the_switch_writes_the_snapshot_from_a_full_clone_at_the_pin(make_repo, 
     # Run again, the snapshot is kept, and nothing is cloned.
     again = repo.promote("--switch", "dp", history=True, env=env)
     assert again.returncode == 0, again.stdout + again.stderr
-    assert "dp: page history: sync/history/dp.json is there, and is kept" in again.stdout
+    assert again.stdout.splitlines()[-1] == (f"dp: page history: sync/history/dp.json is there, at the mark's pin "
+                                             f"{pin[:12]} of test/dp, and is kept")
     assert len(log.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("left", ["another pin", "another repository"])
+def test_a_snapshot_that_is_not_the_marks_is_written_afresh(make_repo, upstreams, switch_env, left):
+    # A snapshot left from an earlier run (the regeneration recipe's
+    # checkout, at an older pin), or one of another repository, is not kept:
+    # the commits between the two pins would vanish from both histories.
+    env, log = switch_env
+    repo = consumer_repo(make_repo)
+    pin = dp_upstream(repo, upstreams)
+    first = git(upstreams.work / "dp", "rev-list", "--max-parents=0", "HEAD").strip()
+    stale = snapshot_text("dp", first) if left == "another pin" else snapshot_text("other", pin)
+    write(repo.root / "sync/history/dp.json", stale)
+    why = (f"is at {first}, not the mark's pin {pin}" if left == "another pin"
+           else "is of https://github.com/test/other, not https://github.com/test/dp")
+
+    res = repo.promote("--switch", "dp", history=True, env=env)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    opts = dict(zip(json.loads(log.read_text())[9::2], json.loads(log.read_text())[10::2]))
+    assert opts["--pin"] == pin
+    snapshot = json.loads((repo.root / "sync/history/dp.json").read_text())
+    assert (snapshot["pin"], snapshot["repository_url"]) == (pin, "https://github.com/test/dp")
+    assert res.stdout.splitlines()[-1].endswith(f"for tools/stage-site (in place of the one there, which {why})")
+
+
+def test_the_snapshot_is_at_the_marks_pin_not_a_pin_accepted_since(make_repo, upstreams, switch_env):
+    # dp's pin moved past its mark after the switch (a sync before the
+    # cutover merged), and its snapshot is missing: the re-run accepts the
+    # new pin and reads the snapshot at the mark's pin, the boundary, which
+    # never moves.
+    env, log = switch_env
+    repo = consumer_repo(make_repo)
+    pin = dp_upstream(repo, upstreams)
+    assert repo.promote("--switch", "dp", "--no-history", history=True, env=env).returncode == 0
+    later = git(upstreams.work / "dp", "rev-parse", "HEAD").strip()
+    repo.write_state({**{key: repo.pin(key) for key in repo.order}, "dp": later})
+
+    res = repo.promote("--switch", "dp", history=True, env=env)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    mark = yaml.safe_load((repo.root / "sync/manifest.yml").read_text())["series"]["dp"]["cutover"]
+    assert (mark["pin"], mark["accepted"]["pin"]) == (pin, later)
+    args = json.loads(log.read_text())
+    assert dict(zip(args[9::2], args[10::2]))["--pin"] == pin
+    snapshot = json.loads((repo.root / "sync/history/dp.json").read_text())
+    assert snapshot["pin"] == pin and "dp: after the pin" not in json.dumps(snapshot)
 
 
 def test_a_dry_run_and_no_history_write_no_snapshot(make_repo, upstreams, switch_env):
@@ -361,11 +448,14 @@ def test_a_dry_run_and_no_history_write_no_snapshot(make_repo, upstreams, switch
 
     assert res.returncode == 0, res.stdout + res.stderr
     assert "page history" not in res.stdout
+    assert res.stderr == ("note: dp's page-history snapshot, sync/history/dp.json, is not written (--no-history): "
+                          "tools/pool-check fails until it is the mark's; run `tools/promote --switch dp` again without "
+                          "--no-history\n")
     assert not (repo.root / "sync/history").exists() and not log.exists()
     assert repo.promote("--toc", "jax", "--no-history").returncode == 2
 
 
-@pytest.mark.parametrize("failure", ["generator", "no repository"])
+@pytest.mark.parametrize("failure", ["generator", "no repository", "another pin"])
 def test_a_snapshot_that_cannot_be_read_stops_the_switch_before_it_writes(make_repo, upstreams, switch_env, failure):
     env, _ = switch_env
     repo = consumer_repo(make_repo)
@@ -373,9 +463,12 @@ def test_a_snapshot_that_cannot_be_read_stops_the_switch_before_it_writes(make_r
     if failure == "generator":
         env = {**env, "FAKE_GENERATOR_FAILS": "1"}
         said = "generator: it failed"
-    else:
+    elif failure == "no repository":
         shutil.rmtree(upstreams.root / "test" / "dp.git")
         said = "cloning test/dp"
+    else:
+        env = {**env, "FAKE_GENERATOR_PIN": "0" * 40}
+        said = f"is at {'0' * 40}, not the mark's pin"
     before = sync_files(repo)
 
     res = repo.promote("--switch", "dp", history=True, env=env)
@@ -386,9 +479,9 @@ def test_a_snapshot_that_cannot_be_read_stops_the_switch_before_it_writes(make_r
     assert sync_files(repo) == before
 
 
-def test_a_switch_that_refuses_writes_no_snapshot(make_repo, upstreams, switch_env):
-    # The snapshot is read first, and written only once the switch has
-    # succeeded: a refused switch leaves no snapshot beside no mark. Here a
+def test_a_switch_that_refuses_reads_and_writes_no_snapshot(make_repo, upstreams, switch_env):
+    # The switch's own checks run first: a switch it refuses reads nothing
+    # and writes nothing, and says what it says without the snapshot. Here a
     # mark written by hand names another pin than dp's while dp's records
     # remain, which the switch refuses as most likely mistyped.
     env, log = switch_env
@@ -404,7 +497,30 @@ def test_a_switch_that_refuses_writes_no_snapshot(make_repo, upstreams, switch_e
 
     assert res.returncode == 1, res.stdout + res.stderr
     assert "most likely" in res.stderr
-    assert len(log.read_text().splitlines()) == 1  # read, at the mark's pin
+    assert not log.exists()  # nothing cloned or generated
+    assert sync_files(repo) == before
+    alone = repo.promote("--switch", "dp", "--no-history", history=True, env=env)
+    assert (res.stdout, res.stderr) == (alone.stdout, alone.stderr)
+
+
+def test_a_switch_that_fails_after_its_checks_writes_no_snapshot(make_repo, upstreams, switch_env, monkeypatch, capsys):
+    # The snapshot is read once the switch's checks pass, and written only
+    # once the switch itself has succeeded: a switch that fails then (its
+    # writes refused, say) leaves no snapshot beside no mark.
+    env, log = switch_env
+    repo = consumer_repo(make_repo)
+    dp_upstream(repo, upstreams)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    promote = load_tool(repo, "promote")
+    real = promote.switch
+    promote.switch = lambda *args: real(*args) if args[-1] else 1  # its checks pass; the switch then fails
+    before = sync_files(repo)
+
+    assert promote.main(["--switch", "dp"]) == 1
+    capsys.readouterr()
+
+    assert len(log.read_text().splitlines()) == 1  # read, after the checks
     assert sync_files(repo) == before
 
 
@@ -426,3 +542,26 @@ def test_every_build_that_stages_a_site_checks_out_full_history():
     for caller in ("publish.yml", "shadow.yml"):
         jobs = yaml.safe_load((workflows / caller).read_text(encoding="utf-8"))["jobs"]
         assert any(j.get("uses") == "./.github/workflows/site-build.yml" for j in jobs.values()), caller
+
+
+@pytest.mark.parametrize("case", ["the mark's", *SNAPSHOT_CASES])
+def test_pool_check_fails_a_cut_over_series_without_its_marks_snapshot(make_repo, case):
+    repo = dp_site_repo(make_repo)
+    if case != "the mark's":
+        text, why = SNAPSHOT_CASES[case]
+        snapshot = repo.root / "sync" / "history" / "dp.json"
+        if text is None:
+            snapshot.unlink()
+        else:
+            write(snapshot, text.replace("PIN", repo.pin("dp")))
+
+    res = repo.pool_check()
+
+    if case == "the mark's":
+        assert res.returncode == 0, res.stdout + res.stderr
+        return
+    assert res.returncode == 1
+    lines = [line.strip() for line in res.stdout.splitlines() if line.startswith("  [history-snapshot]")]
+    assert len(lines) == 1 and lines[0].startswith(f"[history-snapshot] {why.split(' (')[0]}"), res.stdout
+    assert lines[0].endswith(": dp is cut over, and its site's pages list its own commits from this file; "
+                             "`tools/promote --switch dp` writes it")

@@ -127,9 +127,10 @@ pin, each change once:
   commit that added the series' mark (``tools/sync --boundary <key>``, which
   needs the full history of this repository);
 * ``history_snapshot``: ``../sync/history/<key>.json``, the series' own
-  history up to the mark's pin, which ``tools/promote --switch`` writes;
-  the theme reads the path against ``lectures/``, where the staged
-  ``_config.yml`` sits;
+  history up to the mark's pin, which ``tools/promote --switch`` writes
+  (read here, it must be the mark's: its ``pin`` the mark's pin, its
+  ``repository_url`` the manifest's repository); the theme reads the path
+  against ``lectures/``, where the staged ``_config.yml`` sits;
 * ``history_path_map``: each of the site's own pages, ``<name>.md``, to
   ``sites/<key>/<name>.md``, where git has its history (a staged copy has
   none).
@@ -139,7 +140,8 @@ out each page's history before the cutover, and the snapshot without the
 boundary would list the pool's copies of the series' commits (its
 promotions and refreshes) beside the commits themselves, and the theme
 warns, failing a strict build, on a boundary that does not resolve or a
-shallow clone. So when either is missing (no snapshot file; or no boundary:
+shallow clone. So when either is missing (no snapshot file, or one that is
+not the mark's; or no boundary:
 the mark not yet committed, a shallow clone, no git), staging sets neither,
 the lectures show this repository's history alone, as before the cutover,
 and it says why in a warning line (under GitHub Actions, as an annotation and
@@ -150,7 +152,11 @@ The path map needs neither, so it is always set. The options are written
 into the copy's text (the site's file is never changed), and the copy is
 read back as YAML and checked to be the site's configuration with the three
 options added, or staging stops before anything is copied (exit 2). A series
-with no mark is staged as before.
+with no mark is staged as before. The options need quantecon-book-theme 0.23
+or later, which the base environment pins (``_base/update/environment.yml``):
+an earlier theme warns that they are unsupported, which fails a strict
+build, so a cut-over series' site builds in the base environment, as every
+site does since dp's cutover build.
 
 Usage
 -----
@@ -604,15 +610,37 @@ def old_path_plan(key: str, site: Path, staged):
 
 
 def cutover_mark(key: str):
-    """Series ``key``'s ``cutover:`` mark in ``sync/manifest.yml`` (a mapping
-    with its ``pin``), or None: no manifest, no such series, or no mark."""
+    """``(mark, repo)``: series ``key``'s ``cutover:`` mark in
+    ``sync/manifest.yml`` (a mapping with its ``pin``) and its ``repo``; or
+    None: no manifest, no such series, or no mark."""
     if not MANIFEST_PATH.is_file():
         return None
     manifest = read_yaml(MANIFEST_PATH)
     series = (manifest.get("series") if isinstance(manifest, dict) else None) or {}
     entry = series.get(key) if isinstance(series, dict) else None
     mark = entry.get("cutover") if isinstance(entry, dict) else None
-    return mark if isinstance(mark, dict) and isinstance(mark.get("pin"), str) else None
+    return (mark, entry.get("repo")) if isinstance(mark, dict) and isinstance(mark.get("pin"), str) else None
+
+
+def snapshot_problem(path: Path, pin: str, repo):
+    """Why ``path`` is not the series' page-history snapshot at its mark's
+    ``pin``, of ``https://github.com/<repo>``, as the theme reads it, or None
+    (tools/promote and tools/pool-check check it the same way)."""
+    try:
+        doc = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return "is not there"
+    except (OSError, ValueError):
+        return "cannot be read as JSON"
+    if not (isinstance(doc, dict) and doc.get("version") == 1 and isinstance(doc.get("paths"), dict)
+            and doc["paths"]):
+        return "is not a page-history snapshot (version 1, with a page in it)"
+    if doc.get("pin") != pin:
+        return f"is at {doc.get('pin')}, not the mark's pin {pin}"
+    url = f"https://github.com/{repo}"
+    if str(doc.get("repository_url") or "").rstrip("/") != url:
+        return f"is of {doc.get('repository_url')}, not {url}"
+    return None
 
 
 def monorepo_boundary(key: str):
@@ -636,12 +664,15 @@ def history_plan(key: str, site: Path):
     warnings)``: the page-history options the staged ``_config.yml`` gains
     (see the module's docstring), and why the series' history is left out,
     if it is."""
-    if cutover_mark(key) is None:
+    marked = cutover_mark(key)
+    if marked is None:
         return None
-    snapshot = HISTORY_DIR / f"{key}.json"
+    (mark, repo), snapshot = marked, HISTORY_DIR / f"{key}.json"
     warnings = []
-    if not snapshot.is_file():
-        warnings.append(f"{shown(snapshot)} is not there (`tools/promote --switch {key}` writes it)")
+    # One that is not the mark's would drop or add commits unseen: as missing.
+    why = snapshot_problem(snapshot, mark["pin"], repo)
+    if why:
+        warnings.append(f"{shown(snapshot)} {why} (`tools/promote --switch {key}` writes it)")
     since, why = monorepo_boundary(key)
     if since is None:
         warnings.append(why)

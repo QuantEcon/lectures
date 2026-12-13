@@ -14,9 +14,10 @@ name: pool-check
 # installs is listed there, pinned to one version that a pip install line's
 # own limit allows, so a refreshed lecture that installs a new package turns
 # this check red until a person pins it on main (_base/README.md). It reads lectures/, sites/, that
-# file, the series keys in sync/manifest.yml and the ledger (whose old_paths,
-# the paths a cut-over series served a file at, it checks for their shape),
-# so it needs no mirror and no network.
+# file, the series keys and cut-over marks in sync/manifest.yml, the ledger
+# (whose old_paths, the paths a cut-over series served a file at, it checks
+# for their shape) and each cut-over series' page-history snapshot in
+# sync/history/, so it needs no mirror and no network.
 #
 # A second step checks the index of shared assets,
 # lectures/_static/_shared/README.md (tools/assets-report --check-index): it
@@ -30,7 +31,9 @@ name: pool-check
 # Pull requests and manual runs only, like tests.yml: a push to a branch
 # triggers nothing. tools/promote is listed because the check finds
 # references with promote's parser, and sync/manifest.yml and sync/ledger.yml
-# because a {doc} link's prefix is a series key that holds the lecture.
+# because a {doc} link's prefix is a series key that holds the lecture;
+# sync/history/ and the manifest because each cut-over series' page-history
+# snapshot must be at its mark's pin (the history-snapshot rule).
 
 on:
   pull_request:
@@ -43,6 +46,7 @@ on:
       - 'tools/promote'
       - 'sync/manifest.yml'
       - 'sync/ledger.yml'
+      - 'sync/history/**'
       - '.github/workflows/pool-check.yml'
   workflow_dispatch:
 
