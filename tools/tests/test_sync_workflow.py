@@ -202,6 +202,64 @@ def test_every_action_is_one_this_repository_already_uses_at_the_same_ref():
     assert ours <= used, ours - used
 
 
+def all_steps():
+    for name, job in jobs().items():
+        for s in job["steps"]:
+            yield f"{name}: {s.get('name')}", s
+
+
+def test_no_step_traces_its_commands():
+    """The logs are public: a trace would print the token and the credential
+    as each command expands them. No `set -x` or `set -o xtrace` (in any
+    spelling, `set -ex` included), no shell of a step's own (`bash -x {0}`),
+    and no SHELLOPTS or BASHOPTS that would turn tracing on."""
+    assert workflow()["defaults"] == {"run": {"shell": "bash"}}
+    for where, s in all_steps():
+        assert "shell" not in s, where
+        assert not {"SHELLOPTS", "BASHOPTS", "BASH_XTRACEFD"} & set(s.get("env") or {}), where
+        script = s.get("run", "")
+        assert "xtrace" not in script, where
+        for args in re.findall(r"(?:^|[;&|(]\s*)set\s+([^;&|)\n]*)", script, re.M):
+            assert not any(re.fullmatch(r"[-+][A-Za-z]*x[A-Za-z]*", word) for word in args.split()), (where, args)
+
+
+def test_no_step_prints_the_token_or_the_credential():
+    """Only two lines name them: the one that builds the credential, inside
+    a substitution, and the one that masks it. No echo, printf, env or
+    printenv prints either anywhere else."""
+    allowed = {
+        """basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)""",
+        'echo "::add-mask::$basic"',
+    }
+    for where, s in all_steps():
+        for line in s.get("run", "").splitlines():
+            line = line.strip()
+            # A dump of the environment: bare `env` or `set`, printenv, export -p, declare -p.
+            assert not re.match(r"(env|set)\s*($|[|>;])|(printenv|export\s+-p|declare\s+-p)\b", line), (where, line)
+            if re.search(r"\$\{?(GH_TOKEN|basic)\b", line) and re.search(r"\b(echo|printf|cat|tee)\b", line):
+                assert line in allowed, (where, line)
+
+
+def test_the_credential_is_masked_before_git_can_use_it():
+    lines = [line.strip() for line in step("push-pins", "Commit the pins as the App")["run"].splitlines()]
+    built = lines.index("""basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)""")
+    masked = lines.index('echo "::add-mask::$basic"')
+    used = lines.index('export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $basic"')
+    first_git = min(i for i, line in enumerate(lines) if re.match(r"(\S+=\S+\s+)*git\s", line))
+    assert built < masked < used < first_git, (built, masked, used, first_git)
+    assert lines.count('echo "::add-mask::$basic"') == 1
+
+
+def test_only_sync_state_yml_is_staged_and_committed():
+    """`git add sync/state.yml`, and a commit of what is staged: never
+    `git add -A`, `git add .`, `git add -u` or `git commit -a`, which would
+    take in anything else the checkout held."""
+    scripts = "\n".join(s.get("run", "") for _, s in all_steps())
+    assert re.findall(r"\bgit\s+add\b[^\n]*", scripts) == ["git add sync/state.yml"]
+    assert re.findall(r"\bgit\s+commit\b[^\n]*", scripts) == ["git commit -q -m 'sync: refresh pinned SHAs'"]
+    assert not re.search(r"\bgit\s+(-\S+\s+)*(stage|rm|mv)\b", scripts)
+
+
 # --------------------------------------------------------------------------- #
 # The scripts, run                                                            #
 # --------------------------------------------------------------------------- #
