@@ -164,8 +164,25 @@ def test_a_switch_pull_requests_merge_commit_is_its_own_boundary(make_repo):
     assert git(repo.root, "rev-list", "--count", f"{merge}..HEAD") == "0\n"
 
 
+def malformed(**changes):
+    """dp's stand-in snapshot (at ``PIN``, filled in later) with its one
+    entry's fields changed (``None`` removes one)."""
+    doc = json.loads(snapshot_text("dp", "PIN"))
+    entry = doc["paths"]["lectures/intro.md"][0]
+    for name, value in changes.items():
+        entry.pop(name) if value is None else entry.__setitem__(name, value)
+    return json.dumps(doc)
+
+
+ENTRY = "sync/history/dp.json has an entry the theme cannot show: lectures/intro.md's entry 1 "
 SNAPSHOT_CASES = {
     "no-snapshot": (None, "sync/history/dp.json is not there (`tools/promote --switch dp` writes it)"),
+    # What the theme raises on when it renders the entry, as the generator
+    # never writes it.
+    "a text timestamp": (malformed(timestamp="1765000000"), ENTRY + "has no whole-number `timestamp`"),
+    "no timestamp": (malformed(timestamp=None), ENTRY + "has no whole-number `timestamp`"),
+    "no author": (malformed(author=None), ENTRY + "has no text `author`"),
+    "a short hash": (malformed(hash="1234567"), ENTRY + "has a `hash` that is not a full commit SHA"),
     "another pin": (snapshot_text("dp", "0" * 40), f"sync/history/dp.json is at {'0' * 40}, not the mark's pin"),
     "another repository": (snapshot_text("other", "PIN"),
                            "sync/history/dp.json is of https://github.com/test/other, not https://github.com/test/dp"),
@@ -261,6 +278,25 @@ def test_options_that_would_land_outside_sphinx_config_stop_staging(make_repo):
     assert not (repo.root / "_build" / "stage-site.json").exists() and not repo.pool("_config.yml").exists()
 
 
+def test_a_copy_that_changes_anything_but_the_options_stops_staging(make_repo):
+    # The block's last option keeps its trailing blank line (`|+`): the
+    # options placed after its text would cut that line off its value, so
+    # the copy, read back, differs beside the three options.
+    repo = dp_site_repo(make_repo)
+    text = config("dp", mapping={"intro": ["https://intro.quantecon.org/", None]})
+    assert text.count("      path_to_docs: lectures\n") == 1
+    text = text.replace("      path_to_docs: lectures\n", "      path_to_docs: lectures\n      keywords: |+\n        Python\n\n")
+    assert yaml.safe_load(text)["sphinx"]["config"]["html_theme_options"]["keywords"] == "Python\n\n"
+    write(repo.root / "sites/dp/_config.yml", text)
+
+    res = repo.stage_site("dp")
+
+    assert res.returncode == 2, res.stdout + res.stderr
+    assert ("sites/dp/_config.yml: staging could not add the page-history options to sphinx.config.html_theme_options "
+            "alone") in res.stderr
+    assert not (repo.root / "_build" / "stage-site.json").exists() and not repo.pool("_config.yml").exists()
+
+
 @pytest.mark.parametrize("key", sorted(p.name for p in (REAL / "sites").iterdir() if (p / "_config.yml").is_file()))
 def test_every_real_sites_config_takes_the_options(key):
     # Each site cuts over in turn: its own _config.yml, comments, repeated
@@ -307,7 +343,9 @@ paths = {{}}
 for path in git("ls-tree", "-r", "--name-only", full).splitlines():
     if fnmatch.fnmatchcase(path, opts["--paths"]):
         log = git("log", "--format=%H%x1f%an%x1f%ct%x1f%s", "--follow", full, "--", path)
-        paths[path] = [dict(zip(("hash", "author", "timestamp", "subject"), line.split("\x1f"))) for line in log.splitlines()]
+        entries = [dict(zip(("hash", "author", "timestamp", "subject"), line.split("\x1f"))) for line in log.splitlines()]
+        paths[path] = [{{**e, "timestamp": e["timestamp"] if os.environ.get("FAKE_GENERATOR_TEXT_TIMES")
+                        else int(e["timestamp"])}} for e in entries]
 data = {{"version": 1, "repository_url": opts["--repository-url"], "pin": os.environ.get("FAKE_GENERATOR_PIN") or full,
         "max_entries": 50, "paths": paths}}
 open(opts["--out"], "w").write(json.dumps(data, indent=1) + "\n")
@@ -384,7 +422,7 @@ def test_the_switch_writes_the_snapshot_from_a_full_clone_at_the_pin(make_repo, 
     assert len(log.read_text().splitlines()) == 1
 
 
-@pytest.mark.parametrize("left", ["another pin", "another repository"])
+@pytest.mark.parametrize("left", ["another pin", "another repository", "a text timestamp"])
 def test_a_snapshot_that_is_not_the_marks_is_written_afresh(make_repo, upstreams, switch_env, left):
     # A snapshot left from an earlier run (the regeneration recipe's
     # checkout, at an older pin), or one of another repository, is not kept:
@@ -393,10 +431,14 @@ def test_a_snapshot_that_is_not_the_marks_is_written_afresh(make_repo, upstreams
     repo = consumer_repo(make_repo)
     pin = dp_upstream(repo, upstreams)
     first = git(upstreams.work / "dp", "rev-list", "--max-parents=0", "HEAD").strip()
-    stale = snapshot_text("dp", first) if left == "another pin" else snapshot_text("other", pin)
+    stale, why = {
+        "another pin": (snapshot_text("dp", first), f"is at {first}, not the mark's pin {pin}"),
+        "another repository": (snapshot_text("other", pin),
+                               "is of https://github.com/test/other, not https://github.com/test/dp"),
+        "a text timestamp": (malformed(timestamp="1").replace("PIN", pin), "has an entry the theme cannot show: "
+                             "lectures/intro.md's entry 1 has no whole-number `timestamp`"),
+    }[left]
     write(repo.root / "sync/history/dp.json", stale)
-    why = (f"is at {first}, not the mark's pin {pin}" if left == "another pin"
-           else "is of https://github.com/test/other, not https://github.com/test/dp")
 
     res = repo.promote("--switch", "dp", history=True, env=env)
 
@@ -455,7 +497,7 @@ def test_a_dry_run_and_no_history_write_no_snapshot(make_repo, upstreams, switch
     assert repo.promote("--toc", "jax", "--no-history").returncode == 2
 
 
-@pytest.mark.parametrize("failure", ["generator", "no repository", "another pin"])
+@pytest.mark.parametrize("failure", ["generator", "no repository", "another pin", "a text timestamp"])
 def test_a_snapshot_that_cannot_be_read_stops_the_switch_before_it_writes(make_repo, upstreams, switch_env, failure):
     env, _ = switch_env
     repo = consumer_repo(make_repo)
@@ -466,9 +508,12 @@ def test_a_snapshot_that_cannot_be_read_stops_the_switch_before_it_writes(make_r
     elif failure == "no repository":
         shutil.rmtree(upstreams.root / "test" / "dp.git")
         said = "cloning test/dp"
-    else:
+    elif failure == "another pin":
         env = {**env, "FAKE_GENERATOR_PIN": "0" * 40}
         said = f"is at {'0' * 40}, not the mark's pin"
+    else:
+        env = {**env, "FAKE_GENERATOR_TEXT_TIMES": "1"}
+        said = "has an entry the theme cannot show: lectures/lake.md's entry 1 has no whole-number `timestamp`"
     before = sync_files(repo)
 
     res = repo.promote("--switch", "dp", history=True, env=env)
@@ -530,8 +575,11 @@ def test_every_build_that_stages_a_site_checks_out_full_history():
     # strict build. Only site-build.yml's build job stages a site, and the
     # publish and the shadow build through it, so its checkout is the one.
     workflows = REAL / ".github" / "workflows"
-    staging = sorted(p.name for p in workflows.glob("*.yml") if "tools/stage-site" in "\n".join(
-        line for line in p.read_text(encoding="utf-8").splitlines() if not line.lstrip().startswith("#")))
+    def runs(path):
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}
+        return "\n".join(str(s.get("run", "")) for j in jobs.values() for s in j.get("steps") or [])
+
+    staging = sorted(p.name for p in workflows.glob("*.yml") if "tools/stage-site" in runs(p))
     assert staging == ["site-build.yml"]
     build = yaml.safe_load((workflows / "site-build.yml").read_text(encoding="utf-8"))["jobs"]["build"]
     steps = build["steps"]
@@ -565,3 +613,33 @@ def test_pool_check_fails_a_cut_over_series_without_its_marks_snapshot(make_repo
     assert len(lines) == 1 and lines[0].startswith(f"[history-snapshot] {why.split(' (')[0]}"), res.stdout
     assert lines[0].endswith(": dp is cut over, and its site's pages list its own commits from this file; "
                              "`tools/promote --switch dp` writes it")
+
+
+def test_pool_check_reads_the_marks_own_pin_not_an_accepted_one(make_repo):
+    # The boundary's series side is the mark's pin, which never moves; a pin
+    # a re-run accepted later is not the snapshot's.
+    repo = dp_site_repo(make_repo, mark=False, snapshot=False)
+    pin, later = repo.pin("dp"), "f" * 40
+    repo.write_manifest(consumers=("dp",), marks={"dp": {"date": "2026-12-07", "pin": pin,
+                                                         "accepted": {"pin": later, "date": "2026-12-08"}}})
+    assert json.loads((repo.root / "sync/history/dp.json").read_text())["pin"] == pin
+
+    res = repo.pool_check()
+
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_a_repository_url_with_a_trailing_slash_is_the_same_repository(make_repo):
+    repo = dp_site_repo(make_repo, mark=False)
+    init(repo.root)
+    commit_all(repo.root)
+    mark_dp(repo, history=False)
+    write(repo.root / "sync/history/dp.json",
+          snapshot_text("dp", repo.pin("dp")).replace('"https://github.com/test/dp"', '"https://github.com/test/dp/"'))
+    assert '"https://github.com/test/dp/"' in (repo.root / "sync/history/dp.json").read_text()
+    commit_all(repo.root, "dp cuts over")
+
+    assert repo.pool_check().returncode == 0
+    res = repo.stage_site("dp")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert theme_options(repo.pool("_config.yml"))["history_snapshot"] == "../sync/history/dp.json"

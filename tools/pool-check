@@ -124,10 +124,15 @@ read it and only warn when it is wrong:
 * ``history-snapshot`` — each series marked ``cutover:`` in
   ``sync/manifest.yml`` has ``sync/history/<key>.json``
   (``tools/promote --switch`` writes it; QuantEcon/project-monorepo#84), a
-  page-history snapshot (JSON, ``version: 1``, with a page in it) whose
-  ``pin`` is the mark's pin and whose ``repository_url`` is the manifest's
-  repository (``https://github.com/<repo>``). One at another pin would drop
-  the commits between the two from both of a page's histories, unseen.
+  page-history snapshot (JSON, ``version: 1``, with a page in it, each entry
+  of the shape the theme's generator writes and its renderer reads: a full
+  SHA ``hash``, ``author`` and ``subject`` text, a whole-number
+  ``timestamp``) whose ``pin`` is the mark's pin and whose
+  ``repository_url`` is the manifest's repository
+  (``https://github.com/<repo>``). One at another pin would drop the commits
+  between the two from both of a page's histories, unseen, and an entry of
+  another shape stops the site's build. The check is tools/stage-site's,
+  which the build and the switch use too.
 
 The environment the sites are to build in, ``_base/update/environment.yml``,
 is checked against the lectures, so a package a lecture installs is never
@@ -548,7 +553,8 @@ def check_old_paths(ledger_path: Path, series_keys, marks):
 
 def check_history_snapshots(promote, marks):
     """``history-snapshot``: each cut-over series' snapshot not at its mark's
-    pin, of its repository (promote's ``snapshot_problem``), as ``(tag,
+    pin, of its repository, or with an entry the theme cannot show
+    (tools/stage-site's ``snapshot_problem``, through promote), as ``(tag,
     message)``."""
     series = promote.manifest_series()
     problems = []

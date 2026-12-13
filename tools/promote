@@ -1991,36 +1991,35 @@ def history_path(series) -> Path:
     return HISTORY_DIR / f"{series}.json"
 
 
+_STAGE_SITE = []
+
+
+def stage_site_tool():
+    """tools/stage-site, imported once. The build reads the snapshot, so its
+    tool holds the one check of it (``snapshot_problem``), which the switch
+    and tools/pool-check use too, so the three never differ."""
+    if not _STAGE_SITE:
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+
+        loader = SourceFileLoader("qe_stage_site", str(SCRIPT_PATH.parent / "stage-site"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        _STAGE_SITE.append(module)
+    return _STAGE_SITE[0]
+
+
 def snapshot_data_problem(data, pin, repo):
-    """Why ``data`` (a snapshot file's bytes) is not the page-history snapshot
-    of ``https://github.com/<repo>`` up to ``pin``, with a page in it, or
-    None. A snapshot at another pin would drop the commits between the two
-    from both histories, and one of another repository would list its."""
-    try:
-        doc = json.loads(data)
-    except ValueError:
-        return "cannot be read as JSON"
-    if not (isinstance(doc, dict) and doc.get("version") == 1 and isinstance(doc.get("paths"), dict)
-            and doc["paths"]):
-        return "is not a page-history snapshot (version 1, with a page in it)"
-    if doc.get("pin") != pin:
-        return f"is at {doc.get('pin')}, not the mark's pin {pin}"
-    url = f"https://github.com/{repo}"
-    if str(doc.get("repository_url") or "").rstrip("/") != url:
-        return f"is of {doc.get('repository_url')}, not {url}"
-    return None
+    """Why ``data`` is not the series' page-history snapshot at ``pin``, or
+    None: tools/stage-site's ``snapshot_data_problem``."""
+    return stage_site_tool().snapshot_data_problem(data, pin, repo)
 
 
 def snapshot_problem(path: Path, pin, repo):
-    """``snapshot_data_problem`` for the file at ``path``, or why it cannot
-    be read; None when it is the series' snapshot at ``pin``."""
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        return "is not there"
-    except OSError as exc:
-        return f"cannot be read ({exc})"
-    return snapshot_data_problem(data, pin, repo)
+    """Why the file at ``path`` is not the series' page-history snapshot at
+    ``pin``, or None: tools/stage-site's ``snapshot_problem``."""
+    return stage_site_tool().snapshot_problem(path, pin, repo)
 
 
 def theme_requirement() -> str:

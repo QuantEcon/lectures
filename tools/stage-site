@@ -129,7 +129,8 @@ pin, each change once:
 * ``history_snapshot``: ``../sync/history/<key>.json``, the series' own
   history up to the mark's pin, which ``tools/promote --switch`` writes
   (read here, it must be the mark's: its ``pin`` the mark's pin, its
-  ``repository_url`` the manifest's repository); the theme reads the path
+  ``repository_url`` the manifest's repository, and every entry of the
+  shape the theme renders, ``snapshot_problem``); the theme reads the path
   against ``lectures/``, where the staged ``_config.yml`` sits;
 * ``history_path_map``: each of the site's own pages, ``<name>.md``, to
   ``sites/<key>/<name>.md``, where git has its history (a staged copy has
@@ -183,6 +184,7 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -622,25 +624,74 @@ def cutover_mark(key: str):
     return (mark, entry.get("repo")) if isinstance(mark, dict) and isinstance(mark.get("pin"), str) else None
 
 
-def snapshot_problem(path: Path, pin: str, repo):
-    """Why ``path`` is not the series' page-history snapshot at its mark's
-    ``pin``, of ``https://github.com/<repo>``, as the theme reads it, or None
-    (tools/promote and tools/pool-check check it the same way)."""
+# A snapshot entry's fields and their types, as quantecon-book-theme's
+# generator writes them and its renderer reads them (page_history.py: the
+# hash's first seven characters, the author, the time as seconds since the
+# epoch, the subject).
+SNAPSHOT_ENTRY_FIELDS = (("hash", str), ("author", str), ("timestamp", int), ("subject", str))
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def snapshot_entry_problem(entry):
+    """Why a snapshot entry is not one the theme can show, or None."""
+    if not isinstance(entry, dict):
+        return "is not a mapping"
+    for name, kind in SNAPSHOT_ENTRY_FIELDS:
+        value = entry.get(name)
+        if not isinstance(value, kind) or isinstance(value, bool):
+            return f"has no {'whole-number' if kind is int else 'text'} `{name}`"
+    if not FULL_SHA.fullmatch(entry["hash"]):
+        return "has a `hash` that is not a full commit SHA"
     try:
-        doc = json.loads(path.read_bytes())
-    except FileNotFoundError:
-        return "is not there"
-    except (OSError, ValueError):
+        datetime.fromtimestamp(entry["timestamp"], tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return "has a `timestamp` that is no time"
+    return None
+
+
+def snapshot_data_problem(data, pin: str, repo):
+    """Why ``data`` (a snapshot file's bytes) is not the page-history snapshot
+    of ``https://github.com/<repo>`` up to ``pin`` that the theme can show, or
+    None. A snapshot at another pin would drop the commits between the two
+    from both of a page's histories, one of another repository would list its
+    commits, and an entry of another shape stops the build when the theme
+    renders it. The one implementation: tools/promote (its switch, and
+    tools/pool-check through it) loads it from here, the build's own tool."""
+    try:
+        doc = json.loads(data)
+    except ValueError:
         return "cannot be read as JSON"
     if not (isinstance(doc, dict) and doc.get("version") == 1 and isinstance(doc.get("paths"), dict)
             and doc["paths"]):
         return "is not a page-history snapshot (version 1, with a page in it)"
+    kept = doc.get("max_entries")
+    if kept is not None and (not isinstance(kept, int) or isinstance(kept, bool) or kept < 1):
+        return f"has a `max_entries` that is not a whole number above 0 ({kept!r})"
+    for page, entries in doc["paths"].items():
+        if not isinstance(entries, list):
+            return f"has an entry the theme cannot show: {page}'s entries are not a list"
+        for n, entry in enumerate(entries, 1):
+            why = snapshot_entry_problem(entry)
+            if why:
+                return f"has an entry the theme cannot show: {page}'s entry {n} {why}"
     if doc.get("pin") != pin:
         return f"is at {doc.get('pin')}, not the mark's pin {pin}"
     url = f"https://github.com/{repo}"
     if str(doc.get("repository_url") or "").rstrip("/") != url:
         return f"is of {doc.get('repository_url')}, not {url}"
     return None
+
+
+def snapshot_problem(path: Path, pin: str, repo):
+    """``snapshot_data_problem`` for the file at ``path``, or why it cannot
+    be read; None when it is the series' snapshot at its mark's ``pin``."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return "is not there"
+    except OSError as exc:
+        return f"cannot be read ({exc})"
+    return snapshot_data_problem(data, pin, repo)
 
 
 def monorepo_boundary(key: str):

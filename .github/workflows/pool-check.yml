@@ -33,7 +33,8 @@ name: pool-check
 # references with promote's parser, and sync/manifest.yml and sync/ledger.yml
 # because a {doc} link's prefix is a series key that holds the lecture;
 # sync/history/ and the manifest because each cut-over series' page-history
-# snapshot must be at its mark's pin (the history-snapshot rule).
+# snapshot must be at its mark's pin (the history-snapshot rule), and
+# tools/stage-site because that rule is its check of a snapshot.
 
 on:
   pull_request:
@@ -44,6 +45,7 @@ on:
       - 'tools/pool-check'
       - 'tools/assets-report'
       - 'tools/promote'
+      - 'tools/stage-site'
       - 'sync/manifest.yml'
       - 'sync/ledger.yml'
       - 'sync/history/**'
