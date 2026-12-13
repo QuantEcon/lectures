@@ -105,15 +105,17 @@ Usage
 * ``--diff FILE`` reads the diff from FILE (``-``: standard input) instead of
   GitHub; the bases then come only from ``--base-dir`` and this repository.
 * ``--out DIR`` is where the rewritten patch (``port.patch``), the files that
-  did not apply (``failed.patch``) and the report (``report.json``) are
-  written; by default a new temporary folder, which the report names.
+  did not apply (``failed.patch``: each rewritten where that is safe, else as
+  the pull request gives it) and the report (``report.json``) are written;
+  by default a new temporary folder, which the report names.
 
 Exit status: 0 when every file with a place in the pool applied cleanly
 (files with none are reported, and change nothing); 1 when a file applied
 with conflicts, did not apply, is binary (a diff carries no binary content:
 the report gives the command that fetches it) or is ``by hand``; 2 on an
 error (a usage error, a dirty tree, a branch that exists, a failed ``gh``
-call). Nothing is committed unless the exit is 0, and the branch is made
+call, other than a 404 for a base the merge base does not hold). Nothing is
+committed unless the exit is 0 and something is staged, and the branch is made
 only once every GitHub read has succeeded, so an error leaves none. If the
 author's no-reply address cannot be read, the commit is made without its
 trailer and the report says so. A pull request based on a branch other
@@ -189,6 +191,10 @@ class PortError(Exception):
     """The port cannot be made: the run stops (exit 2)."""
 
 
+class GitHubNotFound(PortError):
+    """GitHub answered 404: what was asked for is not there."""
+
+
 # --------------------------------------------------------------------------- #
 # The diff                                                                    #
 # --------------------------------------------------------------------------- #
@@ -227,6 +233,7 @@ class FilePatch:
         self.hunks = []
         self.binary = False
         self.problem = ""
+        self.raw = ""  # the section as the diff gives it
 
     @property
     def path(self) -> str:
@@ -275,6 +282,7 @@ def parse_diff(text: str):
 
 def parse_section(lines):
     fp = FilePatch(header=[], old=None, new=None)
+    fp.raw = "".join(lines)
     i = 0
     try:
         same = git_line_paths(lines[0])
@@ -601,27 +609,66 @@ def new_rewrites(refs, recorded, pool: Pool, new_files):
             raise PortError(f"conflicting rewrites for {literal!r}: {pairs[literal]!r} and {dest!r}")
         pairs[literal] = dest
     ordered = sorted(pairs.items(), key=lambda kv: (-len(kv[0]), kv[0]))
-    for i, (_, to_i) in enumerate(ordered):
-        for frm_j, _ in ordered[i + 1:]:
+    combined = merged(recorded, ordered)
+    for i, (_, to_i) in enumerate(combined):
+        for frm_j, _ in combined[i + 1:]:
             if frm_j in to_i:
                 raise PortError(f"rewrite ordering hazard: {frm_j!r} occurs inside {to_i!r}")
-    for frm, _ in ordered:
-        for _, to in recorded:
-            if frm in to:
-                raise PortError(f"rewrite ordering hazard: {frm!r} occurs inside the recorded rewrite's {to!r}")
     return ordered, unresolved
 
 
+def order_key(pair):
+    return (-len(pair[0]), pair[0])
+
+
+def merged(recorded, new):
+    """The rewrites an added line takes: the recorded ones in their order,
+    each new one placed as promote's ``build_rewrites`` orders them, longest
+    ``from`` first, so a published URL is replaced whole before the path
+    inside it."""
+    out = list(recorded)
+    for pair in new:
+        at = next((k for k, r in enumerate(out) if order_key(r) > order_key(pair)), len(out))
+        out.insert(at, pair)
+    return out
+
+
+def taking_effect(text: str, recorded, new):
+    """The new rewrites that change ``text`` when their turn comes."""
+    used = []
+    for frm, to in merged(recorded, new):
+        if (frm, to) in new and frm in text:
+            used.append((frm, to))
+        text = text.replace(frm, to)
+    return used
+
+
+def url_overlap(added_lines, combined):
+    """A published asset URL (promote's ``url`` kind) in an added line that
+    holds a rewrite's ``from`` without being one itself, with that ``from``:
+    rewriting inside it would break the URL. None when there is none."""
+    froms = [f for f, _ in combined]
+    for line in added_lines:
+        for m in PROMOTE.QE_URL_RE.finditer(line):
+            url = m.group(0)
+            if url in froms:
+                continue
+            inner = [f for f in froms if f in url]
+            if inner:
+                return url, inner[0]
+    return None
+
+
 def rewrite_hunks(hunks, recorded, new):
-    """The hunks with the recorded rewrites on every line and the new ones on
-    the added lines only: the pool's text never had them."""
+    """The hunks with the recorded rewrites on every line, and on the added
+    lines the new ones too, merged into them in promote's order: the pool's
+    text never had the new ones."""
+    combined = merged(recorded, new)
     out = []
     for h in hunks:
         lines = []
         for op, text in h.lines:
-            text = replay(text, recorded)
-            if op == "+":
-                text = replay(text, new)
+            text = replay(text, combined if op == "+" else recorded)
             lines.append([op, text])
         out.append(Hunk(header=h.header, old_start=h.old_start, old_len=h.old_len, new_len=h.new_len, lines=lines))
     return out
@@ -647,7 +694,9 @@ def gh(*args, raw=False):
     except FileNotFoundError:
         raise PortError("the GitHub CLI (gh) is not installed: give the diff with --diff instead") from None
     if r.returncode != 0:
-        raise PortError(f"gh {' '.join(args)} failed: {decode(r.stderr).strip()}")
+        err = decode(r.stderr).strip()
+        kind = GitHubNotFound if "(HTTP 404)" in err else PortError
+        raise kind(f"gh {' '.join(args)} failed: {err}")
     return r.stdout if raw else decode(r.stdout)
 
 
@@ -678,11 +727,14 @@ class PullRequest:
         return self._merge_base
 
     def file_at(self, path: str, ref: str):
+        """The file's bytes at ``ref``, or None when it is not there (404).
+        Any other failure (authentication, a 5xx) stops the run: a base taken
+        for absent would apply the file without its three-way merge."""
         from urllib.parse import quote
         try:
             return gh("api", "-H", "Accept: application/vnd.github.raw",
                       f"repos/{self.repo}/contents/{quote(path)}?ref={ref}", raw=True)
-        except PortError:
+        except GitHubNotFound:
             return None
 
     def co_author(self):
@@ -791,7 +843,7 @@ def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
     added = {}
     for it in items:
         p = it.patch
-        if p.old is None and p.new and p.new.startswith("lectures/"):
+        if p.new and p.new.startswith("lectures/") and p.new != p.old:
             place = pool.place(p.new)
             if place.kind == "none" and place.note == ORPHAN_NOTE:
                 added[p.new[len("lectures/"):]] = set()
@@ -842,11 +894,19 @@ def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
         it.old = pool.place(p.old, new_files) if p.old else None
         it.new = pool.place(p.new, new_files) if p.new else None
         unplaced = [pl for pl in (it.old, it.new) if pl is not None and pl.kind == "none"]
+        placed = [pl for pl in (it.old, it.new) if pl is not None and pl.kind != "none"]
+        if unplaced and placed:
+            it.status, it.detail = "by hand", (
+                f"a rename with one side in the pool ({placed[0].path}) and the other not "
+                f"({unplaced[0].note}): port it by hand")
+            continue
         if unplaced:
             it.status = "by hand" if any(pl.hand for pl in unplaced) else "not ported"
             it.detail = unplaced[0].note
             continue
-        if it.old is not None and it.new is not None and it.old.kind != it.new.kind:
+        same = {"new-file": "file"}
+        if (it.old is not None and it.new is not None
+                and same.get(it.old.kind, it.old.kind) != same.get(it.new.kind, it.new.kind)):
             it.status, it.detail = "by hand", (
                 f"a rename from a {it.old.kind} to a {it.new.kind}: port it by hand")
             continue
@@ -909,9 +969,16 @@ def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
             except PortError as exc:
                 it.status, it.detail = "by hand", f"{exc}: port it by hand"
                 continue
-            added_text = "".join(t for h in p.hunks for op, t in h.lines if op == "+")
+            added_lines = [t for h in p.hunks for op, t in h.lines if op == "+"]
+            added_text = "".join(added_lines)
             kept_text = "".join(t for h in p.hunks for op, t in h.lines if op == " ")
-            it.new_pairs = [(f, t) for f, t in it.new_pairs if f in replay(added_text, recorded)]
+            it.new_pairs = taking_effect(added_text, recorded, it.new_pairs)
+            overlap = url_overlap(added_lines, merged(recorded, it.new_pairs))
+            if overlap:
+                it.status, it.detail = "by hand", (
+                    f"the added URL {overlap[0]} holds the rewrite of {overlap[1]!r} but is not rewritten "
+                    "whole, so rewriting would break it: port it by hand")
+                continue
             for f, _ in it.new_pairs:
                 if f in replay(kept_text, recorded):
                     warnings.append(
@@ -1070,9 +1137,11 @@ def run(args) -> int:
     out = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix=f"port-{args.series}-{args.pr}-"))
     out.mkdir(parents=True, exist_ok=True)
     (out / "port.patch").write_bytes(encode("".join(it.text for it in items if it.text)))
-    failed = [it for it in items if it.status in ("failed", "binary", "by hand") and it.text]
+    # Each file that did not apply, rewritten where the rewrite is safe, else
+    # as the pull request gives it.
+    failed = [it for it in items if it.status in ("failed", "binary", "by hand")]
     if failed:
-        (out / "failed.patch").write_bytes(encode("".join(it.text for it in failed)))
+        (out / "failed.patch").write_bytes(encode("".join(it.text or it.patch.raw for it in failed)))
     report = {
         "series": args.series,
         "repo": pool.repo,
@@ -1092,6 +1161,7 @@ def run(args) -> int:
                 "base": it.base,
                 "recorded_rewrites": it.recorded,
                 "new_rewrites": [{"from": f, "to": t} for f, t in it.new_pairs],
+                "failed_patch": ("rewritten" if it.text else "original") if it in failed else None,
             }
             for it in items
         ],
@@ -1110,6 +1180,9 @@ def run(args) -> int:
             warnings.append("not committed: a file needs a hand (above)")
         elif not applied:
             warnings.append("not committed: nothing in the pull request has a place in the pool")
+        elif git("diff", "--cached", "--quiet", check=False).returncode == 0:
+            warnings.append("not committed: nothing is staged, so the pool already has these changes (or they "
+                            "rewrite to its text as it is)")
         else:
             co = args.co_author
             if co is None and pr is not None:

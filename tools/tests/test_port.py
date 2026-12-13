@@ -671,3 +671,134 @@ def test_a_change_to_another_series_file_at_its_pool_path_blocks_the_commit(make
     assert status(repo) == "applied"
     assert repo.pool("_static/_shared/d/other.txt").read_text(encoding="utf-8") == "intro's\n"
     assert git(repo.root, "log", "--format=%s", "-1").strip() == "intro's file"
+
+
+# --------------------------------------------------------------------------- #
+# Copilot's review of QuantEcon/lectures#180                                  #
+# --------------------------------------------------------------------------- #
+def test_only_a_404_is_a_base_that_is_not_there(tmp_path, monkeypatch):
+    # gh's own failure, read from a stand-in for the gh command.
+    stub = tmp_path / "bin" / "gh"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\necho \"gh: $GH_ANSWER\" >&2\nexit 1\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GH_ANSWER", "Not Found (HTTP 404)")
+    with pytest.raises(PORT.GitHubNotFound):
+        PORT.gh("api", "repos/o/r/contents/x")
+    monkeypatch.setenv("GH_ANSWER", "Server Error (HTTP 502)")
+    with pytest.raises(PORT.PortError) as caught:
+        PORT.gh("api", "repos/o/r/contents/x")
+    assert not isinstance(caught.value, PORT.GitHubNotFound)
+
+
+def test_a_base_github_cannot_serve_stops_the_port_before_any_branch(make_repo, tmp_path, monkeypatch):
+    repo = ported_repo(make_repo)
+    diff = pull_request(tmp_path, ("Some prose 5.", "Some prose five.")).read_text(encoding="utf-8")
+    module = scratch_port(repo)
+    fake_gh(monkeypatch, module, [], diff=diff, base=module.PortError("gh api contents failed: HTTP 502"))
+
+    assert module.main([KEY, "7", "--out", str(tmp_path / "out")]) == 2
+    assert git(repo.root, "branch", "--format=%(refname:short)").split() == ["main"]
+
+
+def test_a_base_the_merge_base_does_not_hold_is_applied_without_one(make_repo, tmp_path, monkeypatch):
+    repo = ported_repo(make_repo)
+    diff = pull_request(tmp_path, ("Some prose 5.", "Some prose five.")).read_text(encoding="utf-8")
+    module = scratch_port(repo)
+    fake_gh(monkeypatch, module, [], diff=diff, base=module.GitHubNotFound("gh: Not Found (HTTP 404)"))
+
+    assert module.main([KEY, "7", "--out", str(tmp_path / "out")]) == 0
+    assert "Some prose five." in repo.pool("a.md").read_text(encoding="utf-8")
+
+
+def renamed_figure(tmp_path, lecture_after):
+    """A pull request renaming a's figure to new.png, with a.md as given."""
+    fig = b"\x89PNG fig"
+    diff, _ = series_diff(
+        tmp_path,
+        {"lectures/a.md": LECTURE, "lectures/_static/lecture_specific/a/fig.png": fig},
+        {"lectures/a.md": lecture_after, "lectures/_static/lecture_specific/a/fig.png": None,
+         "lectures/_static/lecture_specific/a/new.png": fig},
+    )
+    assert "rename from lectures/_static/lecture_specific/a/fig.png" in diff
+    path = tmp_path / "pr.diff"
+    path.write_text(diff, encoding="utf-8")
+    return path
+
+
+def test_a_renamed_file_a_lecture_names_is_placed_and_ported_with_it(make_repo, tmp_path):
+    repo = ported_repo(make_repo)
+    diff = renamed_figure(tmp_path, LECTURE.replace(FIG, "/_static/lecture_specific/a/new.png"))
+
+    res = port(repo, diff, "--commit", "--co-author", "A Person <1+a@users.noreply.github.com>")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert repo.pool("_static/a/new.png").is_file() and not repo.pool("_static/a/fig.png").exists()
+    assert "```{figure} _static/a/new.png\n" in repo.pool("a.md").read_text(encoding="utf-8")
+    assert git(repo.root, "show", "--name-status", "--format=", "HEAD").split() == [
+        "R100", "lectures/_static/a/fig.png", "lectures/_static/a/new.png", "M", "lectures/a.md"]
+
+
+def test_a_rename_with_only_one_side_in_the_pool_needs_a_hand(make_repo, tmp_path):
+    # No lecture names new.png, so the rename's new side has no place: the
+    # rename is held, and the clean a.md beside it is not committed alone.
+    repo = ported_repo(make_repo)
+    diff = renamed_figure(tmp_path, LECTURE.replace("Some prose 5.", "Some prose five."))
+
+    res = port(repo, diff, "--commit", "--co-author", "A Person <1+a@users.noreply.github.com>")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert status(repo, "lectures/_static/lecture_specific/a/fig.png -> lectures/_static/lecture_specific/a/new.png") \
+        == "by hand"
+    assert git(repo.root, "log", "--format=%s", "-1").strip() == "the pool"
+
+
+def url_plan(tmp_path, url):
+    pool = scratch_pool(tmp_path / "pool", {"lectures/a.md": {"canonical": KEY, "rewrites": [
+        {"from": FIG, "to": "_static/a/fig.png"}]}})
+    diff, base = series_diff(tmp_path, {"lectures/a.md": LECTURE},
+                             {"lectures/a.md": LECTURE.replace("The end.\n", f"![x]({url})\n\nThe end.\n")})
+    (item,) = PORT.plan(PORT.parse_diff(diff), pool, PORT.Bases(base_dir=base, root=pool.root), [])
+    return item
+
+
+def test_a_published_url_is_rewritten_whole_before_the_path_inside_it(tmp_path):
+    item = url_plan(tmp_path, "https://python-programming.quantecon.org/_static/lecture_specific/a/fig.png")
+    assert item.status == ""
+    assert "+![x](_static/a/fig.png)\n" in item.text
+    assert "quantecon.org_static" not in item.text
+
+
+def test_a_published_url_that_cannot_be_rewritten_whole_needs_a_hand(tmp_path):
+    # Its target (with a query) is no file, so the URL stays; the recorded
+    # rewrite would cut into it.
+    item = url_plan(tmp_path, "https://python-programming.quantecon.org/_static/lecture_specific/a/fig.png?v=2")
+    assert item.status == "by hand" and "is not rewritten whole" in item.detail
+
+
+def test_failed_patch_keeps_each_section_that_needs_a_hand(make_repo, tmp_path):
+    repo = ported_repo(make_repo)
+    diff = pull_request(tmp_path, ("Some prose 5.", "Some prose five."))
+    diff.write_text(diff.read_text(encoding="utf-8") + BROKEN, encoding="utf-8")
+
+    res = port(repo, diff)
+
+    assert res.returncode == 1
+    assert (repo.root.parent / "out" / "failed.patch").read_text(encoding="utf-8") == BROKEN
+    files = {f["series_path"]: f for f in report(repo)["files"]}
+    assert files["lectures/b.md"]["failed_patch"] == "original"
+
+
+def test_a_port_that_stages_nothing_is_not_committed(make_repo, tmp_path):
+    # The pool already has the pull request's change: the merge is clean and
+    # stages nothing, so there is no commit to make, and that is no error.
+    repo = ported_repo(make_repo, extra_pool_edit=("Some prose 5.", "Some prose five."))
+    diff = pull_request(tmp_path, ("Some prose 5.", "Some prose five."))
+
+    res = port(repo, diff, "--commit", "--co-author", "A Person <1+a@users.noreply.github.com>")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert git(repo.root, "log", "--format=%s", "-1").strip() == "a pool edit"
+    assert report(repo)["commit"] is None
+    assert any("nothing is staged" in w for w in report(repo)["warnings"])
