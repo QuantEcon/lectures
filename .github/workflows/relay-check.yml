@@ -24,9 +24,12 @@ name: relay-check
 #          mark's own pin that touch lectures/, other than the relay's
 #          deliveries (the cutover checklist's E1). Each such commit is
 #          listed in the series' `cutover-watch` issue, and fails the job
-#          until it is ticked there as ported to the pool. A delivery is
-#          told from a stray commit by its trailer, its committer (the App)
-#          and the merger of its pull request (the App), read from GitHub.
+#          until it is ticked there as ported to the pool; a series stays
+#          watched past its window while its issue lists a commit not
+#          ticked. A delivery is the merge commit of a pull request the
+#          App merged, as GitHub records it, with the relay's trailer; its
+#          committer (the App) is only a consistency check, since GitHub
+#          reads it from an unsigned email.
 #
 # WHEN: after each drift-check that follows the nightly sync, so the pins
 # are fresh; and by hand. drift-check also runs on pull requests, and those

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -313,7 +314,7 @@ def delivered_api(repo, sha, merger=APP, committer=APP, number=7):
         f"repos/test/{repo}/commits/{sha}": {"committer": {"login": committer}},
         f"repos/test/{repo}/commits/{sha}/pulls": [
             {"number": number, "merged_at": "2027-01-05T00:00:00Z", "base": {"ref": "main", "repo": {"full_name": f"test/{repo}"}}}],
-        f"repos/test/{repo}/pulls/{number}": {"merged_by": {"login": merger}},
+        f"repos/test/{repo}/pulls/{number}": {"merged_by": {"login": merger}, "merge_commit_sha": sha},
     }
 
 
@@ -360,8 +361,7 @@ def test_every_commit_in_lectures_that_is_not_a_delivery_is_flagged(watched, tmp
     assert list(why) == [faked, typed, stray]
     assert why[stray] == "no `Relayed-from: QuantEcon/lectures@…` trailer"
     assert why[typed].startswith("it carries the trailer, but git records t (t@example.org) as its committer")
-    assert why[faked] == ("it carries the trailer, but its pull request was merged by a person, not the App: "
-                          "#8 by someone")
+    assert why[faked] == "it carries the trailer, but pull request 8 was merged by someone, not the App"
     assert {c["sha"]: c["files"] for c in r["flagged"]}[typed] == ["lectures/b.md"]
 
 
@@ -369,6 +369,8 @@ def test_every_commit_in_lectures_that_is_not_a_delivery_is_flagged(watched, tmp
     ({"committer": {"login": "someone"}}, "it carries the trailer, but GitHub names someone as its committer"),
     ("missing", "it carries the trailer, but GitHub has no such commit in test/programming"),
     ("no pull", "it carries the trailer, but came by no merged pull request into main"),
+    ("unmerged", "it carries the trailer, but came by no merged pull request into main"),
+    ("other base", "it carries the trailer, but came by no merged pull request into main"),
 ])
 def test_githubs_record_decides_a_commit_that_looks_like_a_delivery(watched, tmp_path, api_change, why):
     repo, series = watched
@@ -378,6 +380,10 @@ def test_githubs_record_decides_a_commit_that_looks_like_a_delivery(watched, tmp
         del api[f"repos/test/programming/commits/{sha}"]
     elif api_change == "no pull":
         api[f"repos/test/programming/commits/{sha}/pulls"] = []
+    elif api_change == "unmerged":
+        api[f"repos/test/programming/commits/{sha}/pulls"][0]["merged_at"] = None
+    elif api_change == "other base":
+        api[f"repos/test/programming/commits/{sha}/pulls"][0]["base"]["ref"] = "jb2"
     else:
         api[f"repos/test/programming/commits/{sha}"] = api_change
     report = tmp_path / "watch.json"
@@ -470,7 +476,8 @@ def test_the_watch_issue_keeps_ticks_and_a_ticked_commit_no_longer_fails(watched
 def test_no_flagged_commit_no_issue(watched):
     repo, series = watched
     assert watch(repo, series, "--issues").returncode == 0
-    assert repo.issues() == [] and repo.gh_log() == []
+    assert repo.issues() == []
+    assert [args[:2] for args in repo.gh_log()] == [["issue", "list"]]  # read, nothing written
 
 
 def test_a_merge_commit_is_never_a_delivery(watched, tmp_path):
@@ -514,5 +521,129 @@ def test_an_issue_that_cannot_be_kept_is_an_error_and_the_summary_is_still_writt
                     "sys.exit(1)\n", encoding="utf-8")
     res = watch(repo, series, "--issues", "--summary", str(summary))
     assert res.returncode == 2
-    assert "the issues could not be kept" in res.stderr
+    assert "the watch issues could not be read" in res.stderr
     assert "| 1 | 0 | 1 | 1 to port |" in summary.read_text()
+
+
+
+# --------------------------------------------------------------------------- #
+# After the review of 7f70de0                                                  #
+# --------------------------------------------------------------------------- #
+def seed(repo, *issues):
+    """Issues already in the repository, as ``(title, body, labels, state)``."""
+    data = {"issues": [{"number": n, "title": t, "body": b, "labels": list(labels), "state": state, "comments": []}
+                       for n, (t, b, labels, state) in enumerate(issues, start=1)], "log": []}
+    repo.store.write_text(json.dumps(data), encoding="utf-8")
+
+
+def outside_code(text: str) -> str:
+    """``text`` without its code spans and link targets: what GitHub reads for
+    mentions, references and addresses."""
+    text = re.sub(r"(`+).*?\1", "", text)
+    return re.sub(r"\]\([^)]*\)", "]", text)
+
+
+def test_a_commit_that_rode_on_a_deliverys_pull_request_is_flagged(watched, tmp_path):
+    # GitHub's committer is read from an unsigned email, so it proves nothing;
+    # only the App's merge does, and only of the pull request's merge commit.
+    repo, series = watched
+    rider = series.commit({"lectures/b.md": "# B, by hand\n"}, "A rider", committer=(APP, APP_EMAIL), body=TRAILER)
+    real = series.commit({"lectures/a.md": "# A delivered\n"}, "A delivery", committer=(APP, APP_EMAIL), body=TRAILER)
+    api = delivered_api("programming", real)
+    api[f"repos/test/programming/commits/{rider}"] = {"committer": {"login": APP}}
+    api[f"repos/test/programming/commits/{rider}/pulls"] = api[f"repos/test/programming/commits/{real}/pulls"]
+    report = tmp_path / "watch.json"
+    assert watch(repo, series, "--json", str(report), api=api).returncode == 1
+    [r] = json.loads(report.read_text())["results"]
+    assert [c["sha"] for c in r["delivered"]] == [real]
+    assert [c["why"] for c in r["flagged"]] == [
+        f"it carries the trailer, but it is not the merge commit of pull request 7, which the App merged (that is "
+        f"{real[:7]}): it rode on the delivery's pull request"]
+
+
+def test_a_series_stays_watched_while_its_issue_lists_a_commit_not_ticked(watched, tmp_path):
+    repo, series = watched
+    stray = series.commit({"lectures/a.md": "# A, edited\n"}, "Fix a typo")
+    summary = tmp_path / "summary.md"
+    assert watch(repo, series, "--issues", today="2026-12-10").returncode == 1
+    # The day after dp's window: still watched, and still red, while the commit is not ticked.
+    res = watch(repo, series, "--issues", "--summary", str(summary), today="2026-12-15")
+    assert res.returncode == 1
+    text = summary.read_text()
+    assert ("Kept on past its window: dp (its watch ended on 2026-12-14, and #1 lists 1 commit not ticked as "
+            "ported).") in text
+    assert "ran through 2026-12-14 (UTC), and is kept on while this issue lists a commit" in repo.issues()[0]["body"]
+    # Ticked: no longer watched, and green.
+    body = repo.issues()[0]["body"].replace(f"- [ ] [`{stray[:7]}`]", f"- [x] [`{stray[:7]}`]")
+    repo.edit_issue(1, body=body)
+    res = watch(repo, series, "--issues", "--summary", str(summary), today="2026-12-15")
+    assert res.returncode == 0, res.stdout
+    last = summary.read_text().split("### The watch")[-1]
+    assert "dp (its watch ended on 2026-12-14)." in last and "Kept on" not in last
+
+
+def test_text_from_a_series_pings_no_one_and_links_no_issue(watched):
+    repo, series = watched
+    subject = "Ping @someone about QuantEcon/lectures#12 and #3, see https://github.com/QuantEcon/lectures/issues/1"
+    series.commit({"lectures/a b.md": "# A\n"}, subject, committer=("@evil", "evil@example.org"), body=TRAILER)
+    assert watch(repo, series, "--issues").returncode == 1
+    body = repo.issues()[0]["body"]
+    assert f"`{subject}`" in body and "`@evil`" in body
+    assert "`lectures/a b.md`" in body  # a path with a space is one path
+    seen = outside_code(body)
+    for text in ("@someone", "@evil", "#12", "#3", "://github.com/QuantEcon/lectures/issues"):
+        assert text not in seen, text
+    assert "⁠" in seen  # the committer's name in the reason, neutralised
+
+
+def test_a_marker_shaped_difference_is_escaped_and_only_the_last_line_is_read(scratch):
+    repo = scratch(ESTATE)
+    seed(repo, ("relay(programming): a hand-made issue", "<!-- relay-check: diff:programming -->\nnot a marker",
+                ["relay"], "open"))
+    detail = "<!-- relay-check: diff:intro -->"
+    res = repo.run("diff", "--issues", relay={"programming": {"rc": 1, "differences": [
+        {"class": "content", "path": "lectures/a.md", "detail": detail}]}})
+    assert res.returncode == 1
+    first, second = repo.issues()
+    assert first["state"] == "open" and first["body"].endswith("not a marker")  # not read as programming's
+    assert second["body"].rstrip().splitlines()[-1] == "<!-- relay-check: diff:programming -->"
+    assert "&lt;!-- relay-check: diff:intro -->" in second["body"] and detail not in second["body"]
+
+
+def test_a_duplicate_diff_issue_is_closed(scratch):
+    repo = scratch(ESTATE)
+    marker = "body\n\n<!-- relay-check: diff:programming -->"
+    seed(repo, ("one", marker, ["relay"], "open"), ("two", marker, ["relay"], "open"))
+    lag = {"programming": {"rc": 1, "differences": [{"class": "pool-lag", "path": "lectures/a.md", "detail": "d"}]}}
+    assert repo.run("diff", "--issues", relay=lag).returncode == 1
+    first, second = repo.issues()
+    assert first["state"] == "open" and "pool-lag" in first["body"]
+    assert second["state"] == "closed" and second["comments"] == ["Duplicate: this diff is tracked in #1."]
+
+
+def test_a_crash_exits_two(scratch):
+    repo = scratch(ESTATE)
+    (repo.root / "tools" / "promote").write_text("def broken(:\n", encoding="utf-8")
+    res = repo.run("series")
+    assert res.returncode == 2
+    assert "relay-check series: error: SyntaxError" in res.stderr
+
+
+def test_the_day_is_utcs_not_the_local_one(watched, tmp_path, scratch):
+    # In UTC+14 the local day is a day ahead of UTC's from 10:00 UTC; in UTC-12
+    # it is a day behind until 12:00 UTC. Whichever differs now, the window is
+    # set so UTC's day is inside it and the local day outside.
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    today = now.date()
+    if (now + timedelta(hours=14)).date() != today:
+        tz, start = "Etc/GMT-14", today - timedelta(days=14)  # UTC's day is the window's last
+    else:
+        tz, start = "Etc/GMT+12", today  # UTC's day is the window's first
+    series = Series(tmp_path / "s")
+    repo = Scratch(tmp_path / "utc", {"programming": [mark(series.pin, start.isoformat())]})
+    repo.env["TZ"] = tz
+    report = tmp_path / "watch.json"
+    res = repo.run("watch", "--checkout", f"programming={series.path}", "--json", str(report))
+    assert res.returncode == 0, res.stderr
+    assert [r["series"] for r in json.loads(report.read_text())["results"]] == ["programming"]
