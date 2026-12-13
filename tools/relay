@@ -118,16 +118,27 @@ Every difference is classified:
 FILE]`` makes a delivery in DIR, a checkout of the series at the commit
 the delivery is made on (its ``main``, M), which is also the base. It
 transforms the pool at COMMIT, then lints the tree (``lint``, below: a
-refusal writes nothing and exits 1), then overlays it (A5, A9): it writes
-each file of the tree whose bytes differ under ``lectures/``, deletes only
-the files that ``.relay/delivered.json``, the record the last delivery
-wrote, lists and the new tree lacks, and writes the new record, which lists
-every file of the tree. Every other file of the series is left as it is,
-and a path that leaves DIR, or is a link or reached through one, stops the
-run before anything is written. A delivery that changes nothing writes
+refusal writes nothing and exits 1), with each ``{doc}`` and ``{ref}``
+prefix checked against the delivered ``_config.yml`` and against the live
+``_config.yml`` of each edition the delivery reaches, then overlays it (A5,
+A9). The editions are the ``target-repo`` of each step in DIR's workflows
+that runs QuantEcon/action-translation in ``sync`` mode, which the merged
+delivery starts; each one's ``<docs-folder>/_config.yml`` is read from its
+default branch, read-only and anonymously, by git (one commit, and no file
+but that one). The read fails closed: an edition it cannot read, or a step
+it cannot read for certain, stops the run (exit 2) before anything is
+written, since the lint cannot pass prefixes it did not check. The overlay
+writes each file of the tree whose bytes differ under ``lectures/``,
+deletes only the files that ``.relay/delivered.json``, the record the last
+delivery wrote, lists and the new tree lacks, and writes the new record,
+which lists every file of the tree. Every other file of the series is left
+as it is, and a path that leaves DIR, or is a link or reached through one,
+stops the run before anything is written. A delivery that changes nothing writes
 nothing. ``--plan`` gets, as JSON, what it wrote and deleted, whether
 anything changed, the paths the commit holds (``paths``: those written and
-deleted, and the record when it changed), the lint's refusals, and the
+deleted, and the record when it changed), the lint's refusals, the editions
+whose prefixes it checked (``editions``: each one's repository, the workflow
+that names it, the commit read and the prefixes it maps), and the
 commit to make: its title, the monorepo commit's subject neutralised (A11:
 closing keywords removed, with a colon after them too, or ending a
 hyphenated word before a reference, and each bare ``#N`` written
@@ -977,6 +988,135 @@ def pages(tree: Tree):
             if rel.endswith(".md") and "/" not in rel}
 
 
+# --------------------------------------------------------------------------- #
+# The editions a delivery reaches, and the prefixes each one's live           #
+# configuration maps (#81: "every {doc} or {ref} prefix is a key in each       #
+# target edition's live _config.yml")                                          #
+# --------------------------------------------------------------------------- #
+TRANSLATION_ACTION = "quantecon/action-translation"
+# The action's own default (its action.yml).
+TRANSLATION_DOCS_DEFAULT = "lectures/"
+REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# The longest one read of an edition may take.
+EDITION_TIMEOUT = 120
+
+
+def mapped_prefixes(config) -> set:
+    """The prefixes a parsed ``_config.yml`` maps: the keys of its
+    ``intersphinx_mapping``, under ``sphinx: config:`` (Jupyter Book 1's
+    key passed to Sphinx, where every series sets it)."""
+    sphinx = config.get("sphinx") if isinstance(config, dict) else None
+    inner = sphinx.get("config") if isinstance(sphinx, dict) else None
+    mapping = inner.get("intersphinx_mapping") if isinstance(inner, dict) else None
+    return {str(k) for k in mapping} if isinstance(mapping, dict) else set()
+
+
+def sync_editions(series: Path) -> list:
+    """The editions a delivery to ``series`` (a checkout of the series, its
+    root) reaches: for each step of its workflows (``.github/workflows/``)
+    that runs QuantEcon/action-translation in ``sync`` mode, which the merged
+    delivery starts, ``{repo, docs_folder, workflow}``, in the order of the
+    files' names. A step whose mode, target or folder is not a plain value
+    (an expression, say), or a workflow that names the action and is not
+    YAML, stops the run: the lint cannot say which editions it would check.
+    A reusable workflow the series calls is not followed: none does today."""
+    folder = series / ".github" / "workflows"
+    link = link_below(series, ".github/workflows")
+    if link is not None:
+        raise RelayError(f"{series}: {link} is a link, or is reached through one: the editions are read from the "
+                         "series' own workflows")
+    found = []
+    if not folder.is_dir():
+        return found
+    for path in sorted(folder.iterdir(), key=lambda p: p.name):
+        if path.suffix not in (".yml", ".yaml"):
+            continue
+        if path.is_symlink():
+            raise RelayError(f"{series}: .github/workflows/{path.name} is a link: the editions are read from the "
+                             "series' own workflows")
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        if TRANSLATION_ACTION not in text.lower():
+            continue
+        where = f"{series.name}'s .github/workflows/{path.name}"
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise RelayError(f"{where} names {TRANSLATION_ACTION} and is not YAML ({exc}): the lint cannot say "
+                             "which editions a delivery reaches") from None
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        for job in (jobs.values() if isinstance(jobs, dict) else ()):
+            steps = job.get("steps") if isinstance(job, dict) else None
+            for step in (steps if isinstance(steps, list) else ()):
+                uses = step.get("uses") if isinstance(step, dict) else None
+                if not isinstance(uses, str) or uses.split("@", 1)[0].strip().lower() != TRANSLATION_ACTION:
+                    continue
+                inputs = step.get("with") if isinstance(step.get("with"), dict) else {}
+
+                def plain(name, default=None):
+                    value = inputs.get(name, default)
+                    if not isinstance(value, str) or not value.strip() or "${{" in value:
+                        raise RelayError(f"{where}: a {TRANSLATION_ACTION} step's `{name}` is {value!r}, not a "
+                                         "plain value: the lint cannot say which editions a delivery reaches")
+                    return value.strip()
+
+                if plain("mode") != "sync":
+                    continue
+                repo = plain("target-repo")
+                if not REPO_RE.fullmatch(repo):
+                    raise RelayError(f"{where}: `target-repo` is {repo!r}, not owner/name")
+                docs = plain_rel(plain("docs-folder", TRANSLATION_DOCS_DEFAULT).rstrip("/"),
+                                 f"{where}: `docs-folder`")
+                found.append({"repo": repo, "docs_folder": docs, "workflow": path.name})
+    return found
+
+
+def edition_configs(found, tmp: Path) -> list:
+    """Each edition's live configuration, as the lint reads it: its
+    ``<docs-folder>/_config.yml`` on its default branch, read by git from
+    ``https://github.com/<repo>.git``, anonymously and read-only (a clone of
+    one commit with no file fetched but that one, and no prompt for a
+    password), and the prefixes it maps. Returns ``found``'s items with the
+    ``commit`` read and the ``prefixes``. Anything that stops a read (no such
+    repository, no such file, a file that is not a YAML mapping, a timeout)
+    stops the run: the lint never passes a delivery whose editions it could
+    not check."""
+    out, read = [], {}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    for ed in found:
+        key = (ed["repo"], ed["docs_folder"])
+        if key not in read:
+            where = tmp / f"edition-{len(read)}"
+            shown = f"{ed['docs_folder']}/_config.yml"
+            what = f"the edition {ed['repo']} (its sync is {ed['workflow']})"
+            try:
+                subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--no-tags", "--single-branch",
+                                "--no-checkout", "--filter=blob:none", f"https://github.com/{ed['repo']}.git",
+                                str(where)], check=True, capture_output=True, text=True, env=env,
+                               timeout=EDITION_TIMEOUT)
+                commit = subprocess.run(["git", "-C", str(where), "rev-parse", "HEAD"], check=True,
+                                        capture_output=True, text=True, env=env).stdout.strip()
+                text = subprocess.run(["git", "-C", str(where), "show", f"HEAD:{shown}"], check=True,
+                                      capture_output=True, text=True, env=env, timeout=EDITION_TIMEOUT).stdout
+            except subprocess.CalledProcessError as exc:
+                raise RelayError(f"{what}: cannot read {shown} on its default branch "
+                                 f"({(exc.stderr or '').strip() or exc}): the lint checks each edition's prefixes, "
+                                 "so nothing is delivered") from None
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                raise RelayError(f"{what}: cannot read {shown} on its default branch ({exc}): the lint checks "
+                                 "each edition's prefixes, so nothing is delivered") from None
+            try:
+                config = yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise RelayError(f"{what}: {shown} at {commit[:7]} is not YAML ({exc})") from None
+            if not isinstance(config, dict):
+                raise RelayError(f"{what}: {shown} at {commit[:7]} is not a YAML mapping")
+            read[key] = {"commit": commit, "prefixes": sorted(mapped_prefixes(config))}
+        out.append({**ed, **read[key]})
+    return out
+
+
 _POOL_CHECK = []
 
 
@@ -986,7 +1126,7 @@ def pool_check():
     return _POOL_CHECK[0]
 
 
-def lint(tree: Tree, series: Path = None):
+def lint(tree: Tree, series: Path = None, editions=()):
     """``[(rule, path, detail)]``, each a reason the delivery is refused
     before anything is written (the pre-merge lint of #81; nothing else builds
     the delivered text before an edition translates it):
@@ -999,9 +1139,14 @@ def lint(tree: Tree, series: Path = None):
       ``lectures/``), which the check after the delivery would read as
       ``used``;
     * ``prefix`` — a ``{doc}`` or ``{ref}`` link names a site by a prefix
-      the delivered ``_config.yml`` does not map in ``intersphinx_mapping``
-      (a ``{ref}`` target that a delivered page defines as a label, colon and
-      all, is a label, not a prefix);
+      the delivered ``_config.yml`` does not map in ``intersphinx_mapping``,
+      or that the live ``_config.yml`` of an edition the delivery reaches
+      (``editions``: ``[{repo, prefixes}]``, as ``edition_configs`` reads
+      them) does not map, since an edition may lack a key the series has and
+      its build of the translated page would not resolve the link (#81: each
+      target edition's live configuration). A ``{ref}`` target that a
+      delivered page defines as a label, colon and all, is a label, not a
+      prefix;
     * ``contents`` — the delivered ``_toc.yml`` lists a page the delivery
       does not carry;
     * ``shared`` — a delivered file, or a file a delivered page names, under
@@ -1012,9 +1157,7 @@ def lint(tree: Tree, series: Path = None):
     check = pool_check()
     out = []
     texts = pages(tree)
-    config = yaml.safe_load(tree.files.get("_config.yml", b"")) or {}
-    mapping = ((config.get("sphinx") or {}).get("config") or {}).get("intersphinx_mapping") or {}
-    mapped = set(mapping) if isinstance(mapping, dict) else set()
+    mapped = mapped_prefixes(yaml.safe_load(tree.files.get("_config.yml", b"")) or {})
     labels = set()
     proses = {}
     for rel, text in texts.items():
@@ -1048,12 +1191,21 @@ def lint(tree: Tree, series: Path = None):
                 titled = check.DOC_TITLED_RE.match(m.group(2))
                 target = (titled.group(1) if titled else m.group(2)).strip()
                 prefix, sep, _ = target.partition(":")
-                if not sep or not re.fullmatch(r"[\w.-]+", prefix) or prefix in mapped:
+                if not sep or not re.fullmatch(r"[\w.-]+", prefix):
                     continue
                 if role == "ref" and target.lower() in labels:
                     continue
-                out.append(("prefix", rel, f"{{{role}}}`{target}` names `{prefix}`, which the delivered _config.yml "
-                            f"does not map ({', '.join(sorted(mapped)) or 'it maps none'})"))
+                if prefix not in mapped:
+                    out.append(("prefix", rel, f"{{{role}}}`{target}` names `{prefix}`, which the delivered "
+                                f"_config.yml does not map ({', '.join(sorted(mapped)) or 'it maps none'})"))
+                    continue
+                lacking = [e for e in editions if prefix not in e["prefixes"]]
+                if lacking:
+                    out.append(("prefix", rel, f"{{{role}}}`{target}` names `{prefix}`, which the live _config.yml "
+                                f"of the edition{'s' if len(lacking) > 1 else ''} "
+                                + ", ".join(f"{e['repo']} ({', '.join(sorted(e['prefixes'])) or 'it maps none'})"
+                                            for e in lacking)
+                                + " does not map: the edition's build of the translated page would not resolve it"))
     toc = yaml.safe_load(tree.files.get("_toc.yml", b"")) or {}
     for slug in toc_files(toc):
         if f"{slug}.md" not in tree.files:
@@ -1216,13 +1368,18 @@ def deliver(args, tmp: Path) -> int:
         base.mkdir()
         base_commit = at_commit(args.base_at, base, repo=args.into, paths=("lectures",), what=f"{args.into}")
     tree = transform(args.site, root, base)
-    problems = lint(tree, args.into / "lectures")
+    checked = edition_configs(sync_editions(args.into), tmp)
+    problems = lint(tree, args.into / "lectures", checked)
     message = commit_message(meta["subject"], sha_)
     plan = {"site": args.site, "pool_commit": sha_, "made_on": base_commit, **message, "author": meta["author"],
+            "editions": checked,
             "lint": [{"rule": r, "path": f"lectures/{p}", "detail": d} for r, p, d in problems],
             "changed": False, "written": [], "deleted": [], "record": False, "unchanged": 0, "paths": []}
     print(f"relay deliver {args.site}: the pool at {sha_[:7]} into {args.into}"
           + (f", made on {base_commit[:7]}" if base_commit else ""))
+    print("prefixes checked against the delivered _config.yml" + ("" if not checked else ", and the live _config.yml of "
+          + "; ".join(f"{e['repo']} at {e['commit'][:7]} ({', '.join(e['prefixes']) or 'it maps none'})"
+                      for e in checked)))
     if problems:
         print("\nRefused by the lint (nothing written):")
         for rule, rel, detail in problems:
