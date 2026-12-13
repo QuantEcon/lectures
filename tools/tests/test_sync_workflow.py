@@ -260,6 +260,68 @@ def test_only_sync_state_yml_is_staged_and_committed():
     assert not re.search(r"\bgit\s+(-\S+\s+)*(stage|rm|mv)\b", scripts)
 
 
+# The only git commands the push job runs: none prints the file's content.
+PUSH_JOB_GIT = {
+    "git rev-parse HEAD",
+    "git status --porcelain --untracked-files=all",
+    "git diff --numstat -- sync/state.yml",
+    "git add sync/state.yml",
+    "git commit -q -m 'sync: refresh pinned SHAs'",
+    "git push origin HEAD:refs/heads/main",
+}
+# Anything that would print a file, given its name or fed it.
+READERS = r"\b(cat|head|tail|less|more|grep|egrep|fgrep|sed|awk|od|xxd|hexdump|strings|nl|tac|rev|cut|sort|uniq|tr|jq|yq|base64|diff|cmp|python3?|perl)\b"
+
+
+def test_the_push_job_prints_nothing_of_the_hand_over():
+    """What the first job hands over is not trusted in the job that holds
+    the token: a line of it the runner reads as a command (a carriage return,
+    then `::stop-commands::`) would turn the masking off. So no step of the
+    push job prints the file or its diff (git's commands are the six above:
+    the diff only as --numstat), no reader is given the file, STATE is only
+    tested and decoded into it, and BASE is printed only after the check
+    that it is a full SHA."""
+    for s in jobs()["push-pins"]["steps"]:
+        # The script without its comment lines.
+        script = "\n".join(line for line in s.get("run", "").splitlines() if not line.strip().startswith("#"))
+        git_calls = {m.strip() for m in re.findall(r"\bgit\s+[^\n;|&)]*", script)}
+        assert git_calls <= PUSH_JOB_GIT, (s["name"], git_calls - PUSH_JOB_GIT)
+        lines = [line.strip() for line in script.splitlines()]
+        sha_check = next((i for i, line in enumerate(lines) if '"$BASE" =~ ^[0-9a-f]{40}$' in line), None)
+        for i, line in enumerate(lines):
+            # Git's commands are held to the six above; anything else on the line is read here.
+            rest = re.sub(r"\bgit\s+[^\n;|&)]*", "", line)
+            assert not (re.search(READERS, rest) and "state.yml" in rest and line !=
+                        """printf '%s' "$STATE" | base64 -d > sync/state.yml"""), (s["name"], line)
+            assert not re.search(r"<\s*\S*state\.yml", line), (s["name"], line)
+            if re.search(r"\$\{?STATE\b", line):
+                assert line in ('if [ -z "$STATE" ]; then',
+                                """printf '%s' "$STATE" | base64 -d > sync/state.yml"""), (s["name"], line)
+            if re.search(r"\$\{?BASE\b", line) and re.search(r"\b(echo|printf)\b", line):
+                assert sha_check is not None and i > sha_check, (s["name"], line)
+
+
+@pytest.mark.parametrize("hostile", ["state", "base"])
+def test_a_hostile_hand_over_puts_no_runner_command_in_the_log(scratch, tmp_path, hostile):
+    """The file, or the commit, carries `::stop-commands::` after a carriage
+    return. The file is still a change to sync/state.yml alone, so it goes
+    through, and the log shows only its line counts; the commit is refused,
+    unprinted."""
+    work, _, _ = scratch
+    command = "\r::stop-commands::hold"
+    state = NEW_STATE + f"#{command}\n" if hostile == "state" else NEW_STATE
+    base = f"{head(work)}\n{command}" if hostile == "base" else head(work)
+    res, _ = run_step(step("push-pins", "Write the refreshed"),
+                      {"GITHUB_REF": "refs/heads/main", "BASE": base, "STATE": encoded(state)}, work, tmp_path)
+    log = res.stdout + res.stderr
+    assert "stop-commands" not in log and "\r" not in log, log
+    if hostile == "state":
+        assert res.returncode == 0 and res.stdout.strip() == "3\t2\tsync/state.yml", log
+    else:
+        assert res.returncode == 1 and "not a full SHA" in res.stdout, log
+        assert (work / "sync" / "state.yml").read_text(encoding="utf-8") == OLD_STATE
+
+
 # --------------------------------------------------------------------------- #
 # The scripts, run                                                            #
 # --------------------------------------------------------------------------- #

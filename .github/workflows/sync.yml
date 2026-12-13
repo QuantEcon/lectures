@@ -149,6 +149,16 @@ jobs:
             echo "::error::sync pushes to main alone, and this run is on $GITHUB_REF"
             exit 1
           fi
+          # What the first job hands over is not trusted here, and this job
+          # prints none of it: a line of it the runner read as a command
+          # (`::stop-commands::`, after a carriage return) could turn off the
+          # masking of the token. BASE is printed only once it is a full SHA,
+          # and of the file only the count of lines changed (the first job's
+          # log has the diff).
+          if ! [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the first job handed over no commit, or one that is not a full SHA, so nothing is pushed"
+            exit 1
+          fi
           head=$(git rev-parse HEAD)
           if [ "$head" != "$BASE" ]; then
             echo "::error::this job checked out $head, not $BASE, the commit the pins were refreshed on"
@@ -169,7 +179,7 @@ jobs:
             echo "${changed:-(no change)}"
             exit 1
           fi
-          git diff -- sync/state.yml
+          git diff --numstat -- sync/state.yml
 
       - name: Mint the App's token for this repository
         id: app
