@@ -294,6 +294,13 @@ jobs:
         # opened and the run is red, since pool-check would fail it anyway.
         run: uv run --script tools/assets-report --write-index
 
+      - name: Regenerate CODEOWNERS
+        # CODEOWNERS is generated from the ledger (tools/codeowners): a refresh
+        # that gives a lecture of a series with owners its first folder adds a
+        # line, and pool-check fails a pull request whose file is stale, so
+        # the refresh carries its own. An error (exit 2) opens no pull request.
+        run: uv run --script tools/codeowners --write
+
       - name: Mint the App's token for this repository
         id: app
         uses: actions/create-github-app-token@v3
@@ -332,7 +339,7 @@ jobs:
           fi
           failed=$(grep -E '^\[[^]]+\] FAILED: ' promote.log || true)
           bibfail=$(grep -E '^(\[(refused|style|closure|equivalence|violation|write-refused)\]|bib-merge: )' bib.log || true)
-          git add lectures sync/ledger.yml
+          git add lectures sync/ledger.yml CODEOWNERS
           if git diff --cached --quiet; then
             if [ -n "$failed" ]; then
               echo 'promote --refresh refreshed nothing; every entry it tried failed:'

@@ -24,6 +24,12 @@ name: pool-check
 # committed file differs, or if a file under _static/ is used by no lecture.
 # After a promotion, run `tools/assets-report --write-index` and commit it.
 #
+# A third checks CODEOWNERS (tools/codeowners --check): it regenerates the
+# file from the ledger, the manifest and the sites, and fails if the
+# committed file differs (QuantEcon/project-monorepo#83). The nightly refresh
+# writes it with the pool; after promoting by hand, `tools/promote --switch`
+# included, run `tools/codeowners --write` and commit it.
+#
 # Names unique across the published sites needs the mirror, so the
 # drift-check runs that check (drift-check.yml).
 #
@@ -41,8 +47,10 @@ on:
       - 'tools/pool-check'
       - 'tools/assets-report'
       - 'tools/promote'
+      - 'tools/codeowners'
       - 'sync/manifest.yml'
       - 'sync/ledger.yml'
+      - 'CODEOWNERS'
       - '.github/workflows/pool-check.yml'
   workflow_dispatch:
 
@@ -65,3 +73,7 @@ jobs:
       - name: Check the shared-asset index and the pool's orphans
         if: success() || failure()
         run: uv run --script tools/assets-report --check-index
+
+      - name: Check CODEOWNERS is the one the ledger and the manifest give
+        if: success() || failure()
+        run: uv run --script tools/codeowners --check

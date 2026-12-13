@@ -1,0 +1,420 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml"]
+# ///
+"""tools/codeowners — write CODEOWNERS from the ledger and the manifest.
+
+``CODEOWNERS`` names who is asked to review what (QuantEcon/project-monorepo#83).
+Its fixed lines (the default owner, the workflows, ``sync/``, the pool) and
+its comments are written here word for word. What follows the records is
+generated:
+
+* **A block for each series that owns lectures**, once ``SERIES_OWNERS``
+  (below) names its owners: a line for its site's folder, ``sites/<key>/``,
+  and, for each lecture whose series it is (``canonical: <key>`` in
+  ``sync/ledger.yml`` before the switch, ``switched_at.series: <key>``
+  after), a line for ``lectures/<slug>.md`` and one for the lecture's own
+  folder, ``lectures/_static/<slug>/``, when it has one. A lecture written in
+  the pool after a cutover takes a line too, in the block of the first
+  cut-over series whose ``sites/<key>/_toc.yml`` lists it, with the owners of
+  every one that does: one recorded with ``added_at``, and one with no ledger
+  entry yet, which the nightly refresh records (the drift-check's
+  ``pool-unrecorded``), so the pull request that adds it carries its line.
+  Until ``sync/manifest.yml`` marks the series ``cutover:``, its block is
+  written commented out, under a note; with the mark, as lines GitHub reads.
+* **A sentence for a cut-over consumer** (dp), which owns no lecture: its
+  site's folder stays with the default owner.
+* **The bibliography's line**, ``lectures/_static/quant-econ.bib``: the
+  owners of every cut-over series, then the default owner, so the file every
+  site cites is owned by the union of the lectures' owners, never by fewer.
+
+Cut-over series come first, in the order of their cutover, then the series
+still to cut over, in manifest order. Lectures are in ledger-key order, each
+followed by its folder.
+
+So the file follows the records: a refresh that gives a lecture its first
+figure, a switch that marks a series, a lecture written in the pool. The
+check (``--check``) runs in ``pool-check.yml`` on every pull request that
+touches the pool, the sites, the records, this tool or ``CODEOWNERS``, and
+fails one whose ``CODEOWNERS`` is not what this tool writes; the nightly
+refresh (``drift-check.yml``) writes the file with the pool. After promoting
+by hand, ``tools/promote --switch`` included, run ``tools/codeowners
+--write`` and commit the result.
+
+It reads ``sync/manifest.yml``, ``sync/ledger.yml``, the names under
+``lectures/`` and ``sites/``, and the sites' ``_toc.yml`` files: no mirror
+and no network.
+
+Usage::
+
+    tools/codeowners            # print the file it writes
+    tools/codeowners --write    # write CODEOWNERS
+    tools/codeowners --check    # exit 1, showing the difference, if CODEOWNERS is not what it writes
+
+Exit status: 0 clean (or written), 1 a stale or missing ``CODEOWNERS``
+(``--check``), 2 an error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import re
+import sys
+import textwrap
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+POOL_DIR = ROOT / "lectures"
+SITES_DIR = ROOT / "sites"
+CODEOWNERS_PATH = ROOT / "CODEOWNERS"
+PROMOTE_PATH = Path(__file__).resolve().parent / "promote"
+
+# Named on every line, so the owner can still approve anything.
+DEFAULT_OWNER = "@mmcky"
+
+# The owners of each series' lectures beside the default owner, once the
+# owner has named them (QuantEcon/project-monorepo#83). A series that owns
+# lectures and is not named here has no block: its lectures stay with the
+# default owner. One that has cut over and is not named here is an error,
+# since its lectures would lose their owners unseen.
+#
+# * ``owners``: users (``@login``) or teams (``@QuantEcon/<team>``). Each
+#   needs write access to the repository: GitHub ignores a line that names
+#   one without it.
+# * ``issue``: the series' cutover issue, named in its block's note.
+# * ``noted``: the date the note above its commented block was first
+#   written, which the note keeps.
+# * ``placeholder``: true while the owner has not yet confirmed the owners
+#   and given them write access; the note says so.
+SERIES_OWNERS = {
+    "programming": {
+        "owners": ["@QuantEcon/python-lectures"],
+        "issue": "QuantEcon/project-monorepo#86",
+        "noted": "2026-12-09",
+        "placeholder": True,
+    },
+}
+
+OWNER_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9._-]+)?")
+# The width a generated paragraph is wrapped to, "# " included.
+WIDTH = 79
+
+HEADER = """\
+# Code owners for QuantEcon/lectures.
+#
+# For each path, the LAST line that matches it names its owners, and a review
+# from any one of them is a code owner's review. GitHub requests their review
+# on every pull request that touches the path; whether a merge needs it is a
+# setting of main's branch protection, the owner's to make (the author kit,
+# QuantEcon/project-monorepo#83). An owner needs write access here, a team
+# included (GitHub flags one without it in this file's view). Each line also
+# names @mmcky, so the owner can still approve anything.
+
+# Default owner for everything in the repository.
+* @mmcky
+
+# The workflows, which every pull request runs in its own copy, and this
+# file: named apart from the default, so they stay @mmcky's whatever the
+# default becomes.
+/.github/ @mmcky
+/CODEOWNERS @mmcky
+
+# The records under sync/: the human intent (manifest, canonical map,
+# bibliography rulings) and the machine state the tools write (pins,
+# ledger, toc baselines).
+/sync/ @mmcky
+
+# The pool. A lecture whose series has not cut over is edited in that series
+# and reaches the pool in the drift-check's refresh pull request, which the
+# owner reviews; a pull request that edits its pool copy fails the
+# drift-check (pool-edited). So the pool is @mmcky's until a series cuts
+# over, and a series' lines (below) arrive with its cutover.
+/lectures/ @mmcky
+
+# The one bibliography, which every site cites: owned by the union of the
+# lectures' owners, never by fewer (QuantEcon/project-monorepo#83, from the
+# bibliography design, QuantEcon/project-monorepo#163), so an author who
+# cites a new entry adds it in the same pull request with no second
+# reviewer. At each cutover, add the series' team to this line. (Until
+# QuantEcon/project-monorepo#163 lands, tools/bib-merge generates the file
+# and a hand edit fails the drift-check's bibliography job.)
+"""
+
+BIB_PATH = "/lectures/_static/quant-econ.bib"
+
+CUTOVER_INTRO = """\
+# --- Cut-over series ---------------------------------------------------------
+#
+# A series' block is added, uncommented, in the pull request that cuts it
+# over (tools/promote --switch), and not before: until then its lectures are
+# edited in the series, and an owner here would only be asked to review the
+# nightly refresh. The pool is flat (lectures/<slug>.md, with the lecture's
+# own files in lectures/_static/<slug>/), so a block names each lecture, not
+# a folder: every ledger entry (sync/ledger.yml) whose switched_at.series is
+# the series (canonical: <series> before the switch), its lecture and its
+# _static/<slug>/ folder if it has one, and the site's folder, sites/<key>/.
+# A lecture written in the pool after the cutover (added_at in the ledger)
+# takes a line in the pull request that adds it, with the owners of the site
+# whose _toc.yml lists it. Shared files (lectures/_static/_shared/) stay
+# @mmcky's: a pool lecture takes its own copy instead (pool-check's
+# asset-owner rule).
+"""
+
+
+class CodeownersError(Exception):
+    pass
+
+
+def promote_module():
+    """``tools/promote`` imported as a module, for its readers of the
+    manifest, the ledger and the sites' tocs."""
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+
+    loader = SourceFileLoader("qe_promote", str(PROMOTE_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        loader.exec_module(module)
+    except SystemExit as exc:  # promote exits when it cannot start (PyYAML missing)
+        raise CodeownersError(f"tools/promote could not be loaded: it exited with status {exc.code}")
+    return module
+
+
+def plural(n: int, one: str) -> str:
+    return f"{n} {one}{'' if n == 1 else 's'}"
+
+
+def comment(text: str, width: int = WIDTH) -> list:
+    """``text`` as comment lines of at most ``width`` columns."""
+    return ["# " + line for line in textwrap.wrap(text, width - 2, break_long_words=False, break_on_hyphens=False)]
+
+
+def owners_line(path: str, owners) -> str:
+    return " ".join([path, *dict.fromkeys([*owners, DEFAULT_OWNER])])
+
+
+def checked_config(config, order, consumers):
+    """``config`` (``SERIES_OWNERS``'s shape), checked against the manifest."""
+    bad = []
+    for key, cfg in config.items():
+        if key not in order:
+            bad.append(f"{key}: not a series in sync/manifest.yml")
+            continue
+        if key in consumers:
+            bad.append(f"{key}: a consumer series owns no lecture, so it has no block")
+            continue
+        owners = cfg.get("owners") if isinstance(cfg, dict) else None
+        if not owners or not all(isinstance(o, str) and OWNER_RE.fullmatch(o) for o in owners):
+            bad.append(f"{key}: `owners` must list one or more @login or @org/team names")
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("issue"), str) or not cfg.get("issue"):
+            bad.append(f"{key}: `issue` must name the series' cutover issue")
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("noted"), str) or not cfg.get("noted"):
+            bad.append(f"{key}: `noted` must be the date its note was first written")
+    if bad:
+        raise CodeownersError("SERIES_OWNERS in tools/codeowners: " + "; ".join(bad))
+    return config
+
+
+def series_of(entry, pool):
+    """The series whose lecture a ledger entry is: its canonical series
+    before a switch, ``switched_at.series`` after; None for one written in
+    the pool (``added_at``)."""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("canonical") == pool:
+        switched = entry.get("switched_at")
+        return switched.get("series") if isinstance(switched, dict) else None
+    return entry.get("canonical")
+
+
+def ledger_key(slug: str) -> str:
+    """The order lectures are listed in: their ledger keys' (``<slug>.md``)."""
+    return f"{slug}.md"
+
+
+def block_lines(key, slugs, owners_of):
+    """A series' lines: its site's folder, then each lecture and its own
+    folder. ``owners_of(slug)`` gives a lecture's owners."""
+    lines = []
+    if (SITES_DIR / key).is_dir():
+        lines.append(owners_line(f"/sites/{key}/", owners_of(None)))
+    for slug in slugs:
+        lines.append(owners_line(f"/lectures/{slug}.md", owners_of(slug)))
+        if (POOL_DIR / "_static" / slug).is_dir():
+            lines.append(owners_line(f"/lectures/_static/{slug}/", owners_of(slug)))
+    return lines
+
+
+def folders(slugs) -> int:
+    return sum(1 for slug in slugs if (POOL_DIR / "_static" / slug).is_dir())
+
+
+def pending_note(key, cfg, slugs) -> list:
+    """The note above a block that is still commented out, as first written."""
+    text = (
+        f"{key} ({cfg['issue']}): the block below is today's, generated from the ledger on {cfg['noted']} "
+        f"({plural(len(slugs), 'lecture')}, {folders(slugs)} with a folder of their own). Regenerate it at "
+        "the switch, uncomment it, and add the team to the bibliography's line."
+    )
+    if cfg.get("placeholder"):
+        text += " The team is a placeholder until the owner confirms it and gives it write access."
+    # Wrapped at 75 columns, as the note was first written.
+    return comment(text, 75)
+
+
+def cutover_note(key, cfg, mark, slugs) -> list:
+    text = (
+        f"{key} cut over on {mark['date']} ({cfg['issue']}): {plural(len(slugs), 'lecture')}, "
+        f"{folders(slugs)} with a folder of their own, and its site's folder, sites/{key}/. Generated from "
+        "the ledger by tools/codeowners."
+    )
+    if cfg.get("placeholder"):
+        text += " The team is a placeholder until the owner confirms it and gives it write access."
+    return comment(text)
+
+
+def consumer_note(key, mark) -> list:
+    """A cut-over consumer's sentence, as first written."""
+    return [
+        f"# {key} cut over on {mark['date']}; it owns no lecture, and sites/{key}/ stays with the",
+        "# default owner.",
+    ]
+
+
+def render(config=None) -> str:
+    """The text of ``CODEOWNERS`` for the records as they stand."""
+    config = SERIES_OWNERS if config is None else config
+    promote = promote_module()
+    try:
+        order, consumers = promote.load_manifest()
+        marks = promote.load_marks()
+        ledger, _assets = promote.load_ledger()
+    except SystemExit as exc:  # promote's readers exit on a record they cannot read
+        raise CodeownersError(str(exc).removeprefix("error: "))
+    checked_config(config, order, consumers)
+
+    # Each series' lectures, by the series the ledger names.
+    lectures = {}
+    for key in sorted(ledger):
+        if not key.startswith("lectures/") or not key.endswith(".md"):
+            continue
+        series = series_of(ledger[key], promote.POOL)
+        if series:
+            lectures.setdefault(series, []).append(promote.slug_of(key[len("lectures/"):]))
+
+    cut = sorted(marks, key=lambda s: (marks[s]["date"], order.index(s)))
+    unowned = [s for s in cut if s not in consumers and s not in config]
+    if unowned:
+        raise CodeownersError(
+            ", ".join(unowned) + (" has" if len(unowned) == 1 else " have") + " cut over (sync/manifest.yml) "
+            "but SERIES_OWNERS in tools/codeowners names no owners for it: name them, so its lectures do not "
+            "fall back to the default owner unseen"
+        )
+    active = [s for s in cut if s in config]
+
+    # Lectures written in the pool after a cutover: recorded with `added_at`
+    # (no series), or not recorded yet. Each is placed by the sites of the
+    # cut-over series with owners that list it.
+    written = {
+        promote.slug_of(key[len("lectures/"):])
+        for key, entry in ledger.items()
+        if key.startswith("lectures/") and key.endswith(".md") and isinstance(entry, dict)
+        and entry.get("canonical") == promote.POOL and not series_of(entry, promote.POOL)
+    }
+    if POOL_DIR.is_dir():
+        written.update(
+            p.stem for p in POOL_DIR.glob("*.md")
+            if f"lectures/{p.name}" not in ledger and p.stem not in promote.SITE_PAGES
+        )
+    listers = {}
+    if written and active:
+        try:
+            sites = promote.site_listings(set(active))
+        except SystemExit as exc:  # promote's reader exits on a toc it cannot parse
+            raise CodeownersError(str(exc).removeprefix("error: "))
+        for slug in sorted(written):
+            listers[slug] = [s for s in active if slug in sites.get(s, ())]
+    extra_owners = {}
+    for slug, keys in listers.items():
+        if keys:
+            lectures.setdefault(keys[0], []).append(slug)
+            extra_owners[slug] = [o for s in keys for o in config[s]["owners"]]
+
+    out = HEADER.splitlines()
+    out.append(owners_line(BIB_PATH, [o for s in active for o in config[s]["owners"]]))
+    out.append("")
+    out += CUTOVER_INTRO.splitlines()
+
+    parts = []
+    for key in cut:
+        if key in consumers:
+            parts.append(consumer_note(key, marks[key]))
+            continue
+        slugs = sorted(lectures.get(key, []), key=ledger_key)
+        own = config[key]["owners"]
+        lines = block_lines(key, slugs, lambda slug: extra_owners.get(slug, own) if slug else own)
+        parts.append(cutover_note(key, config[key], marks[key], slugs) + lines)
+    for key in order:
+        if key in marks or key not in config:
+            continue
+        slugs = sorted(lectures.get(key, []), key=ledger_key)
+        own = config[key]["owners"]
+        lines = block_lines(key, slugs, lambda slug: own)
+        parts.append(pending_note(key, config[key], slugs) + ["#"] + ["# " + line for line in lines])
+    for part in parts:
+        # A part follows a comment as more of it, and a line GitHub reads after a blank line.
+        out.append("#" if out[-1].startswith("#") else "")
+        out += part
+    return "\n".join(out) + "\n"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="tools/codeowners", description=__doc__.split("\n\n")[0])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--write", action="store_true", help="write CODEOWNERS")
+    group.add_argument("--check", action="store_true",
+                       help="exit 1 if CODEOWNERS is not what this writes; writes nothing")
+    args = parser.parse_args(argv)
+    try:
+        text = render()
+        if args.write:
+            if CODEOWNERS_PATH.is_file() and CODEOWNERS_PATH.read_text(encoding="utf-8") == text:
+                print("CODEOWNERS is current: nothing written.")
+            else:
+                CODEOWNERS_PATH.write_text(text, encoding="utf-8")
+                print("wrote CODEOWNERS")
+            return 0
+        if args.check:
+            committed = CODEOWNERS_PATH.read_text(encoding="utf-8") if CODEOWNERS_PATH.is_file() else None
+            if committed == text:
+                print("clean: CODEOWNERS is what tools/codeowners writes from the ledger and the manifest.")
+                return 0
+            if committed is not None:
+                sys.stdout.writelines(difflib.unified_diff(
+                    committed.splitlines(keepends=True), text.splitlines(keepends=True),
+                    "CODEOWNERS (committed)", "CODEOWNERS (tools/codeowners)",
+                ))
+            print(
+                f"CODEOWNERS is {'missing' if committed is None else 'stale'}: it is generated from "
+                "sync/ledger.yml, sync/manifest.yml and the sites, never edited by hand. Run "
+                "tools/codeowners --write and commit the result (a change to its text or to a series' "
+                "owners is made in tools/codeowners)."
+            )
+            return 1
+        sys.stdout.write(text)
+        return 0
+    except CodeownersError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+    except Exception as exc:  # anything unforeseen is an error, never a finding
+        traceback.print_exc()
+        sys.stderr.write(f"codeowners: internal error: {type(exc).__name__}: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
