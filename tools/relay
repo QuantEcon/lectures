@@ -1009,21 +1009,26 @@ ANONYMOUS_GIT = ["git", "-c", "credential.helper=", "-c", "http.extraHeader="]
 # credential, or an `insteadOf` rewrite of https://github.com/ (to SSH, say),
 # is in neither the `-c` resets' reach nor wanted.
 ANONYMOUS_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+# Removed from the read's environment, not set empty: a program an editor or
+# a session sets here would be asked for a password, and could supply one.
+ASKPASS_VARS = ("GIT_ASKPASS", "SSH_ASKPASS")
 
 
 def mapped_prefixes(config) -> set:
     """The prefixes a parsed ``_config.yml`` maps: the keys of its
     ``intersphinx_mapping``, under ``sphinx: config:`` (Jupyter Book 1's
-    key passed to Sphinx, where every series sets it). Only a key a link's
-    prefix can be (``[\\w.-]+``) is kept: no other could match one, and an
-    edition's key is printed in the run's log, where a line break could
-    start a workflow command."""
+    key passed to Sphinx, where every series sets it). Only a key that
+    YAML reads as a string and that a link's prefix can be (``[\\w.-]+``)
+    is kept: no other could match one, and an edition's key is printed in
+    the run's log, where a line break could start a workflow command."""
     sphinx = config.get("sphinx") if isinstance(config, dict) else None
     inner = sphinx.get("config") if isinstance(sphinx, dict) else None
     mapping = inner.get("intersphinx_mapping") if isinstance(inner, dict) else None
     if not isinstance(mapping, dict):
         return set()
-    return {k for k in map(str, mapping) if PREFIX_RE.fullmatch(k)}
+    # A key YAML reads as another type (an unquoted `123:`, `true:`) is no
+    # prefix: a link's prefix is text.
+    return {k for k in mapping if isinstance(k, str) and PREFIX_RE.fullmatch(k)}
 
 
 def sync_editions(series: Path) -> list:
@@ -1116,7 +1121,7 @@ def edition_configs(found, tmp: Path) -> list:
     stops the run: the lint never passes a delivery whose editions it could
     not check."""
     out, read = [], {}
-    env = {**os.environ, **ANONYMOUS_ENV}
+    env = {**{k: v for k, v in os.environ.items() if k not in ASKPASS_VARS}, **ANONYMOUS_ENV}
     for ed in found:
         key = (ed["repo"], ed["docs_folder"])
         if key not in read:

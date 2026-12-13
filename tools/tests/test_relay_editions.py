@@ -14,6 +14,7 @@ import os
 import subprocess
 
 import pytest
+import yaml
 
 from conftest import GIT_ID, git, lecture_text
 from test_relay import load_relay, pool_head, promoted, relay_repo, site
@@ -298,6 +299,18 @@ def test_only_a_key_a_prefix_can_be_is_read(edition, upstreams, tmp_path, monkey
     assert got["prefixes"] == ["intermediate"]
 
 
+def test_a_key_yaml_reads_as_no_string_is_no_prefix():
+    """An unquoted ``123:``, ``1.5:`` or ``true:`` is read as a number or a
+    boolean: no link's prefix is one, whatever its text."""
+    config = yaml.safe_load("sphinx:\n  config:\n    intersphinx_mapping:\n"
+                            "      123: [https://a.org/, null]\n"
+                            "      1.5: [https://b.org/, null]\n"
+                            "      true: [https://c.org/, null]\n"
+                            "      '456': [https://d.org/, null]\n"
+                            "      jax: [https://jax.quantecon.org/, null]\n")
+    assert RELAY.mapped_prefixes(config) == {"456", "jax"}
+
+
 def test_the_read_is_anonymous_and_from_github(tmp_path, monkeypatch):
     """Every git call of the read resets the credential helpers and extra
     headers git's configuration may set, and the clone names
@@ -311,6 +324,9 @@ def test_the_read_is_anonymous_and_from_github(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
 
     monkeypatch.setattr(RELAY.subprocess, "run", fake)
+    # An askpass program an editor or a session sets could supply a password.
+    monkeypatch.setenv("GIT_ASKPASS", "/usr/local/bin/editor-askpass")
+    monkeypatch.setenv("SSH_ASKPASS", "/usr/local/bin/ssh-askpass")
     (got,) = RELAY.edition_configs(found("s.fa"), tmp_path)
     assert got["commit"] == "0" * 40 and got["prefixes"] == []
     assert [c[5] for c in calls] == ["clone", "-C", "-C"]
@@ -318,6 +334,8 @@ def test_the_read_is_anonymous_and_from_github(tmp_path, monkeypatch):
         assert call[:5] == ["git", "-c", "credential.helper=", "-c", "http.extraHeader="]
     assert "https://github.com/test/s.fa.git" in calls[0]
     for env in envs:
+        # Removed, not set empty.
+        assert "GIT_ASKPASS" not in env and "SSH_ASKPASS" not in env
         assert env["GIT_CONFIG_GLOBAL"] == os.devnull and env["GIT_CONFIG_NOSYSTEM"] == "1"
         assert env["GIT_TERMINAL_PROMPT"] == "0"
 
