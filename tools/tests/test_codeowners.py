@@ -2,11 +2,13 @@
 and its stale-check in pool-check.yml (QuantEcon/project-monorepo#83,
 acceptance criterion 3).
 
-Most tests run a copy of the tool against a scratch copy of this
-repository's own records (``sync/manifest.yml``, ``sync/ledger.yml``, the
-names under ``lectures/`` and ``sites/``, the sites' ``_toc.yml`` files and
-``CODEOWNERS``), so they test the file as it is, and then change a record
-the way a cutover, a refresh or an author would."""
+One test reads this checkout: its CODEOWNERS is the tool's output. The
+rest run a copy of the tool against scratch records of their own, fixed
+and before programming's cutover (a manifest, a ledger, the lectures'
+names, the sites' contents, and the CODEOWNERS the tool writes for them),
+so they hold whatever this repository's records become, programming's
+switch included, and then change a record the way a cutover, a refresh or
+an author would."""
 
 import importlib.machinery
 import importlib.util
@@ -33,28 +35,73 @@ def run(root, *args):
     )
 
 
+# The scratch records: each series' lectures, before programming's cutover.
+LECTURES = {
+    "intro": ["business_cycle", "long_run_growth"],
+    "programming": ["about_py", "autodiff", "numba", "pandas", "pandas_panel", "polars", "writing_good_code"],
+    "intermediate": ["kalman"],
+    "jax": ["jax_intro"],
+}
+N = len(LECTURES["programming"])
+# Folders some lectures have (the file names one whether it exists or not).
+FOLDERS = ["about_py", "pandas", "kalman"]
+MANIFEST = """\
+defaults:
+  branch: main
+  paths:
+    - lectures/
+series:
+  intro:
+    repo: QuantEcon/lecture-python-intro
+  programming:
+    repo: QuantEcon/lecture-python-programming
+  intermediate:
+    repo: QuantEcon/lecture-python.myst
+  dp:
+    repo: QuantEcon/lecture-dp
+    class: consumer
+    cutover: {date: '2026-12-07', pin: 7bc75d37c8acf2a014cd6bb99a937ce0f5e20e88}
+  jax:
+    repo: QuantEcon/lecture-jax
+"""
+
+
+def toc(slugs):
+    return {"format": "jb-book", "root": "intro",
+            "parts": [{"caption": "Lectures", "numbered": True, "chapters": [{"file": s} for s in slugs]}]}
+
+
 @pytest.fixture
 def repo(tmp_path):
-    """A scratch copy of the records the tool reads, and of CODEOWNERS."""
+    """Scratch records of its own (``LECTURES``, ``MANIFEST``), the tool
+    and tools/promote it reads them with, and the CODEOWNERS it writes."""
     root = tmp_path / "repo"
     (root / "tools").mkdir(parents=True)
     for name in ("promote", "codeowners"):
         shutil.copy(REAL / "tools" / name, root / "tools" / name)
     (root / "sync").mkdir()
-    for name in ("manifest.yml", "ledger.yml"):
-        shutil.copy(REAL / "sync" / name, root / "sync" / name)
-    shutil.copy(REAL / "CODEOWNERS", root / "CODEOWNERS")
+    (root / "sync" / "manifest.yml").write_text(MANIFEST, encoding="utf-8")
+    ledger = {}
     (root / "lectures" / "_static").mkdir(parents=True)
-    for p in (REAL / "lectures").glob("*.md"):
-        (root / "lectures" / p.name).write_text("", encoding="utf-8")
-    for p in (REAL / "lectures" / "_static").iterdir():
-        if p.is_dir():
-            (root / "lectures" / "_static" / p.name).mkdir()
-    for site in (REAL / "sites").iterdir():
-        if site.is_dir():
-            (root / "sites" / site.name).mkdir(parents=True)
-            if (site / "_toc.yml").is_file():
-                shutil.copy(site / "_toc.yml", root / "sites" / site.name / "_toc.yml")
+    for series, slugs in LECTURES.items():
+        for slug in slugs:
+            ledger[f"lectures/{slug}.md"] = {
+                "canonical": series,
+                "sources": [{"series": series, "path": f"{slug}.md", "digest": "0" * 64}],
+                "promoted_at": {series: PIN}, "assets": [], "rewrites": [],
+            }
+            (root / "lectures" / f"{slug}.md").write_text(f"# {slug}\n", encoding="utf-8")
+    ledger["assets"] = {}
+    (root / "sync" / "ledger.yml").write_text(yaml.safe_dump(dict(sorted(ledger.items())), sort_keys=False),
+                                              encoding="utf-8")
+    for slug in FOLDERS:
+        (root / "lectures" / "_static" / slug).mkdir()
+    sites = {**LECTURES, "dp": ["numba", "kalman"]}
+    for key, slugs in sites.items():
+        (root / "sites" / key).mkdir(parents=True)
+        (root / "sites" / key / "_toc.yml").write_text(yaml.safe_dump(toc(slugs), sort_keys=False), encoding="utf-8")
+    res = run(root, "--write")
+    assert res.returncode == 0, res.stdout + res.stderr
     return root
 
 
@@ -139,7 +186,7 @@ def test_programming_s_block_is_its_ledger_entries_commented(repo):
     assert {line.split()[-1] for line in live_lines(body)} == {"@mmcky"}
     assert all(len(line.split()) == 2 for line in live_lines(body))
     assert f"{BIB} @mmcky\n" in body
-    assert "# /lectures/about.md" not in body and "/sites/intro/" not in body
+    assert "# /lectures/business_cycle.md" not in body and "/sites/intro/" not in body
 
 
 def test_dp_s_sentence_comes_from_its_mark(repo):
@@ -203,10 +250,10 @@ def test_write_on_a_current_file_writes_nothing(repo):
 def test_programming_s_mark_uncomments_its_block(repo, ledger_switched):
     before = text(repo)
     paths = commented_block(before, "programming")
-    assert len(paths) == 1 + 2 * 24
+    assert len(paths) == 1 + 2 * N
     mark(repo, "programming")
     if ledger_switched:
-        assert switch_ledger(repo, "programming") == 24
+        assert switch_ledger(repo, "programming") == N
     res = run(repo, "--check")
     assert res.returncode == 1, res.stdout + res.stderr
     assert run(repo, "--write").returncode == 0
@@ -222,8 +269,8 @@ def test_programming_s_mark_uncomments_its_block(repo, ledger_switched):
         assert line + "\n" in body
     # The note gives way to the cutover's, after dp's sentence.
     assert "# programming (QuantEcon/project-monorepo#86): the block below" not in body
-    assert ("# programming cut over on 2027-01-04 (QuantEcon/project-monorepo#86): 24 lectures, each with a line "
-            "for its own folder, and its site's folder, sites/programming/.") in flat(body)
+    assert (f"# programming cut over on 2027-01-04 (QuantEcon/project-monorepo#86): {N} lectures, each with a "
+            "line for its own folder, and its site's folder, sites/programming/.") in flat(body)
     assert body.index("# dp cut over") < body.index("# programming cut over")
     # The block's lines come last, so they win over /lectures/ @mmcky (the last match wins).
     assert body.rstrip("\n").splitlines()[-1] == f"/lectures/_static/writing_good_code/ {TEAM} @mmcky"
@@ -259,7 +306,7 @@ def test_a_lecture_written_in_the_pool_takes_a_line_in_its_site_s_block(repo):
     assert lines[i - 1] == f"/lectures/_static/pandas/ {TEAM} @mmcky"
     assert lines[i + 1] == f"/lectures/_static/pandas_new/ {TEAM} @mmcky"
     assert lines[i + 2] == f"/lectures/pandas_panel.md {TEAM} @mmcky"
-    assert "25 lectures, each with a line for its own folder" in flat(body)
+    assert f"{N + 1} lectures, each with a line for its own folder" in flat(body)
     # The refresh then records it (`added_at`): the file does not change.
     ledger_path = repo / "sync" / "ledger.yml"
     ledger = yaml.safe_load(ledger_path.read_text(encoding="utf-8"))
@@ -336,6 +383,28 @@ def test_a_series_whose_name_is_not_plain_stops_the_run(repo, key):
     with pytest.raises(module.CodeownersError, match=f"the series {re.escape(repr(key))} is not a plain name"):
         module.block_lines(key, [], lambda slug: [TEAM])
     assert module.block_lines("programming", [], lambda slug: [TEAM]) == [f"/sites/programming/ {TEAM} @mmcky"]
+
+
+@pytest.mark.parametrize("old, new", [
+    # A cut-over consumer's key: its sentence is written, not a block.
+    ("  dp:\n", '  "dp\\n/lectures/ @unexpected\\n#":\n'),
+    # A series named in no block at all.
+    ("  jax:\n", '  "jax series":\n'),
+])
+def test_a_manifest_key_that_is_not_plain_stops_the_run(repo, old, new):
+    """Every series key is checked before any is written: a line break in a
+    consumer's would otherwise start lines GitHub reads
+    (``/lectures/ @unexpected``)."""
+    path = repo / "sync" / "manifest.yml"
+    manifest = path.read_text(encoding="utf-8")
+    assert manifest.count(old) == 1
+    path.write_text(manifest.replace(old, new), encoding="utf-8")
+    before = text(repo)
+    for args in (["--check"], ["--write"], []):
+        res = run(repo, *args)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert "is not a plain name" in res.stderr and "@unexpected\n" not in res.stdout
+    assert text(repo) == before
 
 
 def test_a_switched_lecture_is_its_series_whatever_its_site_lists(repo):

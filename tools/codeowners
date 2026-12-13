@@ -313,6 +313,10 @@ def render(config=None) -> str:
         ledger, _assets = promote.load_ledger()
     except SystemExit as exc:  # promote's readers exit on a record they cannot read
         raise CodeownersError(str(exc).removeprefix("error: "))
+    # Every series key, a consumer's too, before any is written into a line
+    # or a comment: a line break in one would start lines GitHub reads.
+    for key in order:
+        plain_name(key, "the series")
     checked_config(config, order, consumers)
 
     # Each series' lectures, by the series the ledger names.
