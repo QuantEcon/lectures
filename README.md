@@ -96,6 +96,7 @@ The repository is organised around three layers.
 │   ├── shadow        # a shadow build's reference (the release, or the series' own build), lag, archives, environment delta and summary; the nightly detect; the standing issue's comment
 │   ├── relay         # the relay's transform: a site's state in the pool as its series' lectures/ tree, and its diff with the series
 │   ├── relay-check   # the relay's daily diff for each series not cut over, and the watch after a cutover (relay-check.yml)
+│   ├── port          # a series' open pull request ported into the pool: its diff with the forward rewrites, applied with git apply -3
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
     ├── all-checks.yml   # every pull request and push to main: waits for every other workflow run on the commit and passes only if each passed; the one check for branch protection to require
@@ -302,6 +303,17 @@ After a series cuts over, its own repository keeps receiving its `lectures/` fol
 | `tools/relay … --base DIR --base-at REV` | Read the series' bibliography and spellings from a checkout's history at REV instead of its working tree: after a cutover, the series' commit a delivery was made from, so the check after a delivery does not read them from the tree it checks. |
 
 [`relay-check.yml`](.github/workflows/relay-check.yml) runs [`tools/relay-check`](tools/relay-check)'s two read-only checks every day, after the drift-check that follows the sync. **The relay's daily diff** (`tools/relay-check diff`): for each series that owns lectures and has not cut over, `tools/relay diff SERIES --strict` against the series at its pin; any difference, explained or not, fails the run (a `pool-lag` one until the drift-check's refresh merges), and keeps a `relay` issue open for that series until its diff is empty again. **The watch after a cutover** (`tools/relay-check watch`, the cutover checklist's E1): for 14 days from a series' `cutover:` mark (7 for a consumer; `WATCH_THROUGH` in the workflow keeps one on longer), every commit on the series' default branch after the mark's own `pin` that touches `lectures/` and is not the relay's delivery is listed in the series' `cutover-watch` issue and fails the run until it is ported to the pool and ticked there. A delivery carries the relay's trailer and the App as committer, but the committer is read from an unsigned email and proves nothing: what proves it is that GitHub records the commit as the merge commit of a pull request the App merged, so a commit that rode on a delivery's pull request is flagged. A series stays watched after its window while its issue lists a commit not ticked. Locally: `tools/sync $(tools/relay-check series)`, then `tools/relay-check diff`; `tools/relay-check watch SERIES` watches a marked series whatever the day.
+
+## Porting a series' pull request
+
+At a series' cutover, each of its open pull requests the owner marks "port after the switch" moves here (the cutover checklist's A3, QuantEcon/project-monorepo#82). [`tools/port`](tools/port) takes the pull request's diff (`gh pr diff`), rewrites its paths and asset references forward into the pool's layout, the same rewrites the pool made when it promoted the series' files, and applies it file by file with `git apply -3` on a new branch, `port/<series>-<N>`. A lecture keeps its path, and every line of its hunks takes its ledger entry's `rewrites`; a reference an added line makes that they do not cover is found and placed as `tools/promote` would place it. A site page, `_config.yml` and `_toc.yml` go to `sites/<key>/`, and a file the ledger records goes to its pool path. For the three-way merge, each file's base (the file at the pull request's merge base, from `--base-dir`, this repository or GitHub) is rewritten the same way and written as a blob. The report lists each file as applied, applied with conflicts, not applied, binary (a diff carries no binary content), or not ported, with the reason: the series' workflows, `environment.yml`, `myst.yml`, the bibliography, or a file no lecture uses. It never pushes or opens a pull request: the operator reviews the branch and opens it, with `Co-authored-by:` the pull request's author (`--commit` makes that commit when every file applied cleanly).
+
+| Command | What it does |
+| --- | --- |
+| `tools/port SERIES N` | Port the series' pull request N onto a new branch `port/SERIES-N` (`--branch NAME`, or `--here` for the current branch). Exit 0 when every file with a place in the pool applied cleanly, 1 when one needs a hand, 2 on an error. |
+| `tools/port SERIES N --dry-run` | Rewrite and check each file with `git apply -3 --check`; no branch, no change. |
+| `tools/port … --diff FILE --base-dir DIR` | Read the diff from a file and the bases from a checkout of the series at the merge base (its mirror at its pin, say), with no call to GitHub. |
+| `tools/port … --out DIR` | Write the rewritten patch, the files that did not apply and the JSON report to DIR (by default a new temporary folder, which the report names). |
 
 ## Running the bibliography merge
 
