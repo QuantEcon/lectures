@@ -725,3 +725,59 @@ def test_a_dropped_commit_alone_is_still_marked_in_the_issue(watched):
     assert watch(repo, series, "--issues").returncode == 2
     body = repo.issues()[0]["body"]
     assert f"- [ ] [`{stray[:7]}`]" in body and "**No longer on `main`" in body
+
+
+# --------------------------------------------------------------------------- #
+# After the review of 7036fe0                                                  #
+# --------------------------------------------------------------------------- #
+def test_an_untick_made_while_the_run_scans_is_kept_and_keeps_the_run_red(watched):
+    repo, series = watched
+    stray = series.commit({"lectures/a.md": "# A, edited\n"}, "Fix a typo")
+    assert watch(repo, series, "--issues").returncode == 1
+    unticked = repo.issues()[0]["body"]
+    repo.edit_issue(1, body=unticked.replace(f"- [ ] [`{stray[:7]}`]", f"- [x] [`{stray[:7]}`]"))  # before the run
+    data = json.loads(repo.store.read_text())
+    data["after_list"] = [{"number": 1, "body": unticked}]  # unticked once the run has read the issues
+    repo.store.write_text(json.dumps(data), encoding="utf-8")
+    res = watch(repo, series, "--issues")
+    assert f"- [ ] [`{stray[:7]}`]" in repo.issues()[0]["body"]
+    assert res.returncode == 1, res.stdout + res.stderr
+    # The untick holds the next night too.
+    assert watch(repo, series, "--issues").returncode == 1
+    assert f"- [ ] [`{stray[:7]}`]" in repo.issues()[0]["body"]
+
+
+def test_a_note_linking_a_commit_elsewhere_is_no_task(watched):
+    repo, series = watched
+    stray = series.commit({"lectures/a.md": "# A, edited\n"}, "Fix a typo")
+    assert watch(repo, series, "--issues").returncode == 1
+    body = repo.issues()[0]["body"].replace(f"- [ ] [`{stray[:7]}`]", f"- [x] [`{stray[:7]}`]")
+    # Notes a maintainer adds: one shaped like a task but linking the pool's commit, one plain.
+    pool_sha = "d" * 40
+    notes = (f"- [ ] [`{pool_sha[:7]}`](https://github.com/test/lectures/commit/{pool_sha}) the port\n"
+             f"- [ ] ported in https://github.com/test/lectures/commit/{pool_sha}")
+    repo.edit_issue(1, body=body.replace("\n\nLast seen", f"\n{notes}\n\nLast seen"))
+    res = watch(repo, series, "--issues")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "No longer on" not in repo.issues()[0]["body"]
+
+
+def test_the_open_issue_decides_and_a_closed_ones_tick_counts_for_what_it_alone_lists(watched):
+    repo, series = watched
+    stray = series.commit({"lectures/a.md": "# A, edited\n"}, "Fix a typo")
+    assert watch(repo, series, "--issues").returncode == 1
+    unticked = repo.issues()[0]["body"]
+    ticked = unticked.replace(f"- [ ] [`{stray[:7]}`]", f"- [x] [`{stray[:7]}`]")
+    marker = "\n\n<!-- relay-check: watch:programming -->"
+    data = json.loads(repo.store.read_text())
+    data["issues"][0].update(body=ticked, state="closed")
+    # A second issue a person opened, listing the commit unticked: the open one decides.
+    data["issues"].append({"number": 2, "title": "a copy", "body": unticked, "state": "open",
+                           "labels": ["cutover-watch"], "comments": []})
+    repo.store.write_text(json.dumps(data), encoding="utf-8")
+    assert watch(repo, series, "--print-issues").returncode == 1
+    # The open one lists nothing: the closed one's tick counts.
+    repo.edit_issue(2, body="nothing listed" + marker)
+    res = watch(repo, series, "--issues")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert f"- [x] [`{stray[:7]}`]" in repo.issues()[1]["body"]

@@ -119,9 +119,6 @@ DIFF_ROWS_CAP = 100
 DIFF_LABEL = "relay"
 WATCH_LABEL = "cutover-watch"
 MARKER_RE = re.compile(r"<!-- relay-check: ((?:diff|watch):[A-Za-z0-9_.-]+) -->")
-TICK_RE = re.compile(r"^\s*[-*] \[[xX]\] .*?/commit/([0-9a-f]{40})\b")
-UNTICKED_RE = re.compile(r"^\s*[-*] \[ \] .*?/commit/([0-9a-f]{40})\b")
-LISTED_RE = re.compile(r"^\s*[-*] \[[ xX]\] (.*?/commit/([0-9a-f]{40})\b.*)$")
 GONE_NOTE = "**No longer on"
 
 
@@ -611,31 +608,52 @@ def watch_body(r: dict, ticked: set) -> str:
     return "\n".join(parts)
 
 
-def ticks_of(body) -> set:
-    return {m.group(1) for line in str(body or "").splitlines() for m in [TICK_RE.match(line)] if m}
+def tasks_in(body, repo: str) -> dict:
+    """``{sha: (ticked, text)}``, in order, for each task in an issue body: a
+    list item whose checkbox is followed by the link to one of the series'
+    own commits, as the watch writes it (``commit_item``). Any other line,
+    a note linking a commit in another repository included, is no task. The
+    first task for a commit decides."""
+    pattern = re.compile(r"^\s*[-*] \[([ xX])\] (\[`[0-9a-f]{7,40}`\]\(https://github\.com/" + re.escape(repo)
+                         + r"/commit/([0-9a-f]{40})\).*)$")
+    out = {}
+    for line in str(body or "").splitlines():
+        m = pattern.match(line)
+        if m and m.group(3) not in out:
+            out[m.group(3)] = (m.group(1) != " ", m.group(2))
+    return out
 
 
-def unticked_of(issues) -> set:
+def task_states(issues, repo: str) -> dict:
+    """``{sha: (ticked, text)}`` for every commit a series' watch issues hold
+    a task for, each decided by the open issue first, then the oldest."""
+    out = {}
+    for it in sorted(issues, key=lambda i: (i["state"].lower() != "open", i["number"])):
+        for sha, state in tasks_in(it.get("body"), repo).items():
+            out.setdefault(sha, state)
+    return out
+
+
+def ticks_of(issues, repo: str) -> set:
+    return {sha for sha, (ticked, _) in task_states(issues, repo).items() if ticked}
+
+
+def unticked_of(issues, repo: str) -> set:
     """The commits a series' watch issues list and no one has ticked."""
-    listed = {m.group(1) for it in issues for line in str(it.get("body") or "").splitlines()
-              for m in [UNTICKED_RE.match(line)] if m}
-    return listed - set().union(*(ticks_of(it.get("body")) for it in issues))
+    return {sha for sha, (ticked, _) in task_states(issues, repo).items() if not ticked}
 
 
-def listed_missing(found, scanned: set, branch: str):
+def listed_missing(found, scanned: set, branch: str, repo: str):
     """The commits a series' watch issues list that the scan no longer finds
     on the default branch, each with its task's text (the open issue's
     first), marked as gone."""
-    out = {}
-    for it in sorted(found, key=lambda i: (i["state"].lower() != "open", i["number"])):
-        for line in str(it.get("body") or "").splitlines():
-            m = LISTED_RE.match(line)
-            if m and m.group(2) not in scanned and m.group(2) not in out:
-                text = m.group(1)
-                if GONE_NOTE not in text:
-                    text += f" {GONE_NOTE} `{branch}`: the series' history was rewritten.**"
-                out[m.group(2)] = text
-    return [{"sha": sha, "text": text} for sha, text in out.items()]
+    out = []
+    for sha, (_, text) in task_states(found, repo).items():
+        if sha not in scanned:
+            if GONE_NOTE not in text:
+                text += f" {GONE_NOTE} `{branch}`: the series' history was rewritten.**"
+            out.append({"sha": sha, "text": text})
+    return out
 
 
 def tasks_of(r: dict) -> set:
@@ -645,11 +663,13 @@ def tasks_of(r: dict) -> set:
 
 def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
     """Open, update or reopen the issue of each series with a flagged commit,
-    keeping its ticks: those read before the scan (``ticks``) and those the
-    issue holds when it is read again just before its update, which are
-    added to ``ticks``, so a tick is never removed and the run's result
-    counts it. A series with no task gets no issue, and an issue of its is
-    left as it is."""
+    keeping its ticks. The issue is read again just before its update, and
+    that read decides the state of each commit it lists, ticked or not, so
+    a tick or an untick made while the run scanned the series is kept;
+    the ticks read before the scan (``ticks``) decide only for a commit it
+    does not list. ``ticks`` is updated to match, so the run's result counts
+    what the issue holds. A series with no task gets no issue, and an issue
+    of its is left as it is."""
     flagged = [r for r in results if not r.get("error") and tasks_of(r)]
     if not flagged:
         print("issues: nothing flagged, nothing to change")
@@ -665,7 +685,9 @@ def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
             fresh = json.loads(gh(["issue", "view", str(keep["number"]), "--repo", repo, "--json", "body,state"])
                                or "{}")
             keep = {**keep, "body": fresh.get("body", keep.get("body")), "state": fresh.get("state", keep["state"])}
-            ticked = ticked | (ticks_of(keep["body"]) & tasks_of(r))
+            now = tasks_in(keep["body"], r["repo"])
+            ticked = ({sha for sha in ticked if sha not in now}
+                      | {sha for sha, (is_ticked, _) in now.items() if is_ticked}) & tasks_of(r)
             ticks[r["series"]] = ticked
         body = watch_body(r, ticked)
         if keep is None:
@@ -673,7 +695,7 @@ def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
                       "--body-file", "-"], input_text=body)
             done.append(f"opened {out.strip()} ({r['series']})")
             continue
-        listed = {m.group(1) for m in re.finditer(r"/commit/([0-9a-f]{40})", keep.get("body") or "")}
+        listed = set(tasks_in(keep.get("body"), r["repo"]))
         if keep["state"].lower() != "open":
             if tasks_of(r) <= ticked and listed >= tasks_of(r):
                 done.append(f"left #{keep['number']} closed ({r['series']}: every commit ticked)")
@@ -768,7 +790,7 @@ def cmd_watch(args, api=None) -> int:
         if not s["mark"]:
             continue
         start, end = window(s, through, k)
-        open_ = unticked_of((existing or {}).get(f"watch:{k}") or [])
+        open_ = unticked_of((existing or {}).get(f"watch:{k}") or [], s["repo"])
         if args.series:
             if k in args.series:
                 keys.append(k)
@@ -799,8 +821,9 @@ def cmd_watch(args, api=None) -> int:
     for r in results:
         if existing is not None and not r.get("error"):
             found = existing.get(f"watch:{r['series']}") or []
-            r["missing"] = listed_missing(found, {c["sha"] for c in r["flagged"] + r["delivered"]}, r["branch"])
-            ticks[r["series"]] = set().union(*(ticks_of(it.get("body")) for it in found)) & tasks_of(r)
+            r["missing"] = listed_missing(found, {c["sha"] for c in r["flagged"] + r["delivered"]}, r["branch"],
+                                          r["repo"])
+            ticks[r["series"]] = ticks_of(found, r["repo"]) & tasks_of(r)
     if args.print_issues:
         for r in results:
             if not r.get("error") and tasks_of(r):
