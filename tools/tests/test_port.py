@@ -802,3 +802,51 @@ def test_a_port_that_stages_nothing_is_not_committed(make_repo, tmp_path):
     assert git(repo.root, "log", "--format=%s", "-1").strip() == "a pool edit"
     assert report(repo)["commit"] is None
     assert any("nothing is staged" in w for w in report(repo)["warnings"])
+
+
+# --------------------------------------------------------------------------- #
+# The review of the fixes for Copilot's comments                              #
+# --------------------------------------------------------------------------- #
+def test_a_404_elsewhere_in_an_error_is_no_404(tmp_path, monkeypatch):
+    # Only gh's own "(HTTP 404)" says the file is not there; a 502 naming a
+    # path with 404 in it stops the run like any other failure.
+    stub = tmp_path / "bin" / "gh"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\necho \"gh: Server Error (HTTP 502) reading lectures/err404.md\" >&2\nexit 1\n",
+                    encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(PORT.PortError) as caught:
+        PORT.gh("api", "repos/o/r/contents/lectures/err404.md")
+    assert not isinstance(caught.value, PORT.GitHubNotFound)
+
+
+def test_a_port_that_stages_nothing_says_its_branch_is_empty(make_repo, tmp_path):
+    repo = ported_repo(make_repo, extra_pool_edit=("Some prose 5.", "Some prose five."))
+    diff = pull_request(tmp_path, ("Some prose 5.", "Some prose five."))
+
+    res = port(repo, diff, "--commit", "--co-author", "A Person <1+a@users.noreply.github.com>")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert report(repo)["outcome"] == "nothing-to-commit"
+    assert "are staged" not in res.stdout
+    last = res.stdout.strip().splitlines()[-1]
+    assert "the branch port/programming-7 is empty" in last
+    assert "`git switch - && git branch -D port/programming-7`" in last
+
+
+@pytest.mark.parametrize("args, pool_edit, outcome, staged_line", [
+    ((), None, "staged", True),
+    (("--commit", "--co-author", "A Person <1+a@users.noreply.github.com>"), None, "committed", False),
+    ((), ("Some prose 5.", "Some prose V."), "needs-hand", True),  # a conflict, left in the index
+    (("--dry-run",), None, "dry-run", False),
+])
+def test_the_report_says_how_the_port_ended(make_repo, tmp_path, args, pool_edit, outcome, staged_line):
+    repo = ported_repo(make_repo, extra_pool_edit=pool_edit)
+    diff = pull_request(tmp_path, ("Some prose 5.", "Some prose five."))
+
+    res = port(repo, diff, *args)
+
+    assert report(repo)["outcome"] == outcome
+    assert ("The applied changes are staged" in res.stdout) == staged_line
+    assert "is empty" not in res.stdout

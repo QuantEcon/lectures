@@ -104,6 +104,9 @@ Usage
   staged for the operator.
 * ``--diff FILE`` reads the diff from FILE (``-``: standard input) instead of
   GitHub; the bases then come only from ``--base-dir`` and this repository.
+* The report's ``outcome`` is ``committed``, ``staged`` (left for the
+  operator), ``nothing-to-commit`` (the new branch is then empty, and the
+  last line says how to delete it), ``needs-hand`` or ``dry-run``.
 * ``--out DIR`` is where the rewritten patch (``port.patch``), the files that
   did not apply (``failed.patch``: each rewritten where that is safe, else as
   the pull request gives it) and the report (``report.json``) are written;
@@ -1174,13 +1177,15 @@ def run(args) -> int:
     needs_hand = any(it.status in ("conflicts", "failed", "binary", "by hand") for it in items)
     applied = [it for it in items if it.status == "applied"]
 
+    # Anything in the index: a change, or a conflict's unmerged path.
+    staged = not args.dry_run and git("diff", "--cached", "--quiet", check=False).returncode != 0
     committed = None
     if args.commit and not args.dry_run:
         if needs_hand:
             warnings.append("not committed: a file needs a hand (above)")
         elif not applied:
             warnings.append("not committed: nothing in the pull request has a place in the pool")
-        elif git("diff", "--cached", "--quiet", check=False).returncode == 0:
+        elif not staged:
             warnings.append("not committed: nothing is staged, so the pool already has these changes (or they "
                             "rewrite to its text as it is)")
         else:
@@ -1195,6 +1200,17 @@ def run(args) -> int:
             git("commit", "-q", "-F", "-", input=encode(commit_message(pool.repo, args.pr, pr.title if pr else "", co)))
             committed = decode(git("rev-parse", "HEAD").stdout).strip()
     report["commit"] = committed
+    if args.dry_run:
+        outcome = "dry-run"
+    elif committed:
+        outcome = "committed"
+    elif needs_hand:
+        outcome = "needs-hand"
+    elif staged:
+        outcome = "staged"
+    else:
+        outcome = "nothing-to-commit"
+    report["outcome"] = outcome
     (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     title = f" ({pr.title})" if pr and pr.title else ""
@@ -1221,9 +1237,12 @@ def run(args) -> int:
     print("Result: " + ", ".join(f"{n} {s}" for s, n in counts.items()) if counts else "Result: an empty diff")
     if committed:
         print(f"Committed {committed[:12]} on {branch}.")
-    elif applied and not args.dry_run:
+    elif staged:
         print("The applied changes are staged: review, resolve what is left, and commit.")
     print(f"Wrote {out}/port.patch" + (", failed.patch" if failed else "") + " and report.json")
+    if new_branch and not committed and not staged:
+        print(f"Nothing is staged, so the branch {new_branch} is empty (its base, nothing more): delete it with "
+              f"`git switch - && git branch -D {new_branch}`.")
     return 1 if needs_hand else 0
 
 
