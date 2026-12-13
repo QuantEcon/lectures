@@ -95,6 +95,7 @@ The repository is organised around three layers.
 │   ├── consumer-expected # a consumer site's (dp's) expected differences, generated from its sources for site-compare
 │   ├── shadow        # a shadow build's reference (the release, or the series' own build), lag, archives, environment delta and summary; the nightly detect; the standing issue's comment
 │   ├── relay         # the relay's transform: a site's state in the pool as its series' lectures/ tree, and its diff with the series
+│   ├── port          # a series' open pull request ported into the pool: its diff with the forward rewrites, applied with git apply -3
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
     ├── all-checks.yml   # every pull request and push to main: waits for every other workflow run on the commit and passes only if each passed; the one check for branch protection to require
@@ -298,6 +299,17 @@ After a series cuts over, its own repository keeps receiving its `lectures/` fol
 | `tools/relay … --at COMMIT` | Read the pool, the sites and the ledger at a commit instead of the working tree. |
 | `tools/relay diff SITE --at COMMIT --against DIR --delivered REV` | The check after a delivery: DIR, a checkout of the series, holds a delivery of the tree at pool commit COMMIT, made on the series' commit REV, which is the base. `--at` is required: read at a later pool commit, a change since the delivery would read as a bypass. No difference in a file the tree holds is explained, since the delivery wrote each: it is `bypassed`, a commit that did not come through the relay. Only the files the tree holds are checked: a page added beside them, or a file no delivered page names, is listed as left as it is, not as a difference. An empty COMMIT or REV stops the run. |
 | `tools/relay … --base DIR --base-at REV` | Read the series' bibliography and spellings from a checkout's history at REV instead of its working tree: after a cutover, the series' commit a delivery was made from, so the check after a delivery does not read them from the tree it checks. |
+
+## Porting a series' pull request
+
+At a series' cutover, each of its open pull requests the owner marks "port after the switch" moves here (the cutover checklist's A3, QuantEcon/project-monorepo#82). [`tools/port`](tools/port) takes the pull request's diff (`gh pr diff`), rewrites its paths and asset references forward into the pool's layout, the same rewrites the pool made when it promoted the series' files, and applies it file by file with `git apply -3` on a new branch, `port/<series>-<N>`. A lecture keeps its path, and every line of its hunks takes its ledger entry's `rewrites`; a reference an added line makes that they do not cover is found and placed as `tools/promote` would place it. A site page, `_config.yml` and `_toc.yml` go to `sites/<key>/`, and a file the ledger records goes to its pool path. For the three-way merge, each file's base (the file at the pull request's merge base, from `--base-dir`, this repository or GitHub) is rewritten the same way and written as a blob. The report lists each file as applied, applied with conflicts, not applied, binary (a diff carries no binary content), or not ported, with the reason: the series' workflows, `environment.yml`, `myst.yml`, the bibliography, or a file no lecture uses. It never pushes or opens a pull request: the operator reviews the branch and opens it, with `Co-authored-by:` the pull request's author (`--commit` makes that commit when every file applied cleanly).
+
+| Command | What it does |
+| --- | --- |
+| `tools/port SERIES N` | Port the series' pull request N onto a new branch `port/SERIES-N` (`--branch NAME`, or `--here` for the current branch). Exit 0 when every file with a place in the pool applied cleanly, 1 when one needs a hand, 2 on an error. |
+| `tools/port SERIES N --dry-run` | Rewrite and check each file with `git apply -3 --check`; no branch, no change. |
+| `tools/port … --diff FILE --base-dir DIR` | Read the diff from a file and the bases from a checkout of the series at the merge base (its mirror at its pin, say), with no call to GitHub. |
+| `tools/port … --out DIR` | Write the rewritten patch, the files that did not apply and the JSON report to DIR (by default a new temporary folder, which the report names). |
 
 ## Running the bibliography merge
 

@@ -1,0 +1,1076 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml"]
+# ///
+"""tools/port — a series' open pull request, ported into the pool.
+
+At a series' cutover its open pull requests move here: each one the owner
+marks "port after the switch" is applied to a branch of QuantEcon/lectures
+and opened as a pool pull request (the cutover checklist's A3,
+QuantEcon/project-monorepo#82 step 1). This tool is that port. It takes the
+pull request's diff (``gh pr diff``), rewrites its paths and asset
+references forward into the pool's layout, the same rewrites the pool made
+when it promoted the series' files, and applies it with ``git apply -3``,
+file by file, to a new branch of this repository. It reports, file by file,
+what applied, what applied with conflicts, what did not apply, and what has
+no place in the pool. It never pushes, never opens a pull request and never
+writes to the series.
+
+Where each file goes (a path in the series' repository, left; in this one,
+right):
+
+* ``lectures/<slug>.md``, a lecture: ``lectures/<slug>.md`` (pool paths equal
+  series paths), with its asset references rewritten, below;
+* ``lectures/<page>.md`` for a site page (``tools/promote``'s
+  ``SITE_PAGES``: intro, status, troubleshooting, ...): ``sites/<key>/``;
+* ``lectures/_config.yml`` and ``lectures/_toc.yml``: ``sites/<key>/``. The
+  site's file is the series' own plus its ``# site addition`` lines, and
+  the three-way merge keeps those;
+* a file the ledger (``sync/ledger.yml``) records the series' copy of, as a
+  row of an asset's ``sources`` (before the switch) or ``old_paths`` (after
+  it): the asset's pool path. A row marked ``differs: true`` is a different
+  file under the name, so the change has no place in the pool;
+* a file under ``lectures/_static/`` the site keeps (``sites/<key>/_static/``,
+  the branding and its pages' files): there;
+* any other file under ``lectures/`` the pool holds at the same path: there;
+* a file the pull request adds under ``lectures/`` that a lecture in it
+  names: where ``tools/promote`` would place it (``plan_destination``:
+  ``_static/<slug>/`` for one lecture's file, ``_static/_shared/`` for a
+  shared one);
+* anything else is not ported, and the report says why: the series'
+  workflows and other files outside ``lectures/`` (``environment.yml``: the
+  pool's is ``_base/update/environment.yml``, every site's), the
+  bibliography (the pool's is ``tools/bib-merge``'s output), and a file no
+  pool lecture uses and no lecture in the pull request names.
+
+The forward rewrites. A pool lecture is its series' copy with the ledger
+entry's ``rewrites`` applied: an ordered list of literal replacements, each
+one non-rescanning ``str.replace`` pass. Every line of a lecture's hunks
+(context, removed and added) gets those rewrites, so its context and removed
+lines read as the pool's text does. A reference an added line makes that the
+recorded rewrites do not cover (a new figure, or another spelling of a known
+one) is found as promote finds one (``extract_refs``, over the whole lecture
+as the pull request leaves it when its base is in hand, or over the hunks'
+text otherwise), resolved to its pool path as above, and rewritten in the
+added lines, longest first, with promote's ordering check. A reference that
+resolves to no file in the pool or the pull request is left as written and
+reported.
+
+The three-way base. ``git apply -3`` merges a file only when it holds the
+blob the patch was made against. For each file the tool fetches that base
+(the file at the pull request's merge base: from ``--base-dir``, a checkout
+of the series there, such as its mirror at its pin; else from this
+repository's own objects, where a pool file is byte for byte the series';
+else from GitHub), checks it against the patch's ``index`` line, applies the
+same forward rewrites to it, writes it as a blob, and names it in the
+rewritten patch's ``index`` line. A patch that does not apply to its own
+rewritten base stops that file: the rewrite would be wrong. A file whose base
+cannot be found and whose lines a rewrite changed loses its ``index`` line,
+so git applies it directly and never merges against a base the hunks no
+longer match.
+
+Usage
+-----
+    tools/port SERIES PR [--branch NAME | --here] [--dry-run] [--commit]
+               [--diff FILE] [--base-dir DIR] [--out DIR] [--co-author TEXT]
+
+    tools/port programming 625     # port QuantEcon/lecture-python-programming#625
+                                   # onto a new branch port/programming-625
+    tools/port programming 625 --dry-run   # rewrite and check, change nothing
+
+* ``SERIES`` is a key of ``sync/manifest.yml``, whose ``repo`` the pull
+  request is read from (``gh pr view``, ``gh pr diff``, ``gh api``).
+* ``--branch NAME`` names the new branch, made at ``HEAD`` (default
+  ``port/<series>-<PR>``); ``--here`` applies on the current branch instead.
+  The working tree must be clean either way.
+* ``--dry-run`` makes no branch and changes no file: each file is checked
+  with ``git apply -3 --check``. It still writes the rewritten bases as
+  blobs (unreferenced objects, which ``git gc`` prunes), so the check can
+  merge.
+* ``--commit`` commits the port when every file with a place in the pool
+  applied cleanly, with the pull request's author as ``Co-authored-by:``
+  (their GitHub no-reply address; ``--co-author`` gives the trailer's value
+  instead). Without it, or when something needs a hand, the changes are left
+  staged for the operator.
+* ``--diff FILE`` reads the diff from FILE (``-``: standard input) instead of
+  GitHub; the bases then come only from ``--base-dir`` and this repository.
+* ``--out DIR`` is where the rewritten patch (``port.patch``), the files that
+  did not apply (``failed.patch``) and the report (``report.json``) are
+  written; by default a new temporary folder, which the report names.
+
+Exit status: 0 when every file with a place in the pool applied cleanly
+(files with none are reported, and change nothing); 1 when a file applied
+with conflicts, did not apply, or is binary (a diff carries no binary
+content: the report gives the command that fetches it); 2 on an error (a
+usage error, a dirty tree, a branch that exists, a failed ``gh`` call).
+
+Before the series' switch the pool still takes its lectures from the series
+(``tools/promote --refresh``), so a port then is a rehearsal: the report
+says so.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+
+
+def load_tool(name: str, module: str):
+    loader = importlib.machinery.SourceFileLoader(module, str(TOOLS / name))
+    spec = importlib.util.spec_from_loader(module, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+PROMOTE = load_tool("promote", "qe_port_promote")
+
+NULL = "/dev/null"
+ZERO_ID = re.compile(r"^0+$")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+INDEX_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)(.*)$")
+# The kinds promote matches by pattern alone: one that resolves to no file is
+# not a file reference, so it is left without a word.
+PATTERN_KINDS = ("link", "code-str")
+CLOSING_RE = re.compile(
+    r"(?i)(?<![\w-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![\w-])\s*:?\s*(?=(?:[\w.-]+/[\w.-]+)?#\d)"
+)
+BARE_REF_RE = re.compile(r"(?<![\w/.&#-])#(\d+)\b")
+
+ENVIRONMENT_NOTE = (
+    "the series' environment: the pool's is _base/update/environment.yml, which every site builds in, "
+    "so a change to it is ported by hand, if at all"
+)
+GITHUB_NOTE = "the series' own GitHub configuration: the pool has none for a series"
+OUTSIDE_NOTE = "outside lectures/: the pool takes only a series' lectures/ folder"
+BIB_NOTE = (
+    "the bibliography: the pool's is tools/bib-merge's output from sync/bib.yml's series, never edited by "
+    "hand, so an entry is added there by hand"
+)
+MYST_NOTE = (
+    "Jupyter Book 2's configuration: the pool builds on Jupyter Book 1 from sites/<key>/_config.yml and "
+    "_toc.yml, so it has no counterpart"
+)
+ORPHAN_NOTE = "not in the pool: no pool lecture uses this file, and no lecture in the pull request names it"
+
+
+class PortError(Exception):
+    """The port cannot be made: the run stops (exit 2)."""
+
+
+# --------------------------------------------------------------------------- #
+# The diff                                                                    #
+# --------------------------------------------------------------------------- #
+def split_lines(text: str):
+    """``text`` in lines, each keeping its ``\\n`` (the last one may have
+    none). Only ``\\n`` ends a line, as in git: ``str.splitlines`` would also
+    split at a carriage return or a form feed inside a lecture's line."""
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [p + "\n" for p in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
+class Hunk:
+    """One hunk: its ``@@`` line (line end included), where it starts in the
+    base and how long it is on each side, and its lines, ``[op, text]`` with
+    op one of " ", "-", "+" and text keeping its line end unless the file
+    ends without one."""
+
+    def __init__(self, header: str, old_start: int, old_len: int, new_len: int, lines: list):
+        self.header, self.old_start, self.old_len, self.new_len, self.lines = header, old_start, old_len, new_len, lines
+
+
+class FilePatch:
+    """One file's section of the diff: its raw header lines (``diff --git``
+    first), its series paths before and after (None for a new or deleted
+    file), its ``index`` line's ids and what follows them (a mode), its
+    hunks, whether it is binary, and why it cannot be ported as it is."""
+
+    def __init__(self, header: list, old: Optional[str], new: Optional[str]):
+        self.header, self.old, self.new = header, old, new
+        self.old_id = self.new_id = self.index_tail = ""
+        self.hunks = []
+        self.binary = False
+        self.problem = ""
+
+    @property
+    def path(self) -> str:
+        return self.new or self.old or ""
+
+
+def strip_prefix(path: str, prefix: str):
+    path = path.rstrip("\n").split("\t", 1)[0]
+    if path == NULL:
+        return None
+    if path.startswith('"'):
+        raise ValueError("a quoted path")
+    if not path.startswith(prefix):
+        raise ValueError(f"a path without its {prefix} prefix")
+    return path[len(prefix):]
+
+
+def git_line_paths(line: str):
+    """The two paths of a ``diff --git a/X b/Y`` line when they are one path
+    (the usual case), else None (the ``---``/``+++`` or rename lines say)."""
+    rest = line[len("diff --git "):].rstrip("\n")
+    if rest.startswith('"'):
+        raise ValueError("a quoted path")
+    if (len(rest) - 5) % 2 == 0:
+        n = (len(rest) - 5) // 2
+        a, b = rest[2:2 + n], rest[n + 5:]
+        if rest == f"a/{a} b/{b}" and a == b:
+            return a
+    return None
+
+
+def parse_diff(text: str):
+    """The file sections of a git diff (``gh pr diff``'s output), in order."""
+    lines = split_lines(text)
+    sections, current = [], None
+    for line in lines:
+        if line.startswith("diff --git "):
+            current = [line]
+            sections.append(current)
+        elif current is not None:
+            current.append(line)
+        elif line.strip():
+            raise PortError(f"the diff does not start with a `diff --git` line: {line.rstrip()!r}")
+    return [parse_section(s) for s in sections]
+
+
+def parse_section(lines):
+    fp = FilePatch(header=[], old=None, new=None)
+    i = 0
+    try:
+        same = git_line_paths(lines[0])
+    except ValueError as exc:
+        same = None
+        fp.problem = f"{exc} in its `diff --git` line: port it by hand"
+    fp.old = fp.new = same
+    seen_minus = seen_plus = False
+    while i < len(lines) and not lines[i].startswith("@@"):
+        line = lines[i]
+        fp.header.append(line)
+        try:
+            if line.startswith("--- "):
+                fp.old, seen_minus = strip_prefix(line[4:], "a/"), True
+            elif line.startswith("+++ "):
+                fp.new, seen_plus = strip_prefix(line[4:], "b/"), True
+            elif line.startswith(("rename from ", "copy from ")):
+                fp.old = line.split(" from ", 1)[1].rstrip("\n")
+            elif line.startswith(("rename to ", "copy to ")):
+                fp.new = line.split(" to ", 1)[1].rstrip("\n")
+            elif line.startswith("new file mode"):
+                fp.old = None
+            elif line.startswith("deleted file mode"):
+                fp.new = None
+        except ValueError as exc:
+            fp.problem = f"{exc}: port it by hand"
+        m = INDEX_RE.match(line.rstrip("\n"))
+        if m:
+            fp.old_id, fp.new_id, fp.index_tail = m.group(1), m.group(2), m.group(3)
+        if line.startswith(("Binary files ", "GIT binary patch")):
+            fp.binary = True
+        i += 1
+    if not (seen_minus or seen_plus) and same is None and not fp.problem and not (fp.old or fp.new):
+        fp.problem = "its paths cannot be read from its header: port it by hand"
+    hunk, old_left, new_left = None, 0, 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        m = HUNK_RE.match(line)
+        if m:
+            hunk = Hunk(header=line, old_start=int(m.group(1)),
+                        old_len=int(m.group(2)) if m.group(2) is not None else 1,
+                        new_len=int(m.group(4)) if m.group(4) is not None else 1, lines=[])
+            old_left, new_left = hunk.old_len, hunk.new_len
+            fp.hunks.append(hunk)
+            continue
+        if line.startswith("\\"):
+            if hunk is not None and hunk.lines and hunk.lines[-1][1].endswith("\n"):
+                hunk.lines[-1][1] = hunk.lines[-1][1][:-1]
+            continue
+        if hunk is None or (old_left <= 0 and new_left <= 0):
+            # Past the last hunk's line counts: only a blank line (the end of
+            # the output) may be there.
+            if line.strip():
+                fp.problem = fp.problem or f"a line outside every hunk ({line.rstrip()!r}): port it by hand"
+            continue
+        # An empty context line written without its space is still one.
+        op, rest = (" ", line) if line == "\n" else (line[0], line[1:])
+        if op not in " -+":
+            fp.problem = fp.problem or f"a hunk line that is not context, removed or added: {line.rstrip()!r}"
+            continue
+        hunk.lines.append([op, rest])
+        old_left -= op in " -"
+        new_left -= op in " +"
+    for h in fp.hunks:
+        old = sum(1 for op, _ in h.lines if op in " -")
+        new = sum(1 for op, _ in h.lines if op in " +")
+        if (old, new) != (h.old_len, h.new_len):
+            fp.problem = fp.problem or f"a hunk whose line counts do not match its header ({h.header.rstrip()})"
+    return fp
+
+
+def hunk_text(hunks) -> str:
+    out = []
+    for h in hunks:
+        out.append(h.header)
+        for op, text in h.lines:
+            if text.endswith("\n"):
+                out.append(op + text)
+            else:
+                out.append(op + text + "\n\\ No newline at end of file\n")
+    return "".join(out)
+
+
+def apply_hunks(base: str, hunks, where="") -> str:
+    """``base`` with ``hunks`` applied exactly where their headers say: every
+    context and removed line must be the base's. The check behind the
+    rewritten patch, and the pull request's version of a lecture."""
+    lines = split_lines(base)
+    out, pos = [], 0
+    for h in hunks:
+        start = h.old_start if h.old_len == 0 else h.old_start - 1
+        if start < pos or start > len(lines):
+            raise PortError(f"{where}: a hunk ({h.header.rstrip()}) is out of place in its base")
+        out.extend(lines[pos:start])
+        pos = start
+        for op, text in h.lines:
+            if op in " -":
+                if pos >= len(lines) or lines[pos] != text:
+                    raise PortError(f"{where}: a hunk ({h.header.rstrip()}) does not match its base")
+                if op == " ":
+                    out.append(text)
+                pos += 1
+            else:
+                out.append(text)
+    out.extend(lines[pos:])
+    return "".join(out)
+
+
+def blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def encode(text: str) -> bytes:
+    return text.encode("utf-8", "surrogateescape")
+
+
+def decode(data: bytes) -> str:
+    return data.decode("utf-8", "surrogateescape")
+
+
+# --------------------------------------------------------------------------- #
+# Where a series file goes in the pool                                        #
+# --------------------------------------------------------------------------- #
+class Place:
+    """Where a series file goes: its kind (lecture, page, site, file,
+    new-file, or none), its path in this repository (None for none), and a
+    note (for none, why)."""
+
+    def __init__(self, kind: str, path: Optional[str], note: str = ""):
+        self.kind, self.path, self.note = kind, path, note
+
+
+class Pool:
+    """The pool's records for one series: its stanza in the manifest, the
+    ledger's lectures and files, and the site's folder."""
+
+    def __init__(self, key: str, lectures: dict, assets: dict, root: Path = ROOT, repo: str = "",
+                 consumer: bool = False, mark=None):
+        self.key = key
+        self.root = root
+        self.repo = repo
+        self.consumer = consumer
+        self.mark = mark
+        self.lectures, self.assets = lectures, assets
+        self.files = {}  # the series' path of a file -> (its pool path, differs)
+        for pool_path, meta in sorted(self.assets.items()):
+            if not isinstance(meta, dict):
+                continue
+            for field_name in ("sources", "old_paths"):
+                for row in meta.get(field_name) or []:
+                    if isinstance(row, dict) and row.get("series") == key and isinstance(row.get("path"), str):
+                        self.files.setdefault(row["path"], (pool_path, bool(row.get("differs"))))
+        self.site = f"sites/{key}"
+
+    @classmethod
+    def load(cls, key: str):
+        """The series' records in this repository."""
+        series = PROMOTE.manifest_series()
+        if key not in series:
+            raise PortError(f"no series {key!r} in sync/manifest.yml (the series are {', '.join(series)})")
+        cfg = series[key] or {}
+        lectures, assets = PROMOTE.load_ledger()
+        return cls(key, lectures, assets, ROOT, repo=cfg.get("repo") or "",
+                   consumer=cfg.get("class") == PROMOTE.CONSUMER_CLASS, mark=cfg.get(PROMOTE.CUTOVER_FIELD))
+
+    def entry(self, slug: str):
+        return self.lectures.get(f"lectures/{slug}.md")
+
+    def place(self, path: str, new_files=None) -> Place:
+        """Where the series' ``path`` (relative to its repository) goes."""
+        if path == "environment.yml":
+            return Place("none", None, ENVIRONMENT_NOTE)
+        if path.startswith(".github/"):
+            return Place("none", None, GITHUB_NOTE)
+        if not path.startswith("lectures/"):
+            return Place("none", None, OUTSIDE_NOTE)
+        rel = path[len("lectures/"):]
+        if rel in ("_config.yml", "_toc.yml"):
+            return Place("site", f"{self.site}/{rel}")
+        if rel == "myst.yml":
+            return Place("none", None, MYST_NOTE.replace("<key>", self.key))
+        if "/" not in rel and rel.endswith(".md"):
+            if rel[:-3] in PROMOTE.SITE_PAGES:
+                return Place("page", f"{self.site}/{rel}")
+            return Place("lecture", f"lectures/{rel}")
+        if posixpath.basename(rel) == PROMOTE.BIB_BASENAME:
+            return Place("none", None, BIB_NOTE)
+        hit = self.files.get(rel)
+        if hit is not None:
+            pool_path, differs = hit
+            if differs:
+                return Place("none", None, (
+                    f"the ledger records the series' {rel} as a different file from the pool's {pool_path} "
+                    "(`differs: true`), so its change has no place in the pool"))
+            return Place("file", f"lectures/{pool_path}")
+        if rel.startswith("_static/") and (self.root / self.site / rel).is_file():
+            return Place("site", f"{self.site}/{rel}")
+        if (self.root / "lectures" / rel).is_file():
+            return Place("file", path, "at the same path in both layouts")
+        if new_files and rel in new_files:
+            dest = new_files[rel]
+            if dest is None:
+                return Place("none", None, (
+                    "a new file no lecture in the pull request names: promote copies only what a lecture "
+                    "names, so it has no place in the pool"))
+            return Place("new-file", f"lectures/{dest}", "a new file, placed as tools/promote places one")
+        return Place("none", None, ORPHAN_NOTE)
+
+    def dest_of(self, src_rel: str, new_files):
+        """The pool path a lecture's reference to the series' ``src_rel``
+        becomes, or None when neither the pool nor the pull request holds it."""
+        hit = self.files.get(src_rel)
+        if hit is not None and not hit[1]:
+            return hit[0]
+        if src_rel in (new_files or {}) and new_files[src_rel] is not None:
+            return new_files[src_rel]
+        if (self.root / "lectures" / src_rel).is_file():
+            return src_rel
+        return None
+
+
+def lecture_refs(text: str, whole: bool):
+    """``(kind, literal, src_rel)`` for each file reference promote would see
+    in ``text``. ``whole``: ``text`` is a whole lecture, read as promote reads
+    one. Otherwise it is a hunk's lines, whose place inside or outside a code
+    cell is unknown, so they are read both ways."""
+    found = list(PROMOTE.extract_refs(text))
+    if not whole:
+        found += PROMOTE.extract_refs("```{code-cell} ipython3\n" + text + "\n```\n")
+    out, seen = [], set()
+    for kind, written in found:
+        if kind == "url":
+            at = written.find("/_static/")
+            literal, src_rel = written, written[at + 1:]
+        else:
+            literal = written.split("#", 1)[0]
+            if not literal or PROMOTE.SCHEME_RE.match(literal) or literal.startswith("#"):
+                continue
+            try:
+                src_rel = PROMOTE.to_src_rel(literal)
+            except PROMOTE.PromoteError:
+                continue
+            if kind == "link" and src_rel.endswith(".md"):
+                continue
+        if posixpath.basename(src_rel) == PROMOTE.BIB_BASENAME:
+            continue
+        if (literal, src_rel) not in seen:
+            seen.add((literal, src_rel))
+            out.append((kind, literal, src_rel))
+    return out
+
+
+def replay(text: str, rewrites) -> str:
+    """``rewrites`` (``[(from, to)]``) as promote applies them: in order, each
+    one non-rescanning ``str.replace`` pass."""
+    for frm, to in rewrites:
+        text = text.replace(frm, to)
+    return text
+
+
+def recorded_rewrites(entry):
+    pairs = []
+    for r in (entry or {}).get("rewrites") or []:
+        if isinstance(r, dict) and isinstance(r.get("from"), str) and isinstance(r.get("to"), str):
+            if "\n" in r["from"]:
+                raise PortError(f"a recorded rewrite spans lines ({r['from']!r}): the ledger is not as promote writes it")
+            pairs.append((r["from"], r["to"]))
+    return pairs
+
+
+def new_rewrites(refs, recorded, pool: Pool, new_files):
+    """promote's rewrites for the references the recorded ones do not cover,
+    ordered as ``build_rewrites`` orders them, and the references that
+    resolve nowhere. Raises PortError on an ordering hazard."""
+    froms = {f for f, _ in recorded}
+    pairs, unresolved = {}, []
+    for kind, literal, src_rel in refs:
+        if literal in froms:
+            continue
+        dest = pool.dest_of(src_rel, new_files)
+        if dest is None:
+            if kind not in PATTERN_KINDS:
+                unresolved.append(literal)
+            continue
+        if dest == literal:
+            continue
+        if literal in pairs and pairs[literal] != dest:
+            raise PortError(f"conflicting rewrites for {literal!r}: {pairs[literal]!r} and {dest!r}")
+        pairs[literal] = dest
+    ordered = sorted(pairs.items(), key=lambda kv: (-len(kv[0]), kv[0]))
+    for i, (_, to_i) in enumerate(ordered):
+        for frm_j, _ in ordered[i + 1:]:
+            if frm_j in to_i:
+                raise PortError(f"rewrite ordering hazard: {frm_j!r} occurs inside {to_i!r}")
+    for frm, _ in ordered:
+        for _, to in recorded:
+            if frm in to:
+                raise PortError(f"rewrite ordering hazard: {frm!r} occurs inside the recorded rewrite's {to!r}")
+    return ordered, unresolved
+
+
+def rewrite_hunks(hunks, recorded, new):
+    """The hunks with the recorded rewrites on every line and the new ones on
+    the added lines only: the pool's text never had them."""
+    out = []
+    for h in hunks:
+        lines = []
+        for op, text in h.lines:
+            text = replay(text, recorded)
+            if op == "+":
+                text = replay(text, new)
+            lines.append([op, text])
+        out.append(Hunk(header=h.header, old_start=h.old_start, old_len=h.old_len, new_len=h.new_len, lines=lines))
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# git and GitHub                                                              #
+# --------------------------------------------------------------------------- #
+def git(*args, input: bytes = None, check=True, root: Path = ROOT):
+    r = subprocess.run(["git", "-C", str(root), *args], input=input, capture_output=True)
+    if check and r.returncode != 0:
+        raise PortError(f"git {' '.join(args)} failed: {decode(r.stderr).strip()}")
+    return r
+
+
+def write_blob(data: bytes, root: Path = ROOT) -> str:
+    return decode(git("hash-object", "-w", "--stdin", input=data, root=root).stdout).strip()
+
+
+def gh(*args, raw=False):
+    try:
+        r = subprocess.run(["gh", *args], capture_output=True)
+    except FileNotFoundError:
+        raise PortError("the GitHub CLI (gh) is not installed: give the diff with --diff instead") from None
+    if r.returncode != 0:
+        raise PortError(f"gh {' '.join(args)} failed: {decode(r.stderr).strip()}")
+    return r.stdout if raw else decode(r.stdout)
+
+
+class PullRequest:
+    """The pull request as GitHub has it: its diff, its merge base and the
+    files there."""
+
+    def __init__(self, repo: str, number: int):
+        self.repo, self.number = repo, number
+        info = json.loads(gh("pr", "view", str(number), "-R", repo, "--json",
+                             "title,url,author,state,baseRefName,headRefOid"))
+        self.title = info.get("title") or ""
+        self.url = info.get("url") or ""
+        self.state = info.get("state") or ""
+        self.author = info.get("author") or {}
+        self.base_ref = info.get("baseRefName") or ""
+        self.head = info.get("headRefOid") or ""
+        self._merge_base = None
+
+    def diff(self) -> str:
+        return decode(gh("pr", "diff", str(self.number), "-R", self.repo, "--color", "never", raw=True))
+
+    @property
+    def merge_base(self) -> str:
+        if self._merge_base is None:
+            self._merge_base = gh("api", f"repos/{self.repo}/compare/{self.base_ref}...{self.head}",
+                                  "--jq", ".merge_base_commit.sha").strip()
+        return self._merge_base
+
+    def file_at(self, path: str, ref: str):
+        from urllib.parse import quote
+        try:
+            return gh("api", "-H", "Accept: application/vnd.github.raw",
+                      f"repos/{self.repo}/contents/{quote(path)}?ref={ref}", raw=True)
+        except PortError:
+            return None
+
+    def co_author(self):
+        login = self.author.get("login") or ""
+        if not login or self.author.get("is_bot") or login.startswith("app/"):
+            return None
+        user = json.loads(gh("api", f"users/{login}"))
+        return f"{user.get('name') or login} <{user['id']}+{login}@users.noreply.github.com>"
+
+
+class Bases:
+    """The blob each file's patch was made against, from the first source
+    that has it: ``--base-dir``, this repository's objects, GitHub."""
+
+    def __init__(self, base_dir: Path = None, pr: PullRequest = None, root: Path = ROOT):
+        self.base_dir, self.pr, self.root = base_dir, pr, root
+
+    def get(self, path: str, abbrev: str):
+        if not abbrev or ZERO_ID.match(abbrev):
+            return None, ""
+        if self.base_dir is not None:
+            f = self.base_dir / path
+            if f.is_file() and blob_id(f.read_bytes()).startswith(abbrev):
+                return f.read_bytes(), "--base-dir"
+        r = git("cat-file", "blob", abbrev, check=False, root=self.root)
+        if r.returncode == 0 and blob_id(r.stdout).startswith(abbrev):
+            return r.stdout, "this repository"
+        if self.pr is not None:
+            data = self.pr.file_at(path, self.pr.merge_base)
+            if data is not None and blob_id(data).startswith(abbrev):
+                return data, f"GitHub, at the merge base {self.pr.merge_base[:7]}"
+        return None, ""
+
+
+# --------------------------------------------------------------------------- #
+# The port                                                                    #
+# --------------------------------------------------------------------------- #
+class Item:
+    """One file of the port: its section, its places before and after, its
+    status (applied, conflicts, failed, binary, not ported) and why, its
+    rewritten section, where its three-way base came from, and its
+    rewrites (the recorded ones' count, the new ones)."""
+
+    def __init__(self, patch: FilePatch):
+        self.patch = patch
+        self.old = self.new = None
+        self.status = self.detail = self.text = self.base = ""
+        self.recorded = 0
+        self.new_pairs = []
+        self.unresolved = []
+
+    @property
+    def pool_path(self):
+        place = self.new or self.old
+        return place.path if place else None
+
+    def describe_paths(self):
+        p = self.patch
+        if p.old and p.new and p.old != p.new:
+            return f"{p.old} -> {p.new}"
+        return p.path
+
+
+def header_with(fp: FilePatch, old_pool, new_pool, index_line):
+    """The section's header with its paths in the pool's layout and its
+    ``index`` line replaced (dropped when ``index_line`` is None)."""
+    a = old_pool or new_pool
+    b = new_pool or old_pool
+    out = []
+    for line in fp.header:
+        if line.startswith("diff --git "):
+            out.append(f"diff --git a/{a} b/{b}\n")
+        elif line.startswith("--- "):
+            out.append(f"--- a/{old_pool}\n" if old_pool else f"--- {NULL}\n")
+        elif line.startswith("+++ "):
+            out.append(f"+++ b/{new_pool}\n" if new_pool else f"+++ {NULL}\n")
+        elif line.startswith(("rename from ", "copy from ")):
+            out.append(line.split(" from ", 1)[0] + f" from {old_pool}\n")
+        elif line.startswith(("rename to ", "copy to ")):
+            out.append(line.split(" to ", 1)[0] + f" to {new_pool}\n")
+        elif INDEX_RE.match(line.rstrip("\n")):
+            if index_line is not None:
+                out.append(index_line)
+        elif line.startswith("Binary files "):
+            out.append(f"Binary files {('a/' + old_pool) if old_pool else NULL} and "
+                       f"{('b/' + new_pool) if new_pool else NULL} differ\n")
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def is_lecture(item: Item) -> bool:
+    return any(p is not None and p.kind == "lecture" for p in (item.old, item.new))
+
+
+def lecture_slug(place: Place) -> str:
+    return PROMOTE.slug_of(posixpath.basename(place.path))
+
+
+def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
+    """Each file section placed in the pool and rewritten; nothing applied."""
+    items = [Item(patch=p) for p in patches]
+    # Files the pull request adds under lectures/ that are no lecture, page or
+    # site file: each goes where promote would put it, which depends on the
+    # lectures that name it (pass 1 finds them).
+    added = {}
+    for it in items:
+        p = it.patch
+        if p.old is None and p.new and p.new.startswith("lectures/"):
+            place = pool.place(p.new)
+            if place.kind == "none" and place.note == ORPHAN_NOTE:
+                added[p.new[len("lectures/"):]] = set()
+
+    # Pass 1: each lecture's text as the pull request leaves it, its base, and
+    # the references in it.
+    texts = {}
+    for it in items:
+        p = it.patch
+        if p.problem or p.binary:
+            continue
+        it.old = pool.place(p.old) if p.old else None
+        it.new = pool.place(p.new) if p.new else None
+        if not is_lecture(it):
+            continue
+        base = None
+        if p.old:
+            data, source = bases.get(p.old, p.old_id)
+            if data is not None:
+                base, it.base = decode(data), source
+        whole = base is not None or p.old is None
+        if whole:
+            try:
+                post = apply_hunks(base or "", p.hunks, p.path)
+            except PortError:
+                post, whole = None, False
+        if whole and p.new:
+            refs = lecture_refs(post, True)
+        else:
+            refs = lecture_refs("".join(t for h in p.hunks for op, t in h.lines if op != "-"), False)
+        texts[id(it)] = (base, refs)
+        if it.new is not None and it.new.kind == "lecture":
+            slug = lecture_slug(it.new)
+            for _, _, src_rel in refs:
+                if src_rel in added:
+                    added[src_rel].add(slug)
+
+    new_files = {}
+    for src_rel, users in added.items():
+        new_files[src_rel] = PROMOTE.plan_destination(src_rel, users) if users else None
+
+    # Pass 2: place every file, rewrite each section.
+    for it in items:
+        p = it.patch
+        if p.problem:
+            it.status, it.detail = "not ported", p.problem
+            continue
+        it.old = pool.place(p.old, new_files) if p.old else None
+        it.new = pool.place(p.new, new_files) if p.new else None
+        unplaced = [pl for pl in (it.old, it.new) if pl is not None and pl.kind == "none"]
+        if unplaced:
+            it.status, it.detail = "not ported", unplaced[0].note
+            continue
+        if it.old is not None and it.new is not None and it.old.kind != it.new.kind:
+            it.status, it.detail = "not ported", (
+                f"a rename from a {it.old.kind} to a {it.new.kind}: port it by hand")
+            continue
+        old_pool = it.old.path if it.old else None
+        new_pool = it.new.path if it.new else None
+        if p.binary:
+            it.status = "binary"
+            it.detail = ("a diff carries no binary content: fetch it with `gh api -H 'Accept: "
+                         f"application/vnd.github.raw' 'repos/{pool.repo}/contents/{p.new}?ref={head or '<head>'}' > {new_pool}`"
+                         if p.new else f"deleted in the pull request: `git rm {old_pool}`")
+            it.text = header_with(p, old_pool, new_pool, None)
+            continue
+        recorded = []
+        lecture = is_lecture(it)
+        if lecture:
+            slug = lecture_slug(it.old or it.new)
+            entry = pool.entry(slug)
+            recorded = recorded_rewrites(entry)
+            it.recorded = len(recorded)
+            canonical = (entry or {}).get("canonical")
+            switched = ((entry or {}).get("switched_at") or {}).get("series")
+            if entry is None and p.old is not None:
+                warnings.append(f"lectures/{slug}.md: the ledger has no entry for it, so no rewrite is recorded")
+            elif entry is not None and canonical not in (pool.key, PROMOTE.POOL):
+                warnings.append(
+                    f"lectures/{slug}.md: the pool's copy is {canonical}'s, so the port changes the lecture "
+                    f"{canonical}'s site publishes too")
+            elif canonical == PROMOTE.POOL and switched and switched != pool.key:
+                warnings.append(
+                    f"lectures/{slug}.md: the pool's lecture was switched from {switched}, not {pool.key}")
+            if p.old is None and (pool.root / new_pool).exists():
+                warnings.append(f"{new_pool}: the pull request adds it, and the pool already has a lecture of that name")
+            elif p.old is None:
+                warnings.append(f"{new_pool}: a new lecture; the pool records it once {pool.site}/_toc.yml lists it")
+            base, refs = texts.get(id(it), (None, []))
+            try:
+                it.new_pairs, it.unresolved = new_rewrites(refs, recorded, pool, new_files)
+            except PortError as exc:
+                it.status, it.detail = "not ported", f"{exc}: port it by hand"
+                continue
+            added_text = "".join(t for h in p.hunks for op, t in h.lines if op == "+")
+            kept_text = "".join(t for h in p.hunks for op, t in h.lines if op == " ")
+            it.new_pairs = [(f, t) for f, t in it.new_pairs if f in replay(added_text, recorded)]
+            for f, _ in it.new_pairs:
+                if f in replay(kept_text, recorded):
+                    warnings.append(
+                        f"{new_pool or old_pool}: {f!r} is also in lines the pull request leaves as they are, "
+                        "where the pool's text keeps it as written: check them by hand")
+            it.unresolved = [u for u in it.unresolved if u in added_text]
+            for u in it.unresolved:
+                warnings.append(f"{new_pool or old_pool}: {u!r} names a file neither the pool nor the pull "
+                                "request holds: left as written")
+        hunks = rewrite_hunks(p.hunks, recorded, it.new_pairs)
+        changed = hunk_text(hunks) != hunk_text(p.hunks)
+
+        # The index line: the rewritten base as a blob when it is in hand.
+        index_line = None
+        if p.old is None:
+            post = apply_hunks("", hunks, new_pool)
+            index_line = f"index {'0' * 7}..{blob_id(encode(post))}{p.index_tail}\n"
+        else:
+            base = texts.get(id(it), (None, None))[0] if lecture else None
+            if base is None:
+                data, source = bases.get(p.old, p.old_id)
+                if data is not None:
+                    base, it.base = decode(data), source
+            if base is not None:
+                base_pool = replay(base, recorded)
+                try:
+                    post = apply_hunks(base_pool, hunks, old_pool)
+                except PortError as exc:
+                    it.status, it.detail = "failed", (
+                        f"the rewritten patch does not apply to its own rewritten base ({exc}): port it by hand")
+                    continue
+                base_id = write_blob(encode(base_pool), pool.root)
+                post_id = blob_id(encode(post)) if p.new else "0" * 40
+                index_line = f"index {base_id}..{post_id}{p.index_tail}\n"
+            elif not changed and p.old_id:
+                index_line = f"index {p.old_id}..{p.new_id}{p.index_tail}\n"
+            else:
+                it.detail = "no base for a three-way merge"
+        it.text = header_with(p, old_pool, new_pool, index_line) + hunk_text(hunks)
+    return items
+
+
+def apply_item(item: Item, check: bool, root: Path = ROOT):
+    """``git apply -3`` of one file's rewritten section: (status, detail)."""
+    with tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False) as fh:
+        fh.write(encode(item.text))
+        name = fh.name
+    try:
+        args = ["apply", "-3"] + (["--check"] if check else []) + [name]
+        r = git(*args, check=False, root=root)
+    finally:
+        os.unlink(name)
+    out = decode(r.stderr + r.stdout)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if "with conflicts" in out:
+        return "conflicts", "three-way merge left conflict markers"
+    if r.returncode == 0:
+        if "Falling back to direct application" in out:
+            return "applied", "direct"
+        return "applied", "three-way, clean" if "cleanly" in out else ""
+    errors = [ln for ln in lines if ln.startswith("error:") and "lacks the necessary blob" not in ln]
+    return "failed", "; ".join(errors) or out.strip()
+
+
+def neutralise(title: str, repo: str) -> str:
+    """A series pull request's title, safe in a pool commit: each bare
+    ``#N`` (the series' number) written ``repo#N``, and no closing keyword
+    before a reference."""
+    title = BARE_REF_RE.sub(lambda m: f"{repo}#{m.group(1)}", title)
+    return CLOSING_RE.sub("see ", title)
+
+
+def commit_message(repo: str, number: int, title: str, co_author) -> str:
+    lines = [f"Port {repo}#{number} into the pool", ""]
+    if title:
+        lines += [neutralise(title, repo), ""]
+    lines += ["Ported with tools/port: the pull request's diff, with its paths and asset references",
+              "rewritten into the pool's layout, applied with git apply -3."]
+    if co_author:
+        lines += ["", f"Co-authored-by: {co_author}"]
+    return "\n".join(lines) + "\n"
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="tools/port",
+        description="Port a series' open pull request into the pool: its diff with the forward rewrites, "
+                    "applied with git apply -3 to a branch of this repository.",
+    )
+    ap.add_argument("series", help="the series' key in sync/manifest.yml")
+    ap.add_argument("pr", type=int, help="the pull request's number in the series' repository")
+    where = ap.add_mutually_exclusive_group()
+    where.add_argument("--branch", help="the new branch to apply on (default port/<series>-<pr>)")
+    where.add_argument("--here", action="store_true", help="apply on the current branch")
+    ap.add_argument("--dry-run", action="store_true", help="check each file with git apply -3 --check; change nothing")
+    ap.add_argument("--commit", action="store_true", help="commit the port when every file applied cleanly")
+    ap.add_argument("--diff", help="read the diff from this file (- for standard input), not from GitHub")
+    ap.add_argument("--base-dir", help="a checkout of the series at the pull request's merge base")
+    ap.add_argument("--out", help="where to write port.patch, failed.patch and report.json")
+    ap.add_argument("--co-author", help="the Co-authored-by: trailer's value (default: the author's)")
+    return ap
+
+
+def run(args) -> int:
+    pool = Pool.load(args.series)
+    warnings = []
+    pr = None
+    if args.diff:
+        text = decode(sys.stdin.buffer.read() if args.diff == "-" else Path(args.diff).read_bytes())
+    else:
+        if not pool.repo:
+            raise PortError(f"sync/manifest.yml names no repo for {args.series}")
+        pr = PullRequest(pool.repo, args.pr)
+        if pr.state and pr.state != "OPEN":
+            warnings.append(f"{pool.repo}#{args.pr} is {pr.state.lower()}, not open")
+        text = pr.diff()
+    if pool.consumer:
+        warnings.append(f"{args.series} is a consumer series: its lectures are other series' copies, so a "
+                        "change to one belongs in the series it comes from")
+    if not pool.mark:
+        warnings.append(f"{args.series} has not cut over: until its switch the pool takes its lectures from "
+                        "the series (tools/promote --refresh), so this port is a rehearsal")
+    base_dir = Path(args.base_dir).resolve() if args.base_dir else None
+    bases = Bases(base_dir=base_dir, pr=pr)
+
+    if not args.dry_run:
+        dirty = decode(git("status", "--porcelain", "--untracked-files=no").stdout).strip()
+        if dirty:
+            raise PortError("the working tree has changes: commit or stash them first")
+        if not args.here:
+            branch = args.branch or f"port/{args.series}-{args.pr}"
+            if git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
+                raise PortError(f"the branch {branch} exists already")
+            git("switch", "-q", "-c", branch)
+    branch = decode(git("rev-parse", "--abbrev-ref", "HEAD").stdout).strip()
+    at = decode(git("rev-parse", "--short", "HEAD").stdout).strip()
+
+    items = plan(parse_diff(text), pool, bases, warnings, head=pr.head if pr else "")
+    for it in items:
+        if it.status:
+            continue
+        status, detail = apply_item(it, args.dry_run)
+        it.status = status
+        it.detail = "; ".join(d for d in (detail, it.detail) if d)
+
+    out = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix=f"port-{args.series}-{args.pr}-"))
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "port.patch").write_bytes(encode("".join(it.text for it in items if it.text)))
+    failed = [it for it in items if it.status in ("failed", "binary") and it.text]
+    if failed:
+        (out / "failed.patch").write_bytes(encode("".join(it.text for it in failed)))
+    report = {
+        "series": args.series,
+        "repo": pool.repo,
+        "pr": args.pr,
+        "title": pr.title if pr else "",
+        "url": pr.url if pr else "",
+        "merge_base": pr._merge_base if pr else None,
+        "branch": branch,
+        "at": at,
+        "dry_run": args.dry_run,
+        "files": [
+            {
+                "series_path": it.describe_paths(),
+                "pool_path": it.pool_path,
+                "status": it.status,
+                "detail": it.detail,
+                "base": it.base,
+                "recorded_rewrites": it.recorded,
+                "new_rewrites": [{"from": f, "to": t} for f, t in it.new_pairs],
+            }
+            for it in items
+        ],
+        "warnings": warnings,
+    }
+
+    counts = {}
+    for it in items:
+        counts[it.status] = counts.get(it.status, 0) + 1
+    needs_hand = any(it.status in ("conflicts", "failed", "binary") for it in items)
+    applied = [it for it in items if it.status == "applied"]
+
+    committed = None
+    if args.commit and not args.dry_run:
+        if needs_hand:
+            warnings.append("not committed: a file needs a hand (above)")
+        elif not applied:
+            warnings.append("not committed: nothing in the pull request has a place in the pool")
+        else:
+            co = args.co_author if args.co_author is not None else (pr.co_author() if pr else None)
+            git("commit", "-q", "-F", "-", input=encode(commit_message(pool.repo, args.pr, pr.title if pr else "", co)))
+            committed = decode(git("rev-parse", "HEAD").stdout).strip()
+    report["commit"] = committed
+    (out / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    title = f" ({pr.title})" if pr and pr.title else ""
+    print(f"Port of {pool.repo}#{args.pr}{title}")
+    print(f"  {'checked against' if args.dry_run else 'applied on'} {branch} at {at}"
+          + (f"; merge base {pr._merge_base[:7]}" if pr and pr._merge_base else ""))
+    print()
+    for it in items:
+        print(f"  {it.status:<11} {it.describe_paths()}")
+        if it.pool_path and it.pool_path != it.patch.path:
+            print(f"  {'':<11}   -> {it.pool_path}")
+        if it.detail:
+            print(f"  {'':<11}   {it.detail}")
+        if it.base:
+            print(f"  {'':<11}   three-way base from {it.base}")
+        if it.new_pairs:
+            for f, t in it.new_pairs:
+                print(f"  {'':<11}   rewrote {f} -> {t}")
+        if is_lecture(it) and it.recorded:
+            print(f"  {'':<11}   with its {it.recorded} recorded rewrite{'' if it.recorded == 1 else 's'}")
+    for w in warnings:
+        print(f"warning: {w}")
+    print()
+    print("Result: " + ", ".join(f"{n} {s}" for s, n in counts.items()) if counts else "Result: an empty diff")
+    if committed:
+        print(f"Committed {committed[:12]} on {branch}.")
+    elif applied and not args.dry_run:
+        print("The applied changes are staged: review, resolve what is left, and commit.")
+    print(f"Wrote {out}/port.patch" + (", failed.patch" if failed else "") + " and report.json")
+    return 1 if needs_hand else 0
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return run(args)
+    except PortError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
