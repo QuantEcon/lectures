@@ -328,6 +328,16 @@ def test_a_ledger_entry_whose_name_is_not_plain_stops_the_run(repo):
     assert res.returncode == 2 and "programming's lecture '*' is not a plain name" in res.stderr
 
 
+@pytest.mark.parametrize("key", ["*", "pro gramming", "[p]", ".hidden"])
+def test_a_series_whose_name_is_not_plain_stops_the_run(repo, key):
+    """A series' key names its site's folder, /sites/<key>/: one GitHub
+    would read as a pattern, or skip, is refused like a lecture's name."""
+    module = load_module(repo)
+    with pytest.raises(module.CodeownersError, match=f"the series {re.escape(repr(key))} is not a plain name"):
+        module.block_lines(key, [], lambda slug: [TEAM])
+    assert module.block_lines("programming", [], lambda slug: [TEAM]) == [f"/sites/programming/ {TEAM} @mmcky"]
+
+
 def test_a_switched_lecture_is_its_series_whatever_its_site_lists(repo):
     """``switched_at.series`` names the series: a switched lecture the site
     no longer lists keeps its line in that series' block."""
