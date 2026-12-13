@@ -98,7 +98,7 @@ The repository is organised around three layers.
 │   └── tests/        # pytest suite for the tools above (scratch repos)
 └── .github/workflows/
     ├── all-checks.yml   # every pull request and push to main: waits for every other workflow run on the commit and passes only if each passed; the one check for branch protection to require
-    ├── sync.yml         # daily job that refreshes the pinned SHAs (pin-only)
+    ├── sync.yml         # daily job that refreshes the pinned SHAs (pin-only) and pushes them to main with the App's token
     ├── drift-check.yml  # runs after sync: drift issues, refresh PR (pool and bibliography), red on a pool edit or a refused refresh; the assets report
     ├── pool-check.yml   # runs tools/pool-check and the _shared/ index check on pull requests that touch the pool or the sites
     ├── publish.yml      # by hand: builds one site with site-build.yml and releases it in its target repository with the App's token (a test double until the site's cutover)
