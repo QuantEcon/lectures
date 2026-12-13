@@ -647,3 +647,14 @@ def test_the_day_is_utcs_not_the_local_one(watched, tmp_path, scratch):
     res = repo.run("watch", "--checkout", f"programming={series.path}", "--json", str(report))
     assert res.returncode == 0, res.stderr
     assert [r["series"] for r in json.loads(report.read_text())["results"]] == ["programming"]
+
+
+def test_an_address_in_a_difference_links_no_issue(scratch):
+    repo = scratch(ESTATE)
+    address = "https://github.com/QuantEcon/lectures/issues/1"
+    res = repo.run("diff", "--issues", relay={"programming": {"rc": 1, "differences": [
+        {"class": "content", "path": "lectures/a.md", "detail": f"links {address}"}]}})
+    assert res.returncode == 1
+    body = repo.issues()[0]["body"]
+    assert address not in outside_code(body)
+    assert "links https:⁠//github.com/QuantEcon/lectures/issues/1" in body
