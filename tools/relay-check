@@ -1,0 +1,905 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml", "myst-parser==3.0.1", "linkify-it-py"]
+# ///
+"""tools/relay-check — the relay's two scheduled checks, read-only.
+
+``.github/workflows/relay-check.yml`` runs both every day, after the
+drift-check. Neither writes to the pool, ``sync/``, the mirror or a series'
+repository. With ``--issues`` each keeps one issue per series in this
+repository; without it, each only reports.
+
+``tools/relay-check diff`` is the relay's daily shadow check
+(QuantEcon/project-monorepo#81, its first acceptance criterion; the design's
+section 2). For each series that owns lectures and has not cut over (no
+``class: consumer`` and no ``cutover:`` mark in ``sync/manifest.yml``), it
+runs ``tools/relay diff SERIES --strict``, the relay of the pool against the
+series' ``lectures/`` at its pin, ``mirror/<key>/`` (so ``tools/sync`` those
+series first: ``tools/relay-check series`` prints them). Every difference
+counts, explained or not: before a series' cutover the relay of the pool
+must equal the series byte for byte, so that its first delivery changes
+nothing. An explained difference (``pool-lag`` when the series moved and
+the drift-check's refresh has not merged yet) is still one, and says why.
+
+``tools/relay-check watch`` is the watch after a cutover (the cutover
+checklist's E1; QuantEcon/project-monorepo#82). For each series with a
+``cutover:`` mark whose window holds the day (UTC; from the mark's date
+through 14 days after it for a series that owns lectures, 7 for a consumer,
+both ends included; ``--through`` moves the end), it lists the commits on
+the series' default branch after the mark's ``pin`` that touch
+``lectures/``, and flags each one that is not the relay's own delivery. It
+reads from the mark's own ``pin``, never from a later ``accepted`` one
+(#82, agreed by the owner on 2026-12-05), so it covers what a re-run of the
+switch does not compare. A commit is the relay's delivery, and left out,
+only when it carries the trailer ``Relayed-from: QuantEcon/lectures@<sha>``,
+has one parent and names the App, ``quantecon-lectures[bot]``, as its
+committer (in git, and so on GitHub, which reads the account from the
+committer's email: a consistency check, not a proof, since the email is
+unsigned and anyone can write it), and when GitHub records it as the merge
+commit of a pull request into the default branch that the App merged. That
+last test is the proof: no one but the App can merge as the App, and a
+rebase merge of the relay's one-commit pull request makes that commit its
+merge commit, so a commit that rode on a delivery's pull request beside it
+is not one. Every other commit is flagged, a trailer typed by hand
+included. The series is cloned without its files' contents
+(``--filter=blob:none``), or read from a local checkout (``--checkout``).
+
+A series stays watched after its window while its watch issue lists a
+commit not ticked as ported (the issues are read with ``--issues`` or
+``--print-issues``), so a run never turns green on a commit no one ported.
+A commit the issue lists that is no longer on the default branch (a force
+push kept the pin and dropped it) stays in the issue, marked so, and while
+it is not ticked the run fails as an error: the series' history changed.
+Each issue is read again just before it is updated, so a tick made while
+the run scanned the series is kept, and counts.
+
+ISSUES. ``--issues`` keeps one issue per series and check, found by a
+marker, ``<!-- relay-check: CHECK:SERIES -->``, the body's last line and
+the only one read. The diff's (label ``relay``) is opened while the series'
+diff is not empty, its body updated each night, and closed when the diff is
+empty or the series is no longer compared (it cut over). The watch's (label
+``cutover-watch``) lists each flagged commit as a task: a person ports the
+commit to the pool by pull request, records it in a comment and ticks it. A
+ticked commit stays ticked and no longer fails the run; a new one reopens
+the issue if it was closed. The tool never closes a watch issue.
+``--print-issues`` prints what ``--issues`` would post, writing nothing.
+
+Usage
+-----
+    tools/relay-check series
+    tools/relay-check diff [SERIES ...] [--json FILE] [--summary FILE] [--issues | --print-issues] [--repo R]
+    tools/relay-check watch [SERIES ...] [--today YYYY-MM-DD] [--through "S=YYYY-MM-DD ..."]
+                            [--checkout S=DIR ...] [--json FILE] [--summary FILE] [--issues | --print-issues] [--repo R]
+
+``diff`` with no SERIES checks every series it should; a series named must
+be one of them. ``watch`` with no SERIES watches every marked series inside
+its window; a series named is watched whatever the day, and must be marked.
+
+Exit status: 0 nothing found; 1 a difference (``diff``), or a flagged
+commit not ticked as ported (``watch``); 2 an error in any series (a mirror
+that lags its pin, a relay that stopped, a pin that is not on the series'
+default branch, a git or GitHub read that failed), after the others are
+checked and reported.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import traceback
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+MANIFEST = ROOT / "sync" / "manifest.yml"
+
+APP_LOGIN = "quantecon-lectures[bot]"
+APP_EMAIL_RE = re.compile(r"\d+\+quantecon-lectures\[bot\]@users\.noreply\.github\.com")
+# tools/relay's trailer: the pool commit, then its pull request if it has one.
+TRAILER_RE = re.compile(r"QuantEcon/lectures@[0-9a-f]{40}(?: \(QuantEcon/lectures#\d+\))?")
+# How long the watch runs after a cutover, in days after the mark's date (#82: two weeks for a series that
+# owns lectures; the owner set dp's, a consumer's, to one week).
+WATCH_DAYS = {"owner": 14, "consumer": 7}
+# tools/relay's classes that are no difference: a series file the tree does not hold, which no delivery touches.
+LEFT_AS_IS = ("unlisted", "unused")
+DIFF_ROWS_CAP = 100
+
+DIFF_LABEL = "relay"
+WATCH_LABEL = "cutover-watch"
+MARKER_RE = re.compile(r"<!-- relay-check: ((?:diff|watch):[A-Za-z0-9_.-]+) -->")
+GONE_NOTE = "**No longer on"
+
+
+class CheckError(Exception):
+    """A series cannot be checked: reported, then the others go on (exit 2)."""
+
+
+def load_tool(name: str, module: str):
+    loader = importlib.machinery.SourceFileLoader(module, str(TOOLS / name))
+    spec = importlib.util.spec_from_loader(module, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_url():
+    server, repo, run_id = (os.environ.get(k) for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"))
+    return f"{server}/{repo}/actions/runs/{run_id}" if server and repo and run_id else None
+
+
+WORD_JOINER = "\u2060"
+
+
+def cell(text) -> str:
+    """Text a table cell or a list item shows: one line, no column break, no
+    ``<`` that could start a comment (a marker) or a tag, and nothing GitHub
+    reads as a mention, a reference or an address (a word joiner after each
+    ``@`` and ``#`` and inside each ``://``), so a name or subject from a
+    series pings no one and links no issue."""
+    text = " ".join(str(text).split()).replace("|", "\\|").replace("<", "&lt;")
+    text = re.sub(r"([@#])(?=\S)", "\\1" + WORD_JOINER, text)
+    return text.replace("://", ":" + WORD_JOINER + "//")
+
+
+def inert(text, table=False) -> str:
+    """Text from a series (a commit's subject, author or files, a path) as
+    inline code, on one line, so nothing in it is a mention, a reference, a
+    link, a comment or markup. In a table a ``|`` is escaped, which GitHub
+    undoes inside a cell's code."""
+    text = " ".join(str(text).split())
+    if not text:
+        return "—"
+    if table:
+        text = text.replace("|", "\\|")
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+# --------------------------------------------------------------------------- #
+# The series                                                                  #
+# --------------------------------------------------------------------------- #
+def manifest():
+    """``{key: {repo, branch, consumer, mark}}`` in manifest order. The marks
+    and classes are read as tools/promote reads them, so a malformed mark or
+    an unknown class is an error here too."""
+    promote = load_tool("promote", "qe_relay_check_promote")
+    try:
+        order, consumers = promote.load_manifest()
+        marks = promote.load_marks()
+    except SystemExit as exc:
+        raise CheckError(str(exc)) from None
+    data = yaml.safe_load(MANIFEST.read_text(encoding="utf-8")) or {}
+    default_branch = (data.get("defaults") or {}).get("branch", "main")
+    out = {}
+    for key in order:
+        cfg = (data.get("series") or {}).get(key) or {}
+        out[key] = {"repo": cfg.get("repo"), "branch": cfg.get("branch", default_branch),
+                    "consumer": key in consumers, "mark": marks.get(key)}
+    return out
+
+
+def diff_series(series: dict):
+    """The series the daily diff checks: those that own lectures and have not cut over."""
+    return [k for k, s in series.items() if not s["consumer"] and not s["mark"]]
+
+
+# --------------------------------------------------------------------------- #
+# GitHub                                                                      #
+# --------------------------------------------------------------------------- #
+def gh(args, input_text=None) -> str:
+    if shutil.which("gh") is None:
+        raise CheckError("the GitHub CLI (`gh`) is not on PATH")
+    proc = subprocess.run(["gh", *args], input=input_text, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise CheckError(f"gh {' '.join(args[:3])}… failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def gh_api(path: str):
+    return json.loads(gh(["api", "-H", "Accept: application/vnd.github+json", path]) or "null")
+
+
+def marker_of(body):
+    lines = str(body or "").rstrip().splitlines()
+    found = MARKER_RE.fullmatch(lines[-1].strip()) if lines else None
+    return found.group(1) if found else None
+
+
+def standing(repo: str, label: str, state: str):
+    """``{key: [issue, ...]}``, oldest first, for the issues with ``label``
+    whose last line is a marker."""
+    items = json.loads(gh(["issue", "list", "--repo", repo, "--label", label, "--state", state, "--limit", "500",
+                           "--json", "number,title,body,state"]) or "[]")
+    found = {}
+    for it in sorted(items, key=lambda i: i["number"]):
+        key = marker_of(it.get("body"))
+        if key:
+            found.setdefault(key, []).append(it)
+    return found
+
+
+def ensure_label(repo, label, colour, description):
+    gh(["label", "create", label, "--repo", repo, "--force", "--color", colour, "--description", description])
+
+
+# --------------------------------------------------------------------------- #
+# The daily diff                                                              #
+# --------------------------------------------------------------------------- #
+def run_relay(key: str, out: Path) -> int:
+    """``tools/relay diff KEY --strict --json OUT``, its output in the log."""
+    sys.stdout.flush()
+    return subprocess.run([sys.executable, str(TOOLS / "relay"), "diff", key, "--strict", "--json", str(out)]).returncode
+
+
+def check_diff(key: str, tmp: Path) -> dict:
+    out = tmp / f"{key}.json"
+    print(f"::group::tools/relay diff {key} --strict", flush=True)
+    try:
+        rc = run_relay(key, out)
+    finally:
+        print("::endgroup::", flush=True)
+    report = None
+    if out.is_file():
+        try:
+            report = json.loads(out.read_text(encoding="utf-8"))
+        except ValueError:
+            report = None
+    result = {"series": key, "rc": rc, "error": None, "report": report, "differences": []}
+    if rc not in (0, 1) or report is None:
+        result["error"] = (f"tools/relay diff {key} stopped (exit {rc}): its error is in the log"
+                           if rc not in (0, 1) else f"tools/relay diff {key} wrote no report (exit {rc})")
+        return result
+    result["differences"] = [d for d in report.get("differences") or [] if d.get("class") not in LEFT_AS_IS]
+    if rc == 1 and not result["differences"]:
+        result["error"] = f"tools/relay diff {key} exited 1 with no difference in its report"
+    if rc == 0 and result["differences"]:
+        result["error"] = f"tools/relay diff {key} exited 0 with differences in its report"
+    return result
+
+
+def diff_line(r: dict) -> str:
+    if r["error"]:
+        return f"error: {r['error']}"
+    if not r["differences"]:
+        return "empty"
+    rep = r["report"]
+    return (f"{len(r['differences'])} difference{'s' if len(r['differences']) != 1 else ''} "
+            f"({rep.get('unexplained', 0)} unexplained, {rep.get('explained', 0)} explained)")
+
+
+def class_counts(differences) -> str:
+    counts = {}
+    for d in differences:
+        counts[d["class"]] = counts.get(d["class"], 0) + 1
+    return ", ".join(f"{c} {n}" for c, n in sorted(counts.items()))
+
+
+def differences_table(differences) -> list:
+    rows = ["| Class | Path | Detail |", "| --- | --- | --- |"]
+    for d in differences[:DIFF_ROWS_CAP]:
+        rows.append(f"| {cell(d['class'])} | {inert(d['path'], table=True)} | {cell(d.get('detail', ''))} |")
+    if len(differences) > DIFF_ROWS_CAP:
+        rows.append(f"| … | {len(differences) - DIFF_ROWS_CAP} more | `tools/relay diff` lists them all |")
+    return rows
+
+
+def diff_summary(results, series, skipped) -> str:
+    pool = next((r["report"]["pool"] for r in results if r.get("report") and r["report"].get("pool")), None)
+    lines = ["### The relay's daily check", ""]
+    lines.append("The relay of the pool" + (f" at `{pool[:7]}`" if pool else "")
+                 + " against each series that owns lectures and has not cut over, at its pin (`tools/relay diff "
+                   "SERIES --strict`). Before a series' cutover it must be empty: any difference, explained or "
+                   "not, holds the cutover (QuantEcon/project-monorepo#81).")
+    lines.append("")
+    if results:
+        lines += ["| Series | Pin | Files in the tree | Equal | Result |", "| --- | --- | --- | --- | --- |"]
+        for r in results:
+            rep = r.get("report") or {}
+            pin = rep.get("series_pin") or ""
+            lines.append(f"| {r['series']} | {f'`{pin[:7]}`' if pin else '—'} | {rep.get('files', '—')} | "
+                         f"{rep.get('equal', '—')} | {cell(diff_line(r))} |")
+        lines.append("")
+    else:
+        lines += ["No series to check: every series that owns lectures has cut over.", ""]
+    if skipped:
+        lines += ["Not checked: " + "; ".join(f"{k} ({why})" for k, why in skipped.items()) + ".", ""]
+    for r in results:
+        if r["differences"] and not r["error"]:
+            lines += [f"#### {r['series']}: {class_counts(r['differences'])}", ""] + differences_table(r["differences"]) + [""]
+    return "\n".join(lines) + "\n"
+
+
+def diff_title(key: str) -> str:
+    return f"relay({key}): the relay of the pool differs from the series"
+
+
+def diff_body(r: dict, series: dict) -> str:
+    key, rep = r["series"], r["report"]
+    pool, pin = (rep.get("pool") or "")[:7], (rep.get("series_pin") or "")[:7]
+    url = run_url()
+    parts = [
+        f"**The relay of the pool differs from {key}'s `lectures/` at its pin: {cell(diff_line(r))}.**",
+        "",
+        f"`tools/relay diff {key} --strict`, the pool at `{pool}` against {series[key]['repo']} at `{pin}`: "
+        f"{rep.get('files')} files in the tree, {rep.get('equal')} equal to the series'.",
+        "",
+        *differences_table(r["differences"]),
+        "",
+        "Before the series' cutover the relay of the pool must equal the series byte for byte, so that its first "
+        "delivery changes nothing (QuantEcon/project-monorepo#81, the relay in daily shadow with an empty diff; "
+        "the cutover checklist's A1). An explained difference still counts: `pool-lag` clears when the "
+        "drift-check's refresh pull request merges. Locally: `tools/sync "
+        f"{key}`, then `tools/relay diff {key} --strict`.",
+        "",
+        f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".",
+        "",
+        "_Opened by `tools/relay-check diff` after the daily drift-check; it updates this body while the diff is "
+        "not empty and closes the issue when it is empty. It writes nothing to the series._",
+        "",
+        f"<!-- relay-check: diff:{key} -->",
+    ]
+    return "\n".join(parts)
+
+
+def sync_diff_issues(results, series, repo: str, compared):
+    """Open or update the issue of each series whose diff is not empty, close
+    the issue of one whose diff is empty or that is no longer compared, and
+    leave the issue of one that could not be checked as it is."""
+    ensure_label(repo, DIFF_LABEL, "B60205", "Opened by tools/relay-check: the relay of the pool differs from a series")
+    existing = standing(repo, DIFF_LABEL, "open")
+    url = run_url()
+    run = f" ([run]({url}))" if url else ""
+    done = []
+    for r in results:
+        key = f"diff:{r['series']}"
+        found = existing.pop(key, [])
+        if r["error"]:
+            continue
+        keep, extra = (found[0], found[1:]) if found else (None, [])
+        for it in extra:
+            gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment",
+                f"Duplicate: this diff is tracked in #{keep['number']}{run}."])
+        if r["differences"]:
+            body = diff_body(r, series)
+            if keep:
+                gh(["issue", "edit", str(keep["number"]), "--repo", repo, "--title", diff_title(r["series"]),
+                    "--body-file", "-"], input_text=body)
+                done.append(f"updated #{keep['number']} ({r['series']})")
+            else:
+                out = gh(["issue", "create", "--repo", repo, "--title", diff_title(r["series"]), "--label", DIFF_LABEL,
+                          "--body-file", "-"], input_text=body)
+                done.append(f"opened {out.strip()} ({r['series']})")
+        elif keep:
+            gh(["issue", "close", str(keep["number"]), "--repo", repo, "--comment",
+                f"Resolved: the relay of the pool equals {r['series']}'s `lectures/` at its pin{run}."])
+            done.append(f"closed #{keep['number']} ({r['series']})")
+    for key, found in existing.items():
+        name = key.split(":", 1)[1]
+        if name in compared:
+            continue
+        mark = (series.get(name) or {}).get("mark")
+        why = (f"{name} cut over on {mark['date']}, so its diff is no longer checked (after a cutover the check is "
+               "the one after each delivery)" if mark else f"{name} is no longer a series this check compares")
+        for it in found:
+            gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment", f"No longer compared: {why}{run}."])
+            done.append(f"closed #{it['number']} ({name}, no longer compared)")
+    print("issues: " + ("; ".join(done) if done else "nothing to change"))
+
+
+def cmd_diff(args) -> int:
+    series = manifest()
+    wanted = diff_series(series)
+    keys = args.series or wanted
+    for k in keys:
+        if k not in wanted:
+            why = ("not a series in sync/manifest.yml" if k not in series else
+                   "a consumer" if series[k]["consumer"] else "cut over")
+            raise CheckError(f"{k} is {why}: the daily diff checks only a series that owns lectures and has not "
+                             "cut over")
+    skipped = {k: ("a consumer" + (f", cut over on {s['mark']['date']}" if s["mark"] else "")) if s["consumer"]
+               else f"cut over on {s['mark']['date']}" for k, s in series.items() if k not in wanted}
+    with tempfile.TemporaryDirectory(prefix="relay-check-") as tmp:
+        results = [check_diff(k, Path(tmp)) for k in keys]
+    text = diff_summary(results, series, skipped)
+    print("\n" + text)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as fh:
+            fh.write(text)
+    if args.json:
+        Path(args.json).write_text(json.dumps({"check": "diff", "results": results}, indent=2) + "\n", encoding="utf-8")
+    if args.print_issues:
+        for r in results:
+            if r["differences"] and not r["error"]:
+                print(f"--issues would keep this open, labelled `{DIFF_LABEL}`:\n### {diff_title(r['series'])}\n"
+                      f"{diff_body(r, series)}\n")
+    if args.issues:
+        sync_diff_issues(results, series, args.repo or os.environ.get("GITHUB_REPOSITORY"), set(wanted))
+    if any(r["error"] for r in results):
+        return 2
+    return 1 if any(r["differences"] for r in results) else 0
+
+
+# --------------------------------------------------------------------------- #
+# The watch after a cutover                                                   #
+# --------------------------------------------------------------------------- #
+def git(cwd: Path, *args) -> str:
+    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        said = proc.stderr.strip().splitlines()
+        raise CheckError(f"`git {' '.join(args[:4])}` failed: " + (said[-1] if said else f"exit {proc.returncode}"))
+    return proc.stdout
+
+
+def window(s: dict, through: dict, key: str):
+    """The watch's first and last day (UTC, both included)."""
+    start = date.fromisoformat(s["mark"]["date"])
+    end = through.get(key) or start + timedelta(days=WATCH_DAYS["consumer" if s["consumer"] else "owner"])
+    return start, end
+
+
+def checkout(key: str, s: dict, tmp: Path, local: dict) -> Path:
+    if key in local:
+        return local[key]
+    if not s.get("repo") or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", s["repo"]):
+        raise CheckError(f"{key}'s repository in sync/manifest.yml is not owner/name")
+    dest = tmp / key
+    proc = subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", "--no-checkout", "--single-branch",
+                           "--branch", s["branch"], f"https://github.com/{s['repo']}.git", str(dest)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise CheckError(f"could not clone {s['repo']}: {proc.stderr.strip()}")
+    return dest
+
+
+FIELDS = ("sha", "parents", "author", "author_email", "date", "committer", "committer_email", "subject", "trailers")
+LOG_FORMAT = ("%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%s%x1f"
+              "%(trailers:key=Relayed-from,valueonly,separator=%x1d)")
+
+
+def commits_after(repo_dir: Path, pin: str):
+    """``(head, commits)``: the commits on HEAD after ``pin`` that touch
+    ``lectures``, newest first, each with the files under it that it changed
+    (against its first parent)."""
+    try:
+        git(repo_dir, "cat-file", "-e", f"{pin}^{{commit}}")
+    except CheckError:
+        raise CheckError(f"the cutover pin {pin[:12]} is not in the series' history: it is not on the default "
+                         "branch, so its history was rewritten") from None
+    head = git(repo_dir, "rev-parse", "HEAD").strip()
+    if subprocess.run(["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", pin, head]).returncode != 0:
+        raise CheckError(f"the cutover pin {pin[:12]} is not an ancestor of the default branch ({head[:12]}): "
+                         "its history was rewritten")
+    out = git(repo_dir, "log", "--full-history", f"--format={LOG_FORMAT}", f"{pin}..{head}", "--", "lectures")
+    commits = []
+    for record in out.split("\x1e")[1:]:
+        values = record.rstrip("\n").split("\x1f")
+        c = dict(zip(FIELDS, values))
+        c["parents"] = c["parents"].split()
+        c["trailers"] = [t.strip() for t in c["trailers"].split("\x1d") if t.strip()]
+        if c["parents"]:
+            files = git(repo_dir, "diff", "-z", "--name-only", "--no-renames", c["parents"][0], c["sha"], "--",
+                        "lectures")
+        else:
+            files = git(repo_dir, "ls-tree", "-z", "-r", "--name-only", c["sha"], "--", "lectures")
+        c["files"] = [f for f in files.split("\0") if f]
+        commits.append(c)
+    return head, commits
+
+
+def not_a_delivery(c: dict, repo: str, branch: str, api=None):
+    """``None`` when the commit is the relay's delivery, else why it is not.
+    What git holds is read first; GitHub is asked only about a commit that
+    passes it. The committer, in git and on GitHub, is only a consistency
+    check (GitHub reads the account from the unsigned committer email); the
+    proof is that the commit is the merge commit of a pull request into
+    ``branch`` that the App merged."""
+    if not any(TRAILER_RE.fullmatch(t) for t in c["trailers"]):
+        return "no `Relayed-from: QuantEcon/lectures@…` trailer"
+    if len(c["parents"]) != 1:
+        return f"it carries the trailer, but has {len(c['parents'])} parents: the relay's commit has one"
+    if c["committer"] != APP_LOGIN or not APP_EMAIL_RE.fullmatch(c["committer_email"]):
+        return f"it carries the trailer, but git records {c['committer']} ({c['committer_email']}) as its committer"
+    api = api or gh_api
+    try:
+        found = api(f"repos/{repo}/commits/{c['sha']}") or {}
+    except CheckError as exc:
+        if "(HTTP 404)" in str(exc) or "(HTTP 422)" in str(exc):
+            return f"it carries the trailer, but GitHub has no such commit in {repo}"
+        raise
+    login = (found.get("committer") or {}).get("login")
+    if login != APP_LOGIN:
+        return f"it carries the trailer, but GitHub names {login or 'no account'} as its committer"
+    pulls = [p for p in api(f"repos/{repo}/commits/{c['sha']}/pulls") or []
+             if p.get("merged_at") and (p.get("base") or {}).get("ref") == branch
+             and ((p.get("base") or {}).get("repo") or {}).get("full_name", repo).lower() == repo.lower()]
+    if not pulls:
+        return f"it carries the trailer, but came by no merged pull request into {branch}"
+    reasons = []
+    for p in pulls:
+        pr = api(f"repos/{repo}/pulls/{p['number']}") or {}
+        merger = (pr.get("merged_by") or {}).get("login")
+        merge_sha = pr.get("merge_commit_sha") or ""
+        if merger == APP_LOGIN and merge_sha == c["sha"]:
+            return None
+        if merger != APP_LOGIN:
+            reasons.append(f"pull request {p['number']} was merged by {merger or 'no account'}, not the App")
+        else:
+            reasons.append(f"it is not the merge commit of pull request {p['number']}, which the App merged "
+                           f"(that is {merge_sha[:7] or 'none'}): it rode on the delivery's pull request")
+    return "it carries the trailer, but " + "; ".join(reasons)
+
+
+def watch_one(key: str, s: dict, tmp: Path, local: dict, api=None) -> dict:
+    pin = s["mark"]["pin"]
+    repo_dir = checkout(key, s, tmp, local)
+    head, commits = commits_after(repo_dir, pin)
+    flagged, delivered = [], []
+    for c in commits:
+        why = not_a_delivery(c, s["repo"], s["branch"], api)
+        if why is None:
+            delivered.append(c)
+        else:
+            c["why"] = why
+            flagged.append(c)
+    return {"head": head, "commits": len(commits), "delivered": delivered, "flagged": flagged}
+
+
+def commit_url(repo: str, sha: str) -> str:
+    return f"https://github.com/{repo}/commit/{sha}"
+
+
+def commit_item(r: dict, c: dict) -> str:
+    files = c["files"][:10] + ([f"and {len(c['files']) - 10} more"] if len(c["files"]) > 10 else [])
+    return (f"[`{c['sha'][:7]}`]({commit_url(r['repo'], c['sha'])}) {c['date'][:10]}, {inert(c['author'])}: "
+            f"{inert(c['subject'])} (committed by {inert(c['committer'])}); {inert(', '.join(files))}. "
+            f"Not the relay's: {cell(c['why'])}.")
+
+
+def watch_title(key: str) -> str:
+    return f"watch({key}): commits in lectures/ after the cutover"
+
+
+def watch_body(r: dict, ticked: set) -> str:
+    url = run_url()
+    open_ = [c for c in r["flagged"] if c["sha"] not in ticked]
+    gone = r.get("missing") or []
+    parts = [
+        f"**{len(r['flagged'])} commit{'s' if len(r['flagged']) != 1 else ''} on {r['repo']}'s `{r['branch']}` "
+        f"touched `lectures/` after its cutover pin, `{r['pin'][:7]}`, and {'are' if len(r['flagged']) != 1 else 'is'} "
+        f"not the relay's: {len(open_)} not yet ticked as ported.**"
+        + (f" {len(gone)} commit{'s' if len(gone) != 1 else ''} listed here {'are' if len(gone) != 1 else 'is'} no "
+           f"longer on `{r['branch']}`: the series' history was rewritten, and the run fails while one is not "
+           "ticked." if gone else ""),
+        "",
+        f"{r['series']} cut over on {r['date']} (its `cutover:` mark in `sync/manifest.yml`); the watch "
+        + (f"ran through {r['through']} (UTC), and is kept on while this issue lists a commit not ticked as ported."
+           if r.get("kept") else f"runs through {r['through']} (UTC).")
+        + " Nothing carries a series' commits into the pool after its switch, so each commit "
+        "below is ported to the pool by pull request (the cutover checklist's E1). Once it is, record the pull "
+        "request in a comment and tick the commit here: a ticked commit no longer fails the nightly run.",
+        "",
+        *[f"- [{'x' if c['sha'] in ticked else ' '}] {commit_item(r, c)}" for c in r["flagged"]],
+        *[f"- [{'x' if m['sha'] in ticked else ' '}] {m['text']}" for m in gone],
+        "",
+        f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".",
+        "",
+        "_Opened by `tools/relay-check watch`; it updates this body each night of the watch and keeps every tick. "
+        "It never closes this issue, and reopens it for a commit not yet listed. It writes nothing to the series._",
+        "",
+        f"<!-- relay-check: watch:{r['series']} -->",
+    ]
+    return "\n".join(parts)
+
+
+def tasks_in(body, repo: str) -> dict:
+    """``{sha: (ticked, text)}``, in order, for each task in an issue body: a
+    list item whose checkbox is followed by the link to one of the series'
+    own commits, as the watch writes it (``commit_item``). Any other line,
+    a note linking a commit in another repository included, is no task. The
+    first task for a commit decides."""
+    pattern = re.compile(r"^\s*[-*] \[([ xX])\] (\[`[0-9a-f]{7,40}`\]\(https://github\.com/" + re.escape(repo)
+                         + r"/commit/([0-9a-f]{40})\).*)$")
+    out = {}
+    for line in str(body or "").splitlines():
+        m = pattern.match(line)
+        if m and m.group(3) not in out:
+            out[m.group(3)] = (m.group(1) != " ", m.group(2))
+    return out
+
+
+def task_states(issues, repo: str) -> dict:
+    """``{sha: (ticked, text)}`` for every commit a series' watch issues hold
+    a task for, each decided by the open issue first, then the oldest."""
+    out = {}
+    for it in sorted(issues, key=lambda i: (i["state"].lower() != "open", i["number"])):
+        for sha, state in tasks_in(it.get("body"), repo).items():
+            out.setdefault(sha, state)
+    return out
+
+
+def ticks_of(issues, repo: str) -> set:
+    return {sha for sha, (ticked, _) in task_states(issues, repo).items() if ticked}
+
+
+def unticked_of(issues, repo: str) -> set:
+    """The commits a series' watch issues list and no one has ticked."""
+    return {sha for sha, (ticked, _) in task_states(issues, repo).items() if not ticked}
+
+
+def listed_missing(found, scanned: set, branch: str, repo: str):
+    """The commits a series' watch issues list that the scan no longer finds
+    on the default branch, each with its task's text (the open issue's
+    first), marked as gone."""
+    out = []
+    for sha, (_, text) in task_states(found, repo).items():
+        if sha not in scanned:
+            if GONE_NOTE not in text:
+                text += f" {GONE_NOTE} `{branch}`: the series' history was rewritten.**"
+            out.append({"sha": sha, "text": text})
+    return out
+
+
+def tasks_of(r: dict) -> set:
+    """The commits a series' watch issue holds a task for."""
+    return {c["sha"] for c in r["flagged"]} | {m["sha"] for m in r.get("missing") or []}
+
+
+def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
+    """Open, update or reopen the issue of each series with a flagged commit,
+    keeping its ticks. The issue is read again just before its update, and
+    that read decides the state of each commit it lists, ticked or not, so
+    a tick or an untick made while the run scanned the series is kept;
+    the ticks read before the scan (``ticks``) decide only for a commit it
+    does not list. ``ticks`` is updated to match, so the run's result counts
+    what the issue holds. A series with no task gets no issue, and an issue
+    of its is left as it is."""
+    flagged = [r for r in results if not r.get("error") and tasks_of(r)]
+    if not flagged:
+        print("issues: nothing flagged, nothing to change")
+        return
+    ensure_label(repo, WATCH_LABEL, "D93F0B", "Opened by tools/relay-check: a commit in a cut-over series' "
+                                              "lectures/ to port to the pool")
+    done = []
+    for r in flagged:
+        found = existing.get(f"watch:{r['series']}") or []
+        keep = next((it for it in found if it["state"].lower() == "open"), found[0] if found else None)
+        ticked = ticks.get(r["series"], set())
+        if keep is not None:
+            fresh = json.loads(gh(["issue", "view", str(keep["number"]), "--repo", repo, "--json", "body,state"])
+                               or "{}")
+            keep = {**keep, "body": fresh.get("body", keep.get("body")), "state": fresh.get("state", keep["state"])}
+            now = tasks_in(keep["body"], r["repo"])
+            ticked = ({sha for sha in ticked if sha not in now}
+                      | {sha for sha, (is_ticked, _) in now.items() if is_ticked}) & tasks_of(r)
+            ticks[r["series"]] = ticked
+        body = watch_body(r, ticked)
+        if keep is None:
+            out = gh(["issue", "create", "--repo", repo, "--title", watch_title(r["series"]), "--label", WATCH_LABEL,
+                      "--body-file", "-"], input_text=body)
+            done.append(f"opened {out.strip()} ({r['series']})")
+            continue
+        listed = set(tasks_in(keep.get("body"), r["repo"]))
+        if keep["state"].lower() != "open":
+            if tasks_of(r) <= ticked and listed >= tasks_of(r):
+                done.append(f"left #{keep['number']} closed ({r['series']}: every commit ticked)")
+                continue
+            gh(["issue", "reopen", str(keep["number"]), "--repo", repo])
+            done.append(f"reopened #{keep['number']} ({r['series']})")
+        gh(["issue", "edit", str(keep["number"]), "--repo", repo, "--title", watch_title(r["series"]),
+            "--body-file", "-"], input_text=body)
+        done.append(f"updated #{keep['number']} ({r['series']})")
+    print("issues: " + "; ".join(done))
+
+
+def watch_summary(results, skipped, ticks, kept=None) -> str:
+    lines = ["### The watch after a cutover", ""]
+    lines.append("For each series inside its watch, the commits on its default branch after its cutover pin that "
+                 "touch `lectures/`, other than the relay's own deliveries (the cutover checklist's E1).")
+    lines.append("")
+    if results:
+        lines += ["| Series | Cut over | Watched through (UTC) | Pin | Head | Commits in `lectures/` | Relay deliveries | "
+                  "Flagged | Result |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for r in results:
+            if r.get("error"):
+                lines.append(f"| {r['series']} | {r['date']} | {r['through']} | `{r['pin'][:7]}` | — | — | — | — | "
+                             f"error: {cell(r['error'])} |")
+                continue
+            open_ = [c for c in r["flagged"] if c["sha"] not in ticks.get(r["series"], set())]
+            result = ("clean" if not r["flagged"] else
+                      f"{len(open_)} to port" + (f", {len(r['flagged']) - len(open_)} ticked as ported"
+                                                 if len(open_) != len(r["flagged"]) else ""))
+            if r.get("history"):
+                result += f"; error: {cell(r['history'])}"
+            lines.append(f"| {r['series']} | {r['date']} | {r['through']} | `{r['pin'][:7]}` | `{r['head'][:7]}` | "
+                         f"{r['commits']} | {len(r['delivered'])} | {len(r['flagged'])} | {result} |")
+        lines.append("")
+    else:
+        lines += ["No series is inside its watch.", ""]
+    if kept:
+        lines += ["Kept on past its window: " + "; ".join(f"{k} ({why})" for k, why in kept.items()) + ".", ""]
+    if skipped:
+        lines += ["Not watched: " + "; ".join(f"{k} ({why})" for k, why in skipped.items()) + ".", ""]
+    for r in results:
+        if r.get("error") or not tasks_of(r):
+            continue
+        lines += [f"#### {r['series']}: commits not from the relay", ""]
+        for c in r["flagged"]:
+            mark = "x" if c["sha"] in ticks.get(r["series"], set()) else " "
+            lines.append(f"- [{mark}] {commit_item(r, c)}")
+        for m in r.get("missing") or []:
+            lines.append(f"- [{'x' if m['sha'] in ticks.get(r['series'], set()) else ' '}] {m['text']}")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def parse_pairs(text: str, what: str, value):
+    out = {}
+    for pair in (text or "").split():
+        key, sep, raw = pair.partition("=")
+        if not sep or not key or not raw:
+            raise CheckError(f"{what}: {pair!r} is not KEY=VALUE")
+        try:
+            out[key] = value(raw)
+        except ValueError:
+            raise CheckError(f"{what}: {pair!r} has no valid value") from None
+    return out
+
+
+def cmd_watch(args, api=None) -> int:
+    series = manifest()
+    today = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
+    through = parse_pairs(" ".join(args.through or []), "--through", date.fromisoformat)
+    local = {}
+    for value in args.checkout or []:  # each at its first `=`: a path may hold spaces
+        key, sep, path = value.partition("=")
+        if not sep or not key or not path:
+            raise CheckError(f"--checkout: {value!r} is not SERIES=DIR")
+        local[key] = Path(path).resolve()
+    for k in list(args.series) + list(through) + list(local):
+        if k not in series:
+            raise CheckError(f"{k} is not a series in sync/manifest.yml")
+        if not series[k]["mark"]:
+            raise CheckError(f"{k} has no `cutover:` mark in sync/manifest.yml, so it has no watch")
+    repo = args.repo or os.environ.get("GITHUB_REPOSITORY")
+    existing, issues_failed = None, False
+    if args.issues or (args.print_issues and repo):
+        try:
+            existing = standing(repo, WATCH_LABEL, "all")
+        except CheckError as exc:
+            issues_failed = True
+            print(f"relay-check watch: error: the watch issues could not be read: {exc}", file=sys.stderr)
+    keys, skipped, kept = [], {}, {}
+    for k, s in series.items():
+        if not s["mark"]:
+            continue
+        start, end = window(s, through, k)
+        open_ = unticked_of((existing or {}).get(f"watch:{k}") or [], s["repo"])
+        if args.series:
+            if k in args.series:
+                keys.append(k)
+        elif start <= today <= end:
+            keys.append(k)
+        elif today > end and open_:
+            keys.append(k)
+            numbers = ", ".join(f"#{it['number']}" for it in existing[f"watch:{k}"])
+            kept[k] = (f"its watch ended on {end}, and {numbers} lists {len(open_)} commit"
+                       f"{'s' if len(open_) != 1 else ''} not ticked as ported")
+        else:
+            skipped[k] = (f"its watch ended on {end}" if today > end else f"its watch starts on {start}")
+    results = []
+    with tempfile.TemporaryDirectory(prefix="relay-check-") as tmp:
+        for k in keys:
+            s = series[k]
+            start, end = window(s, through, k)
+            r = {"series": k, "repo": s["repo"], "branch": s["branch"], "date": s["mark"]["date"],
+                 "through": end.isoformat(), "pin": s["mark"]["pin"], "kept": k in kept, "missing": [],
+                 "history": None, "error": None}
+            try:
+                r.update(watch_one(k, s, Path(tmp), local, api))
+            except CheckError as exc:
+                r["error"] = str(exc)
+                print(f"relay-check watch {k}: error: {exc}", file=sys.stderr)
+            results.append(r)
+    ticks = {}
+    for r in results:
+        if existing is not None and not r.get("error"):
+            found = existing.get(f"watch:{r['series']}") or []
+            r["missing"] = listed_missing(found, {c["sha"] for c in r["flagged"] + r["delivered"]}, r["branch"],
+                                          r["repo"])
+            ticks[r["series"]] = ticks_of(found, r["repo"]) & tasks_of(r)
+    if args.print_issues:
+        for r in results:
+            if not r.get("error") and tasks_of(r):
+                print(f"--issues would keep this open, labelled `{WATCH_LABEL}`:\n### {watch_title(r['series'])}\n"
+                      f"{watch_body(r, ticks.get(r['series'], set()))}\n")
+    if args.issues and existing is not None:
+        try:
+            write_watch_issues(results, repo, existing, ticks)
+        except CheckError as exc:  # the summary is still written
+            issues_failed = True
+            print(f"relay-check watch: error: the issues could not be kept: {exc}", file=sys.stderr)
+    for r in results:
+        gone = [m["sha"] for m in r["missing"] if m["sha"] not in ticks.get(r["series"], set())]
+        if gone:
+            r["history"] = (f"{len(gone)} commit{'s' if len(gone) != 1 else ''} the issue lists, not ticked as "
+                            f"ported, {'are' if len(gone) != 1 else 'is'} no longer on {r['branch']}: its history "
+                            f"was rewritten ({', '.join(sha[:7] for sha in gone)})")
+            print(f"relay-check watch {r['series']}: error: {r['history']}", file=sys.stderr)
+    text = watch_summary(results, skipped, ticks, kept)
+    print("\n" + text)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as fh:
+            fh.write(text)
+    if args.json:
+        Path(args.json).write_text(json.dumps({"check": "watch", "today": today.isoformat(), "results": results,
+                                               "ticked": {k: sorted(v) for k, v in ticks.items()}}, indent=2) + "\n",
+                                   encoding="utf-8")
+    if issues_failed or any(r.get("error") or r.get("history") for r in results):
+        return 2
+    return 1 if any(c["sha"] not in ticks.get(r["series"], set()) for r in results for c in r["flagged"]) else 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI                                                                         #
+# --------------------------------------------------------------------------- #
+def build_parser():
+    p = argparse.ArgumentParser(prog="tools/relay-check", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("series", help="print the series the daily diff checks, for the tools/sync before it")
+    d = sub.add_parser("diff", help="the relay's daily diff for each series not cut over")
+    w = sub.add_parser("watch", help="the watch for a series inside its window after its cutover")
+    for q in (d, w):
+        q.add_argument("series", nargs="*")
+        q.add_argument("--json", help="write the results as JSON")
+        q.add_argument("--summary", help="append the report to this file (the run's summary)")
+        how = q.add_mutually_exclusive_group()
+        how.add_argument("--issues", action="store_true", help="open, update and close this check's issues")
+        how.add_argument("--print-issues", action="store_true", help="print what --issues would post")
+        q.add_argument("--repo", help="owner/name for --issues (default: $GITHUB_REPOSITORY)")
+    w.add_argument("--today", help="the day the watch is for, YYYY-MM-DD (default: today, UTC)")
+    w.add_argument("--through", action="append",
+                   help="SERIES=YYYY-MM-DD: the last day of a series' watch, in place of its default; a "
+                        "whitespace-separated list, or the option repeated")
+    w.add_argument("--checkout", action="append",
+                   help="SERIES=DIR: read the series from a local checkout's HEAD instead of cloning it (the "
+                        "option repeated for each series; DIR is taken whole, spaces and all)")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if getattr(args, "issues", False) and not (args.repo or os.environ.get("GITHUB_REPOSITORY")):
+            raise CheckError("--issues needs --repo owner/name, or $GITHUB_REPOSITORY")
+        if args.command == "series":
+            print(" ".join(diff_series(manifest())))
+            return 0
+        return cmd_diff(args) if args.command == "diff" else cmd_watch(args)
+    except CheckError as exc:
+        print(f"relay-check {args.command}: error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # a crash is an error, never a finding (exit 1)
+        traceback.print_exc()
+        print(f"relay-check {args.command}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
