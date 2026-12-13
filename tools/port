@@ -44,6 +44,15 @@ right):
   bibliography (the pool's is ``tools/bib-merge``'s output), and a file no
   pool lecture uses and no lecture in the pull request names.
 
+Some changes are never applied, but rewritten for the operator and reported
+``by hand``: a lecture or site page deleted or renamed (the report names the
+sites whose ``_toc.yml`` lists it and the pool lectures that link to it, as
+``tools/promote --retire`` checks them), a change to a pool file another
+series' record holds, a section the tool cannot read (a quoted path, a hunk
+whose counts are wrong), a rename from one kind of file to another, a new
+rewrite that would be re-matched inside another (promote's ordering check),
+and a patch that does not apply to its own rewritten base.
+
 The forward rewrites. A pool lecture is its series' copy with the ledger
 entry's ``rewrites`` applied: an ordered list of literal replacements, each
 one non-rescanning ``str.replace`` pass. Every line of a lecture's hunks
@@ -101,9 +110,14 @@ Usage
 
 Exit status: 0 when every file with a place in the pool applied cleanly
 (files with none are reported, and change nothing); 1 when a file applied
-with conflicts, did not apply, or is binary (a diff carries no binary
-content: the report gives the command that fetches it); 2 on an error (a
-usage error, a dirty tree, a branch that exists, a failed ``gh`` call).
+with conflicts, did not apply, is binary (a diff carries no binary content:
+the report gives the command that fetches it) or is ``by hand``; 2 on an
+error (a usage error, a dirty tree, a branch that exists, a failed ``gh``
+call). Nothing is committed unless the exit is 0, and the branch is made
+only once every GitHub read has succeeded, so an error leaves none. If the
+author's no-reply address cannot be read, the commit is made without its
+trailer and the report says so. A pull request based on a branch other
+than the one the pool takes (``jb2``, say) is warned of: expect conflicts.
 
 Before the series' switch the pool still takes its lectures from the series
 (``tools/promote --refresh``), so a port then is a rehearsal: the report
@@ -120,6 +134,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -148,7 +163,8 @@ INDEX_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)(.*)$")
 # not a file reference, so it is left without a word.
 PATTERN_KINDS = ("link", "code-str")
 CLOSING_RE = re.compile(
-    r"(?i)(?<![\w-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![\w-])\s*:?\s*(?=(?:[\w.-]+/[\w.-]+)?#\d)"
+    r"(?i)(?<![\w-])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![\w-])\s*:?\s*"
+    r"(?=(?:[\w.-]+/[\w.-]+)?#\d|https?://github\.com/[\w.-]+/[\w.-]+/(?:issues|pull)/\d)"
 )
 BARE_REF_RE = re.compile(r"(?<![\w/.&#-])#(\d+)\b")
 
@@ -388,8 +404,9 @@ class Place:
     new-file, or none), its path in this repository (None for none), and a
     note (for none, why)."""
 
-    def __init__(self, kind: str, path: Optional[str], note: str = ""):
+    def __init__(self, kind: str, path: Optional[str], note: str = "", hand: bool = False):
         self.kind, self.path, self.note = kind, path, note
+        self.hand = hand  # for none: the change is lost unless someone ports it by hand
 
 
 class Pool:
@@ -397,10 +414,11 @@ class Pool:
     ledger's lectures and files, and the site's folder."""
 
     def __init__(self, key: str, lectures: dict, assets: dict, root: Path = ROOT, repo: str = "",
-                 consumer: bool = False, mark=None):
+                 consumer: bool = False, mark=None, branch: str = "main"):
         self.key = key
         self.root = root
         self.repo = repo
+        self.branch = branch
         self.consumer = consumer
         self.mark = mark
         self.lectures, self.assets = lectures, assets
@@ -421,12 +439,40 @@ class Pool:
         if key not in series:
             raise PortError(f"no series {key!r} in sync/manifest.yml (the series are {', '.join(series)})")
         cfg = series[key] or {}
+        defaults = (PROMOTE.load_yaml(PROMOTE.MANIFEST_PATH) or {}).get("defaults") or {}
         lectures, assets = PROMOTE.load_ledger()
         return cls(key, lectures, assets, ROOT, repo=cfg.get("repo") or "",
-                   consumer=cfg.get("class") == PROMOTE.CONSUMER_CLASS, mark=cfg.get(PROMOTE.CUTOVER_FIELD))
+                   consumer=cfg.get("class") == PROMOTE.CONSUMER_CLASS, mark=cfg.get(PROMOTE.CUTOVER_FIELD),
+                   branch=cfg.get("branch") or defaults.get("branch") or "main")
 
     def entry(self, slug: str):
         return self.lectures.get(f"lectures/{slug}.md")
+
+    def listed_by(self, slug: str):
+        """The sites whose ``sites/<key>/_toc.yml`` lists ``slug``."""
+        out = []
+        sites = self.root / "sites"
+        for toc in sorted(sites.glob("*/_toc.yml")) if sites.is_dir() else []:
+            if slug in PROMOTE.toc_file_slugs(PROMOTE.load_yaml(toc) or {}):
+                out.append(toc.parent.name)
+        return out
+
+    def linked_from(self, slug: str):
+        """The pool lectures whose text links to ``slug`` with a ``{doc}``
+        role (promote's ``inbound_links``, read from this pool)."""
+        pattern = re.compile(r"\{doc\}`(?:[^`<]*<)?(?:[\w-]+:)?" + re.escape(slug) + r">?`")
+        out = []
+        for f in sorted((self.root / "lectures").glob("*.md")):
+            if f.stem != slug and pattern.search(f.read_text(encoding="utf-8", errors="replace")):
+                out.append(f.stem)
+        return out
+
+    def held_elsewhere(self, rel: str):
+        """The series whose file the pool's ``rel`` is, when that is another
+        series' (its record's ``canonical``), else None."""
+        meta = self.assets.get(rel)
+        canonical = meta.get("canonical") if isinstance(meta, dict) else None
+        return canonical if canonical not in (None, PROMOTE.POOL, self.key) else None
 
     def place(self, path: str, new_files=None) -> Place:
         """Where the series' ``path`` (relative to its repository) goes."""
@@ -458,6 +504,11 @@ class Pool:
         if rel.startswith("_static/") and (self.root / self.site / rel).is_file():
             return Place("site", f"{self.site}/{rel}")
         if (self.root / "lectures" / rel).is_file():
+            other = self.held_elsewhere(rel)
+            if other:
+                return Place("none", None, (
+                    f"the pool's {rel} is {other}'s file (the ledger's record), not {self.key}'s: port the "
+                    f"change by hand, through {other}, if it is wanted"), hand=True)
             return Place("file", path, "at the same path in both layouts")
         if new_files and rel in new_files:
             dest = new_files[rel]
@@ -671,7 +722,7 @@ class Bases:
 # --------------------------------------------------------------------------- #
 class Item:
     """One file of the port: its section, its places before and after, its
-    status (applied, conflicts, failed, binary, not ported) and why, its
+    status (applied, conflicts, failed, binary, by hand, not ported) and why, its
     rewritten section, where its three-way base came from, and its
     rewrites (the recorded ones' count, the new ones)."""
 
@@ -786,25 +837,48 @@ def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
     for it in items:
         p = it.patch
         if p.problem:
-            it.status, it.detail = "not ported", p.problem
+            it.status, it.detail = "by hand", p.problem
             continue
         it.old = pool.place(p.old, new_files) if p.old else None
         it.new = pool.place(p.new, new_files) if p.new else None
         unplaced = [pl for pl in (it.old, it.new) if pl is not None and pl.kind == "none"]
         if unplaced:
-            it.status, it.detail = "not ported", unplaced[0].note
+            it.status = "by hand" if any(pl.hand for pl in unplaced) else "not ported"
+            it.detail = unplaced[0].note
             continue
         if it.old is not None and it.new is not None and it.old.kind != it.new.kind:
-            it.status, it.detail = "not ported", (
+            it.status, it.detail = "by hand", (
                 f"a rename from a {it.old.kind} to a {it.new.kind}: port it by hand")
             continue
         old_pool = it.old.path if it.old else None
         new_pool = it.new.path if it.new else None
+        # A lecture or a site page deleted or renamed: what lists it and links
+        # to it must change with it, as promote's --retire checks, so it is
+        # rewritten for the operator but never applied.
+        hold = ""
+        if it.old is not None and it.old.kind in ("lecture", "page") and (p.new is None or p.new != p.old):
+            slug = PROMOTE.slug_of(posixpath.basename(it.old.path))
+            sites = pool.listed_by(slug)
+            links = pool.linked_from(slug) if it.old.kind == "lecture" else []
+            hold = (f"{'deletes' if p.new is None else 'renames'} {it.old.path}: "
+                    + (f"listed by {', '.join(f'sites/{k}/_toc.yml' for k in sites)}" if sites
+                       else "no site's _toc.yml lists it")
+                    + (f"; linked from {', '.join(links)} ({{doc}})" if links else "")
+                    + (f"; its ledger entry stays until tools/promote --retire {slug}"
+                       if it.old.kind == "lecture" and pool.entry(slug) is not None else "")
+                    + ": port it by hand, with those")
         if p.binary:
+            if p.new:
+                target = shlex.quote(new_pool)
+                source = shlex.quote(f"repos/{pool.repo}/contents/{p.new}?ref={head or '<head>'}")
+                it.detail = ("a diff carries no binary content: fetch it with `mkdir -p "
+                             f"{shlex.quote(posixpath.dirname(new_pool))} && gh api -H 'Accept: "
+                             f"application/vnd.github.raw' {source} > {target}`")
+            else:
+                it.detail = f"deleted in the pull request: `git rm {shlex.quote(old_pool)}`"
             it.status = "binary"
-            it.detail = ("a diff carries no binary content: fetch it with `gh api -H 'Accept: "
-                         f"application/vnd.github.raw' 'repos/{pool.repo}/contents/{p.new}?ref={head or '<head>'}' > {new_pool}`"
-                         if p.new else f"deleted in the pull request: `git rm {old_pool}`")
+            if hold:
+                it.status, it.detail = "by hand", hold
             it.text = header_with(p, old_pool, new_pool, None)
             continue
         recorded = []
@@ -833,7 +907,7 @@ def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
             try:
                 it.new_pairs, it.unresolved = new_rewrites(refs, recorded, pool, new_files)
             except PortError as exc:
-                it.status, it.detail = "not ported", f"{exc}: port it by hand"
+                it.status, it.detail = "by hand", f"{exc}: port it by hand"
                 continue
             added_text = "".join(t for h in p.hunks for op, t in h.lines if op == "+")
             kept_text = "".join(t for h in p.hunks for op, t in h.lines if op == " ")
@@ -866,7 +940,7 @@ def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
                 try:
                     post = apply_hunks(base_pool, hunks, old_pool)
                 except PortError as exc:
-                    it.status, it.detail = "failed", (
+                    it.status, it.detail = "by hand", (
                         f"the rewritten patch does not apply to its own rewritten base ({exc}): port it by hand")
                     continue
                 base_id = write_blob(encode(base_pool), pool.root)
@@ -877,6 +951,8 @@ def plan(patches, pool: Pool, bases: Bases, warnings: list, head: str = ""):
             else:
                 it.detail = "no base for a three-way merge"
         it.text = header_with(p, old_pool, new_pool, index_line) + hunk_text(hunks)
+        if hold:
+            it.status, it.detail = "by hand", hold
     return items
 
 
@@ -953,6 +1029,10 @@ def run(args) -> int:
         pr = PullRequest(pool.repo, args.pr)
         if pr.state and pr.state != "OPEN":
             warnings.append(f"{pool.repo}#{args.pr} is {pr.state.lower()}, not open")
+        if pr.base_ref and pr.base_ref != pool.branch:
+            warnings.append(
+                f"{pool.repo}#{args.pr} is based on {pr.base_ref}, not on {pool.branch}, the branch the pool "
+                f"takes: its hunks hold {pr.base_ref}'s lines, so expect conflicts")
         text = pr.diff()
     if pool.consumer:
         warnings.append(f"{args.series} is a consumer series: its lectures are other series' copies, so a "
@@ -963,19 +1043,23 @@ def run(args) -> int:
     base_dir = Path(args.base_dir).resolve() if args.base_dir else None
     bases = Bases(base_dir=base_dir, pr=pr)
 
+    new_branch = None
     if not args.dry_run:
         dirty = decode(git("status", "--porcelain", "--untracked-files=no").stdout).strip()
         if dirty:
             raise PortError("the working tree has changes: commit or stash them first")
         if not args.here:
-            branch = args.branch or f"port/{args.series}-{args.pr}"
-            if git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
-                raise PortError(f"the branch {branch} exists already")
-            git("switch", "-q", "-c", branch)
+            new_branch = args.branch or f"port/{args.series}-{args.pr}"
+            if git("rev-parse", "--verify", "--quiet", f"refs/heads/{new_branch}", check=False).returncode == 0:
+                raise PortError(f"the branch {new_branch} exists already")
+
+    # Everything that reads GitHub or can stop the run happens here, before
+    # the branch exists: a failure leaves no branch behind.
+    items = plan(parse_diff(text), pool, bases, warnings, head=pr.head if pr else "")
+    if new_branch:
+        git("switch", "-q", "-c", new_branch)
     branch = decode(git("rev-parse", "--abbrev-ref", "HEAD").stdout).strip()
     at = decode(git("rev-parse", "--short", "HEAD").stdout).strip()
-
-    items = plan(parse_diff(text), pool, bases, warnings, head=pr.head if pr else "")
     for it in items:
         if it.status:
             continue
@@ -986,7 +1070,7 @@ def run(args) -> int:
     out = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix=f"port-{args.series}-{args.pr}-"))
     out.mkdir(parents=True, exist_ok=True)
     (out / "port.patch").write_bytes(encode("".join(it.text for it in items if it.text)))
-    failed = [it for it in items if it.status in ("failed", "binary") and it.text]
+    failed = [it for it in items if it.status in ("failed", "binary", "by hand") and it.text]
     if failed:
         (out / "failed.patch").write_bytes(encode("".join(it.text for it in failed)))
     report = {
@@ -1017,7 +1101,7 @@ def run(args) -> int:
     counts = {}
     for it in items:
         counts[it.status] = counts.get(it.status, 0) + 1
-    needs_hand = any(it.status in ("conflicts", "failed", "binary") for it in items)
+    needs_hand = any(it.status in ("conflicts", "failed", "binary", "by hand") for it in items)
     applied = [it for it in items if it.status == "applied"]
 
     committed = None
@@ -1027,7 +1111,14 @@ def run(args) -> int:
         elif not applied:
             warnings.append("not committed: nothing in the pull request has a place in the pool")
         else:
-            co = args.co_author if args.co_author is not None else (pr.co_author() if pr else None)
+            co = args.co_author
+            if co is None and pr is not None:
+                try:
+                    co = pr.co_author()
+                except (PortError, ValueError, KeyError, TypeError) as exc:
+                    co = None
+                    warnings.append(f"the author's no-reply address could not be read ({exc}): committed without "
+                                    "a Co-authored-by: trailer, so add it by hand (git commit --amend)")
             git("commit", "-q", "-F", "-", input=encode(commit_message(pool.repo, args.pr, pr.title if pr else "", co)))
             committed = decode(git("rev-parse", "HEAD").stdout).strip()
     report["commit"] = committed
