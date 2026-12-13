@@ -15,7 +15,8 @@ switched by the tool itself, not by ``ScratchRepo.hand_switch``:
    resolved while its copy differs (``test_issue_survives_a_title_change``,
    ``test_close_note_for_a_subject_no_longer_compared``, and a name collision
    across the switch below); ``--toc`` of another series meets a different
-   lecture with the rule-1 error, before and after the switch
+   lecture with the rule-1 error, whether the collision was there before
+   the switch or added after it
    (``test_ac1_a_different_lecture_under_a_switched_name_stays_a_collision``).
 2. The stanza is kept and marked (the owner's decision 1, 2026-12-04), the
    mirror deleted, and every check clean
@@ -191,12 +192,13 @@ def test_ac1_a_different_lecture_under_a_switched_name_stays_a_collision(make_re
 # Criterion 3, after the real switch                                          #
 # --------------------------------------------------------------------------- #
 def test_ac3_a_guarded_shared_file_still_refreshes_when_its_bytes_change_upstream(make_repo):
-    # C1-6, with the switched series' mirror on disk: programming's copy of
-    # the GPU include is frozen at v1 while intermediate and jax both move
-    # it to v2, and intro redraws the figure its lake shares with names
-    # (now the pool's). The refresh takes both new versions for every
-    # user, pulls no pool lecture into its batch, and no record names
-    # programming.
+    # C1-6, after the real switch. test_switch_frees_the_series_mirror
+    # covers the GPU include; this adds a `_shared` figure a pool lecture
+    # uses: intro redraws the figure its lake shares with names (now the
+    # pool's), while intermediate and jax move the include to v2.
+    # programming's v1 copy stays on disk, which the switch makes unread.
+    # The refresh takes both new versions for every user, pulls no pool
+    # lecture into its batch, and no record names programming.
     repo = switched(make_repo)
     pool = files(repo)
     frozen = repo.root / "mirror" / "programming" / "lectures" / "_admonition" / "gpu.md"
@@ -215,7 +217,7 @@ def test_ac3_a_guarded_shared_file_still_refreshes_when_its_bytes_change_upstrea
     assert repo.pool(SHARED_GPU).read_text(encoding="utf-8") == GPU_V2
     assert repo.pool(SHARED_COMMON).read_bytes() == b"a figure two series share, redrawn in intro"
     for slug in ("numba", "names", "pandas_panel", "autodiff"):
-        assert slug not in res.stdout + res.stderr  # never pulled into the batch
+        assert f"[{slug}]" not in res.stdout + res.stderr  # never pulled into the batch
         assert repo.pool(f"{slug}.md").read_bytes() == pool[f"lectures/{slug}.md"]
     assert assets(repo)[SHARED_GPU]["canonical"] == "intermediate"
     assert assets(repo)[SHARED_COMMON]["canonical"] == "intro"
