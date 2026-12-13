@@ -1,5 +1,6 @@
 """.github/workflows/relay.yml (QuantEcon/project-monorepo#81): the relay's
-delivery, run by hand, to the test double alone.
+delivery, run by hand, to the test double (dp) and, from its cutover,
+programming's own repository.
 
 The workflow is read as YAML and checked: its trigger, its allow-list of
 targets, its permissions job by job, where the App's secrets and token are,
@@ -107,9 +108,15 @@ def targets():
     return dict(pair.split("=", 1) for pair in workflow()["env"]["TARGETS"].split())
 
 
-def test_the_only_target_is_the_test_double():
-    assert targets() == {"dp": "QuantEcon/test-lecture-dp"}
+def test_the_targets_are_the_test_double_and_programming_from_its_cutover():
+    """dp's pair is the test double; programming, the first live series,
+    joins at its cutover (QuantEcon/project-monorepo#86). Each site offered
+    is one TARGETS pairs, and one site.yml builds."""
+    assert targets() == {"dp": "QuantEcon/test-lecture-dp",
+                         "programming": "QuantEcon/lecture-python-programming"}
     assert workflow()[True]["workflow_dispatch"]["inputs"]["site"]["options"] == sorted(targets())
+    for site in targets():
+        assert (ROOT / "sites" / site / "site.yml").is_file(), site
 
 
 def check(env, tmp_path):
@@ -119,16 +126,25 @@ def check(env, tmp_path):
     return run_script(script, {**base, **env}, tmp_path)
 
 
-def test_the_listed_pair_passes_and_names_the_target(tmp_path):
-    res, outputs = check({}, tmp_path)
+@pytest.mark.parametrize("env, repository", [
+    ({}, "QuantEcon/test-lecture-dp"),
+    ({"SITE": "programming", "TARGET": "QuantEcon/lecture-python-programming"}, "QuantEcon/lecture-python-programming"),
+])
+def test_the_listed_pair_passes_and_names_the_target(tmp_path, env, repository):
+    res, outputs = check(env, tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert outputs == {"repository": "QuantEcon/test-lecture-dp", "owner": "QuantEcon", "name": "test-lecture-dp"}
+    assert outputs == {"repository": repository, "owner": "QuantEcon", "name": repository.split("/")[1]}
 
 
 @pytest.mark.parametrize("env, error", [
     ({"TARGET": "QuantEcon/lecture-dp"}, "dp=QuantEcon/lecture-dp is not in TARGETS"),
     ({"TARGET": "QuantEcon/lecture-python.myst"}, "is not in TARGETS"),
     ({"SITE": "intro"}, "intro=QuantEcon/test-lecture-dp is not in TARGETS"),
+    # A pair is the site and its target together: neither site reaches the other's repository.
+    ({"TARGET": "QuantEcon/lecture-python-programming"}, "dp=QuantEcon/lecture-python-programming is not in TARGETS"),
+    ({"SITE": "programming"}, "programming=QuantEcon/test-lecture-dp is not in TARGETS"),
+    ({"SITE": "programming", "TARGET": "QuantEcon/lecture-python-programming.notebooks"},
+     "programming=QuantEcon/lecture-python-programming.notebooks is not in TARGETS"),
     ({"TARGET": "QuantEcon/test-lecture-dp extra"}, "target must be a repository, as owner/name"),
     ({"TARGET": "QuantEcon/test-lecture-dp\n::warning::x"}, "target must be a repository, as owner/name"),
     ({"TARGET": "dp=QuantEcon/test-lecture-dp"}, "target must be a repository, as owner/name"),
