@@ -9,10 +9,50 @@ name: sync
 # The tool is invoked via `uv run --script` (not the bare `tools/sync` path) so
 # CI does not depend on the committed executable bit of tools/sync.
 #
-# NOTE ON PERMISSIONS: this job pushes a refreshed sync/state.yml to main using
-# the default GITHUB_TOKEN. Once branch protection is enabled on main, this job
-# will need a sanctioned bypass identity -- a GitHub App token or a fine-grained
-# PAT -- instead of GITHUB_TOKEN, which cannot push past protected-branch rules.
+# THE PUSH: the pin commit goes to main with a token from the
+# quantecon-lectures App, not GITHUB_TOKEN, so that it still lands once main
+# has rulesets: the App is on their bypass list, and GITHUB_TOKEN cannot get
+# past a ruleset (QuantEcon/project-monorepo#83, the author kit's step 2). The
+# work is in two jobs, so that the job holding the App's secrets runs none of
+# this repository's code and nothing fetched at run time:
+#   refresh-pins  checks out main and runs tools/sync --update --pin-only
+#                 (uv, and PyYAML from PyPI) with GITHUB_TOKEN reading the
+#                 repository alone, then hands sync/state.yml, if it changed,
+#                 to the next job as an output. No secret, no write.
+#   push-pins     runs only when the file changed. It declares the
+#                 lectures-app environment, which holds the App's two secrets
+#                 and admits main alone, so a run on any other branch fails
+#                 before its first step (QuantEcon/project-monorepo#82; the
+#                 owner, 2026-12-03). It checks out the same commit with no
+#                 credential, writes the file, refuses any change but one to
+#                 sync/state.yml, mints a token for this repository alone with
+#                 contents write and nothing more, and commits and pushes as
+#                 the App: the token reaches git through the step's
+#                 environment, never a file or the command line, with git's
+#                 hooks off. create-github-app-token revokes the token when the
+#                 job ends. So a dependency that turned hostile in the first
+#                 job could at most hand over a different sync/state.yml; it
+#                 never runs beside the private key or the token.
+# Nothing here writes an issue or a pull request.
+#
+# WHAT A PIN COMMIT STARTS: a push by GITHUB_TOKEN started no workflow; a push
+# by the App starts each one that runs on a push to main touching
+# sync/state.yml. Today that is two:
+#   site-build  (its push paths include sync/state.yml): its matrix job, which
+#               compares the push with the last build on main that succeeded.
+#               tools/affected-sites sends sync/state.yml only to sites in the
+#               `series` environment, of which there are none, so no site is
+#               built and the build job is skipped. While a site is red on
+#               main, though, the pin commit builds it again, as any push to
+#               main would (site-build's WHICH SITES).
+#   all-checks  (every push to main): waits for site-build's run, and passes
+#               with it.
+# drift-check and shadow-detect start after this workflow (workflow_run), not
+# on its push; shadow-detect's push trigger is sync/ledger.yml alone, which a
+# pin commit never touches. pool-check and tests run on pull requests and by
+# hand. site-build.yml's own header still says the pin commits start no run
+# there: that comment is mended with the next change to site-build.yml, since
+# a change to that file builds every site.
 
 on:
   schedule:
@@ -28,15 +68,35 @@ on:
     - cron: '47 18 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
+
+# bash, as `shell: bash` runs it, -eo pipefail.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   refresh-pins:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.pins.outputs.changed }}
+      base: ${{ steps.pins.outputs.base }}
+      state: ${{ steps.pins.outputs.state }}
     steps:
+      - name: Refuse a run off main
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::sync refreshes main's pins alone, and this run is on $GITHUB_REF"
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@v6
@@ -44,14 +104,122 @@ jobs:
       - name: Refresh pinned SHAs (no mirror download)
         run: uv run --script tools/sync --update --pin-only
 
-      - name: Commit refreshed SHAs if changed
+      - name: Hand the refreshed sync/state.yml to the push, if it changed
+        id: pins
         run: |
-          if [ -n "$(git status --porcelain sync/state.yml)" ]; then
-            git config user.name  'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git add sync/state.yml
-            git commit -m 'sync: refresh pinned SHAs'
-            git push
-          else
+          echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [ -z "$(git status --porcelain sync/state.yml)" ]; then
             echo 'No change to sync/state.yml -- nothing to commit.'
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          git diff -- sync/state.yml
+          # One line of base64, so the file reaches the next job byte for byte.
+          state=$(base64 -w0 < sync/state.yml)
+          if [ -z "$state" ]; then
+            echo "::error::sync/state.yml changed, but it could not be encoded for the push"
+            exit 1
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+  push-pins:
+    needs: refresh-pins
+    if: needs.refresh-pins.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The App's secrets are in this environment, which admits main alone, so
+    # a workflow on another branch cannot mint the App's token.
+    environment: lectures-app
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The push below uses the App's token, in its own step's environment.
+          persist-credentials: false
+
+      - name: Write the refreshed sync/state.yml, and refuse any other change
+        env:
+          BASE: ${{ needs.refresh-pins.outputs.base }}
+          STATE: ${{ needs.refresh-pins.outputs.state }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::sync pushes to main alone, and this run is on $GITHUB_REF"
+            exit 1
+          fi
+          # What the first job hands over is not trusted here, and this job
+          # prints none of it: a line of it the runner read as a command
+          # (`::stop-commands::`, after a carriage return) could turn off the
+          # masking of the token. BASE is printed only once it is a full SHA,
+          # and of the file only the count of lines changed (the first job's
+          # log has the diff).
+          if ! [[ "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::the first job handed over no commit, or one that is not a full SHA, so nothing is pushed"
+            exit 1
+          fi
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$BASE" ]; then
+            echo "::error::this job checked out $head, not $BASE, the commit the pins were refreshed on"
+            exit 1
+          fi
+          if [ -z "$STATE" ]; then
+            echo "::error::the first job handed over no sync/state.yml, so nothing is pushed"
+            exit 1
+          fi
+          printf '%s' "$STATE" | base64 -d > sync/state.yml
+          if [ ! -s sync/state.yml ]; then
+            echo "::error::the sync/state.yml handed over is empty, so nothing is pushed"
+            exit 1
+          fi
+          changed=$(git status --porcelain --untracked-files=all)
+          if [ "$changed" != " M sync/state.yml" ]; then
+            echo "::error::the refreshed pins are not a change to sync/state.yml alone, so nothing is pushed:"
+            echo "${changed:-(no change)}"
+            exit 1
+          fi
+          git diff --numstat -- sync/state.yml
+
+      - name: Mint the App's token for this repository
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.LECTURES_APP_ID }}
+          private-key: ${{ secrets.LECTURES_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Commit the pins as the App and push them to main
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          # No hook runs while the token is in this step: core.hooksPath for
+          # every git command, through the environment.
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.hooksPath
+          GIT_CONFIG_VALUE_0: /dev/null
+        run: |
+          bot_id=$(gh api "users/${APP_SLUG}%5Bbot%5D" --jq .id)
+          if ! [[ "$bot_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::GitHub gave no user ID for ${APP_SLUG}[bot]: '$bot_id'"
+            exit 1
+          fi
+          # git pushes with the App's token through this step's environment,
+          # after the hooks setting.
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_1="http.https://github.com/.extraheader"
+          basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $basic"
+          bot="${APP_SLUG}[bot]"
+          email="${bot_id}+${bot}@users.noreply.github.com"
+          git add sync/state.yml
+          GIT_AUTHOR_NAME="$bot" GIT_AUTHOR_EMAIL="$email" \
+          GIT_COMMITTER_NAME="$bot" GIT_COMMITTER_EMAIL="$email" \
+            git commit -q -m 'sync: refresh pinned SHAs'
+          # A plain push: if main moved since the checkout, it is refused (a
+          # re-run keeps the old commit), and a new run re-pins on top of it.
+          git push origin HEAD:refs/heads/main
+          echo "Pushed $(git rev-parse HEAD) to main as $bot."
