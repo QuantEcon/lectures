@@ -279,7 +279,7 @@ def test_build_inputs_are_the_workflows_path_filter_outside_the_pool_and_the_sit
     on = workflow().get("on", workflow().get(True))
     for event in ("push", "pull_request"):
         paths = [p for p in on[event]["paths"] if not p.startswith(("lectures/", "sites/"))]
-        assert sorted(paths) == sorted(tool.BUILD_INPUTS + tool.SERIES_INPUTS), event
+        assert sorted(paths) == sorted(tool.BUILD_INPUTS + tool.SERIES_INPUTS + tool.HISTORY_INPUTS), event
 
 
 def test_the_workflow_lists_renamed_paths_by_both_names_and_separates_them_with_nul():
@@ -325,3 +325,12 @@ def test_a_call_from_publish_builds_the_sites_it_names_and_grants_what_the_calle
     for name, job in workflow()["jobs"].items():
         for scope, level in (job.get("permissions") or {}).items():
             assert granted.get(scope) in (level, "write"), (name, scope)
+
+
+def test_a_page_history_snapshot_reaches_its_own_site_alone(repo):
+    # tools/stage-site reads sync/history/<key>.json for site <key> alone
+    # (QuantEcon/project-monorepo#84); a snapshot for a series with no site
+    # given reaches none.
+    assert sites(repo, "sync/history/dp.json") == ["dp"]
+    assert sites(repo, "sync/history/intro.json", "sync/history/jax.json") == ["intro"]
+    assert sites(repo, "sync/history/README.md") == []

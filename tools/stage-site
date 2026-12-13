@@ -116,6 +116,42 @@ error (exit 2), before anything is copied (``--local-links`` reads its
 files as before). Each copy is recorded like the site's files, so
 ``--clean`` removes it the same way.
 
+Page history from two repositories (QuantEcon/project-monorepo#84). For a
+series marked cut over (``cutover:`` in ``sync/manifest.yml``), the staged
+``_config.yml`` gains three of quantecon-book-theme's options under
+``sphinx.config.html_theme_options``, so a page shows this repository's
+commits from the cutover on, then the series repository's up to its frozen
+pin, each change once:
+
+* ``history_since``: the monorepo side of the page-history boundary, the
+  commit that added the series' mark (``tools/sync --boundary <key>``, which
+  needs the full history of this repository);
+* ``history_snapshot``: ``../sync/history/<key>.json``, the series' own
+  history up to the mark's pin, which ``tools/promote --switch`` writes;
+  the theme reads the path against ``lectures/``, where the staged
+  ``_config.yml`` sits;
+* ``history_path_map``: each of the site's own pages, ``<name>.md``, to
+  ``sites/<key>/<name>.md``, where git has its history (a staged copy has
+  none).
+
+The two need each other: the boundary without the snapshot would leave
+out each page's history before the cutover, and the snapshot without the
+boundary would list the pool's copies of the series' commits (its
+promotions and refreshes) beside the commits themselves, and the theme
+warns, failing a strict build, on a boundary that does not resolve or a
+shallow clone. So when either is missing (no snapshot file; or no boundary:
+the mark not yet committed, a shallow clone, no git), staging sets neither,
+the lectures show this repository's history alone, as before the cutover,
+and it says why in a warning line (under GitHub Actions, as an annotation and
+in the step's summary too). A switch pull request's own build is not such a
+case: its checkout is the pull request's merge commit, which adds the mark,
+so the boundary is that commit and the pages show the series' history alone.
+The path map needs neither, so it is always set. The options are written
+into the copy's text (the site's file is never changed), and the copy is
+read back as YAML and checked to be the site's configuration with the three
+options added, or staging stops before anything is copied (exit 2). A series
+with no mark is staged as before.
+
 Usage
 -----
     tools/stage-site dp                 # stage dp's pages, files, _config.yml and _toc.yml into lectures/
@@ -139,6 +175,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -149,6 +186,12 @@ RECORD_PATH = ROOT / "_build" / "stage-site.json"
 ORIGINALS_DIR = ROOT / "_build" / "stage-site-originals"
 MANIFEST_PATH = ROOT / "sync" / "manifest.yml"
 LEDGER_PATH = ROOT / "sync" / "ledger.yml"
+HISTORY_DIR = ROOT / "sync" / "history"
+SYNC_TOOL = ROOT / "tools" / "sync"
+# The line of `tools/sync --boundary KEY` that names the monorepo side.
+BOUNDARY_RE = re.compile(r"^\s*monorepo side:\s+(?P<sha>[0-9a-f]{40})\b", re.M)
+# quantecon-book-theme's page-history options, as staging writes them.
+HISTORY_OPTIONS = ("history_since", "history_snapshot", "history_path_map")
 # The files every site holds. The first two mark a folder as a site.
 SITE_FILES = ("_toc.yml", "site.yml", "_config.yml")
 # Copied into lectures/ with the pages, for jb build to find there.
@@ -560,6 +603,145 @@ def old_path_plan(key: str, site: Path, staged):
     return copies, notes + [line for kind in NOT_COPIED for line in lines[kind]], {k: len(lines[k]) for k in NOT_COPIED}
 
 
+def cutover_mark(key: str):
+    """Series ``key``'s ``cutover:`` mark in ``sync/manifest.yml`` (a mapping
+    with its ``pin``), or None: no manifest, no such series, or no mark."""
+    if not MANIFEST_PATH.is_file():
+        return None
+    manifest = read_yaml(MANIFEST_PATH)
+    series = (manifest.get("series") if isinstance(manifest, dict) else None) or {}
+    entry = series.get(key) if isinstance(series, dict) else None
+    mark = entry.get("cutover") if isinstance(entry, dict) else None
+    return mark if isinstance(mark, dict) and isinstance(mark.get("pin"), str) else None
+
+
+def monorepo_boundary(key: str):
+    """``(sha, None)``: the monorepo side of ``key``'s page-history boundary,
+    as ``tools/sync --boundary`` finds it; or ``(None, why)``."""
+    try:
+        proc = subprocess.run([sys.executable, str(SYNC_TOOL), "--boundary", key], capture_output=True, text=True,
+                              cwd=str(ROOT))
+    except OSError as exc:
+        return None, f"`tools/sync --boundary {key}` could not run: {exc}"
+    m = BOUNDARY_RE.search(proc.stdout) if proc.returncode == 0 else None
+    if m:
+        return m.group("sha"), None
+    said = [line.strip() for line in proc.stderr.splitlines() if line.strip()]
+    why = said[0] if said else f"exit {proc.returncode}, and no monorepo side printed"
+    return None, f"`tools/sync --boundary {key}` found none ({why.removeprefix('error: ')})"
+
+
+def history_plan(key: str, site: Path):
+    """``None`` for a series with no ``cutover:`` mark; else ``(options,
+    warnings)``: the page-history options the staged ``_config.yml`` gains
+    (see the module's docstring), and why the series' history is left out,
+    if it is."""
+    if cutover_mark(key) is None:
+        return None
+    snapshot = HISTORY_DIR / f"{key}.json"
+    warnings = []
+    if not snapshot.is_file():
+        warnings.append(f"{shown(snapshot)} is not there (`tools/promote --switch {key}` writes it)")
+    since, why = monorepo_boundary(key)
+    if since is None:
+        warnings.append(why)
+    options = {}
+    if not warnings:
+        options["history_since"] = since
+        options["history_snapshot"] = Path(os.path.relpath(snapshot, POOL_DIR)).as_posix()
+    pages = sorted(p.name for p in site.iterdir() if p.is_file() and p.suffix == ".md")
+    if pages:
+        options["history_path_map"] = {name: f"sites/{key}/{name}" for name in pages}
+    return options, warnings
+
+
+def config_with_history(text: str, options, where: str) -> str:
+    """``text``, a site's ``_config.yml``, with ``options`` added at the end of
+    its ``sphinx.config.html_theme_options`` block, each on one line, its
+    value in JSON (which YAML reads as written). The result is read back and
+    must be the same configuration with those options set; anything else
+    (no such block, a layout this does not place lines in) is a ValueError
+    naming ``where``."""
+    import yaml
+
+    before = yaml.safe_load(text)
+    lines = text.splitlines(keepends=True)
+    heads = [i for i, line in enumerate(lines) if re.match(r"[ ]*html_theme_options:[ ]*(#.*)?$", line.rstrip("\r\n"))]
+    if len(heads) != 1:
+        raise ValueError(f"{where}: staging adds the page-history options to its html_theme_options block, and it "
+                         f"has {len(heads) or 'no'} line{'s' if len(heads) > 1 else ''} opening one")
+    head = heads[0]
+    indent = len(lines[head]) - len(lines[head].lstrip(" "))
+    child, last = None, head
+    for i in range(head + 1, len(lines)):
+        stripped = lines[i].strip()
+        if not stripped:
+            continue
+        depth = len(lines[i]) - len(lines[i].lstrip(" "))
+        if stripped.startswith("#"):
+            if child is not None and depth >= child:
+                last = i
+            continue
+        if depth <= indent:
+            break
+        child = depth if child is None else child
+        last = i
+    if child is None:
+        raise ValueError(f"{where}: its html_theme_options block has no option under it, so staging cannot tell "
+                         "where the page-history options go")
+    eol = "\r\n" if lines[last].endswith("\r\n") else "\n"
+    added = [" " * child + "# staged by tools/stage-site: page history from two repositories (sync/manifest.yml's "
+             "cutover mark)" + eol]
+    added += [" " * child + f"{name}: {json.dumps(options[name])}" + eol for name in HISTORY_OPTIONS if name in options]
+    if not lines[last].endswith(("\n", "\r")):
+        lines[last] += eol
+    after_text = "".join(lines[:last + 1] + added + lines[last + 1:])
+    after = yaml.safe_load(after_text)
+    try:
+        theme = after["sphinx"]["config"]["html_theme_options"]
+        expected = copy_with(before, {**before["sphinx"]["config"]["html_theme_options"], **options})
+    except (KeyError, TypeError):
+        theme, expected = None, None
+    if theme is None or after != expected:
+        raise ValueError(f"{where}: staging could not add the page-history options to "
+                         "sphinx.config.html_theme_options alone, as YAML reads the file")
+    return after_text
+
+
+def copy_with(config, theme_options):
+    """``config`` with ``sphinx.config.html_theme_options`` replaced."""
+    sphinx = dict(config["sphinx"])
+    sphinx["config"] = {**sphinx["config"], "html_theme_options": theme_options}
+    return {**config, "sphinx": sphinx}
+
+
+def history_lines(key: str, options, warnings):
+    """What staging prints about page history: one line, and a line for each
+    reason the series' history is left out."""
+    mapped = len(options.get("history_path_map") or {})
+    pages = f"{mapped} site page(s) mapped to sites/{key}/"
+    if not warnings:
+        return [f"stage-site {key}: page history from two repositories ({key} is marked cut over): this repository's "
+                f"commits since {options['history_since'][:12]}, then the series' from "
+                f"{options['history_snapshot'].removeprefix('../')}; {pages}"], []
+    out = [f"stage-site {key}: page history: {key} is marked cut over, but the series' history is left out, so its "
+           f"lectures show this repository's history alone, as before its cutover; {pages}"]
+    notes = [f"  [page history] {why}" for why in warnings]
+    return out + notes, notes
+
+
+def write_history_summary(key: str, line: str, notes):
+    """Under GitHub Actions, page history left out in the step's summary and
+    as a warning annotation, where it is seen."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not (notes and path):
+        return
+    print(f"::warning title=Page history (tools/stage-site {key})::" + "; ".join(n.strip() for n in notes))
+    text = f"#### Page history (`tools/stage-site {key}`)\n\n{line}\n\n" + "".join(f"- {n.strip()}\n" for n in notes)
+    with open(path, "a", encoding="utf-8") as out:
+        out.write(text + "\n")
+
+
 def write_step_summary(key: str, summary: str, warnings):
     """Under GitHub Actions, the old paths' counts and each warning in the
     step's summary as well, where a map that shrank is seen."""
@@ -653,6 +835,17 @@ def stage(key: str, site: Path, local_links: bool = False) -> int:
             return 1
     old_paths = old_path_plan(key, site, {dst for _, dst in pairs})
     copies = old_paths[0] if old_paths else []
+    # The bytes a copy is written with in place of its source's: the
+    # _config.yml of a cut-over series, with the page-history options.
+    written = {}
+    history = history_plan(key, site)
+    if history and history[0] and (site / "_config.yml").is_file():
+        config = site / "_config.yml"
+        written[POOL_DIR / "_config.yml"] = config_with_history(
+            config.read_text(encoding="utf-8"), history[0], shown(config)).encode("utf-8")
+
+    def sha_of(src, dst):
+        return hashlib.sha256(written[dst]).hexdigest() if dst in written else digest(src)
     dirs = []
     for _, dst in pairs + copies:
         parent = dst.parent
@@ -671,7 +864,7 @@ def stage(key: str, site: Path, local_links: bool = False) -> int:
     RECORD_PATH.parent.mkdir(parents=True, exist_ok=True)
     RECORD_PATH.write_text(
         json.dumps(
-            {"site": key, "files": [{"path": shown(dst), "sha256": digest(src)} for src, dst in pairs]
+            {"site": key, "files": [{"path": shown(dst), "sha256": sha_of(src, dst)} for src, dst in pairs]
              + [{"path": shown(dst), "sha256": digest(src), "from": shown(src)} for src, dst in copies], "dirs": dirs,
              "rewritten": rewritten},
             indent=2,
@@ -680,7 +873,10 @@ def stage(key: str, site: Path, local_links: bool = False) -> int:
     )
     for src, dst in pairs + copies:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dst)
+        if dst in written:
+            dst.write_bytes(written[dst])
+        else:
+            shutil.copyfile(src, dst)
     if plan:
         ORIGINALS_DIR.mkdir(parents=True, exist_ok=True)
         for path, new, _ in plan:
@@ -690,6 +886,11 @@ def stage(key: str, site: Path, local_links: bool = False) -> int:
     print(f"stage-site {key}: {len(pairs) + len(copies)} file(s) copied into lectures/"
           + (f", {len(copies)} of them to the series' old paths" if copies else "")
           + f" (recorded in {shown(RECORD_PATH)})")
+    if history:
+        lines, notes = history_lines(key, *history)
+        for line in lines:
+            print(line)
+        write_history_summary(key, lines[0], notes)
     if local_links:
         print(f"stage-site {key}: {sum(n for _, _, n in plan)} link(s) in {len(plan)} lecture(s) rewritten to "
               "lectures within the site")

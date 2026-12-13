@@ -236,8 +236,14 @@ class ScratchRepo:
     def bib_merge(self, *args, env=None):
         return self.run("bib-merge", *args, env=env)
 
-    def promote(self, *args):
-        return self.run("promote", *args)
+    def promote(self, *args, history=False, env=None):
+        """``tools/promote ARGS``. The switch also writes the series'
+        page-history snapshot, from a full clone of its repository, which a
+        scratch repository has none of: so ``--switch`` runs with
+        ``--no-history`` unless ``history`` (test_history_snapshot.py)."""
+        if "--switch" in args and not history:
+            args = (*args, "--no-history")
+        return self.run("promote", *args, env=env)
 
     def drift_check(self, *args):
         return self.run("drift-check", *args)

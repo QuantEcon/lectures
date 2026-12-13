@@ -77,7 +77,8 @@ name: site-build
 # job fails in "Initialize containers" with unauthorized.
 #
 # EACH LEG, in its container or on its machine:
-#   1. checks out with full history (the theme dates each page from git log);
+#   1. checks out with full history (the theme dates each page from git log,
+#      and a cut-over series' page-history boundary is read from it: step 5);
 #   2. in the series environment, reconstructs mirror/<key>/ at its pin
 #      (tools/sync <key>: a sparse, shallow fetch of the series' lectures/
 #      and environment.yml, a few seconds), for the one file the cache key
@@ -95,7 +96,11 @@ name: site-build
 #      finds them with no --config or --toc, and where build-lectures' check
 #      of the executed notebooks reads the configuration; for a consumer
 #      site with site.yml's local_links, also its links to lectures it
-#      carries made links within it (--local-links; sites/README.md);
+#      carries made links within it (--local-links; sites/README.md); for a
+#      series marked cut over, the theme's page-history options in the
+#      staged _config.yml, so each page shows this repository's commits since
+#      the cutover, then the series' own up to its frozen pin
+#      (sync/history/<key>.json; QuantEcon/project-monorepo#84);
 #   6. builds HTML with QuantEcon/actions' build-lectures, `jb build lectures`,
 #      strict: `-n -W --keep-going`, so a warning, a cell that raises, an
 #      unresolved reference or a label two selected lectures both define
@@ -194,8 +199,9 @@ name: site-build
 # executed).
 #
 # TRIGGERS: a push to main or a pull request that touches the pool, the sites,
-# the tools a leg runs, what tools/sync reads, the environment list in
-# _base/, and this file; a manual run;
+# the tools a leg runs, what tools/sync reads, a cut-over series' page-history
+# snapshot (sync/history/), the environment list in _base/, and this file; a
+# manual run;
 # and twice a week on main, Monday and Thursday at 05:17 UTC, which keeps each
 # site's cache in use (GitHub drops a cache not read for 7 days, after which
 # every pull request would build cold). With every page in the cache, such a
@@ -267,6 +273,7 @@ on:
       - 'tools/affected-sites'
       - 'sync/manifest.yml'
       - 'sync/state.yml'
+      - 'sync/history/*.json'
       - '_base/**'
       - '.github/workflows/site-build.yml'
   # The same paths: keep the two lists in step.
@@ -283,6 +290,7 @@ on:
       - 'tools/affected-sites'
       - 'sync/manifest.yml'
       - 'sync/state.yml'
+      - 'sync/history/*.json'
       - '_base/**'
       - '.github/workflows/site-build.yml'
   workflow_dispatch:
