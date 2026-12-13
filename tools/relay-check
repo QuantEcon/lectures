@@ -48,6 +48,11 @@ included. The series is cloned without its files' contents
 A series stays watched after its window while its watch issue lists a
 commit not ticked as ported (the issues are read with ``--issues`` or
 ``--print-issues``), so a run never turns green on a commit no one ported.
+A commit the issue lists that is no longer on the default branch (a force
+push kept the pin and dropped it) stays in the issue, marked so, and while
+it is not ticked the run fails as an error: the series' history changed.
+Each issue is read again just before it is updated, so a tick made while
+the run scanned the series is kept, and counts.
 
 ISSUES. ``--issues`` keeps one issue per series and check, found by a
 marker, ``<!-- relay-check: CHECK:SERIES -->``, the body's last line and
@@ -116,6 +121,8 @@ WATCH_LABEL = "cutover-watch"
 MARKER_RE = re.compile(r"<!-- relay-check: ((?:diff|watch):[A-Za-z0-9_.-]+) -->")
 TICK_RE = re.compile(r"^\s*[-*] \[[xX]\] .*?/commit/([0-9a-f]{40})\b")
 UNTICKED_RE = re.compile(r"^\s*[-*] \[ \] .*?/commit/([0-9a-f]{40})\b")
+LISTED_RE = re.compile(r"^\s*[-*] \[[ xX]\] (.*?/commit/([0-9a-f]{40})\b.*)$")
+GONE_NOTE = "**No longer on"
 
 
 class CheckError(Exception):
@@ -575,10 +582,14 @@ def watch_title(key: str) -> str:
 def watch_body(r: dict, ticked: set) -> str:
     url = run_url()
     open_ = [c for c in r["flagged"] if c["sha"] not in ticked]
+    gone = r.get("missing") or []
     parts = [
         f"**{len(r['flagged'])} commit{'s' if len(r['flagged']) != 1 else ''} on {r['repo']}'s `{r['branch']}` "
         f"touched `lectures/` after its cutover pin, `{r['pin'][:7]}`, and {'are' if len(r['flagged']) != 1 else 'is'} "
-        f"not the relay's: {len(open_)} not yet ticked as ported.**",
+        f"not the relay's: {len(open_)} not yet ticked as ported.**"
+        + (f" {len(gone)} commit{'s' if len(gone) != 1 else ''} listed here {'are' if len(gone) != 1 else 'is'} no "
+           f"longer on `{r['branch']}`: the series' history was rewritten, and the run fails while one is not "
+           "ticked." if gone else ""),
         "",
         f"{r['series']} cut over on {r['date']} (its `cutover:` mark in `sync/manifest.yml`); the watch "
         + (f"ran through {r['through']} (UTC), and is kept on while this issue lists a commit not ticked as ported."
@@ -588,6 +599,7 @@ def watch_body(r: dict, ticked: set) -> str:
         "request in a comment and tick the commit here: a ticked commit no longer fails the nightly run.",
         "",
         *[f"- [{'x' if c['sha'] in ticked else ' '}] {commit_item(r, c)}" for c in r["flagged"]],
+        *[f"- [{'x' if m['sha'] in ticked else ' '}] {m['text']}" for m in gone],
         "",
         f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".",
         "",
@@ -610,11 +622,35 @@ def unticked_of(issues) -> set:
     return listed - set().union(*(ticks_of(it.get("body")) for it in issues))
 
 
+def listed_missing(found, scanned: set, branch: str):
+    """The commits a series' watch issues list that the scan no longer finds
+    on the default branch, each with its task's text (the open issue's
+    first), marked as gone."""
+    out = {}
+    for it in sorted(found, key=lambda i: (i["state"].lower() != "open", i["number"])):
+        for line in str(it.get("body") or "").splitlines():
+            m = LISTED_RE.match(line)
+            if m and m.group(2) not in scanned and m.group(2) not in out:
+                text = m.group(1)
+                if GONE_NOTE not in text:
+                    text += f" {GONE_NOTE} `{branch}`: the series' history was rewritten.**"
+                out[m.group(2)] = text
+    return [{"sha": sha, "text": text} for sha, text in out.items()]
+
+
+def tasks_of(r: dict) -> set:
+    """The commits a series' watch issue holds a task for."""
+    return {c["sha"] for c in r["flagged"]} | {m["sha"] for m in r.get("missing") or []}
+
+
 def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
     """Open, update or reopen the issue of each series with a flagged commit,
-    keeping its ticks (``ticks``, read from ``existing``). A series with
-    nothing flagged gets no issue, and an issue of its is left as it is."""
-    flagged = [r for r in results if not r.get("error") and r["flagged"]]
+    keeping its ticks: those read before the scan (``ticks``) and those the
+    issue holds when it is read again just before its update, which are
+    added to ``ticks``, so a tick is never removed and the run's result
+    counts it. A series with no task gets no issue, and an issue of its is
+    left as it is."""
+    flagged = [r for r in results if not r.get("error") and tasks_of(r)]
     if not flagged:
         print("issues: nothing flagged, nothing to change")
         return
@@ -625,6 +661,12 @@ def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
         found = existing.get(f"watch:{r['series']}") or []
         keep = next((it for it in found if it["state"].lower() == "open"), found[0] if found else None)
         ticked = ticks.get(r["series"], set())
+        if keep is not None:
+            fresh = json.loads(gh(["issue", "view", str(keep["number"]), "--repo", repo, "--json", "body,state"])
+                               or "{}")
+            keep = {**keep, "body": fresh.get("body", keep.get("body")), "state": fresh.get("state", keep["state"])}
+            ticked = ticked | (ticks_of(keep["body"]) & tasks_of(r))
+            ticks[r["series"]] = ticked
         body = watch_body(r, ticked)
         if keep is None:
             out = gh(["issue", "create", "--repo", repo, "--title", watch_title(r["series"]), "--label", WATCH_LABEL,
@@ -633,7 +675,7 @@ def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
             continue
         listed = {m.group(1) for m in re.finditer(r"/commit/([0-9a-f]{40})", keep.get("body") or "")}
         if keep["state"].lower() != "open":
-            if all(c["sha"] in ticked for c in r["flagged"]) and listed >= {c["sha"] for c in r["flagged"]}:
+            if tasks_of(r) <= ticked and listed >= tasks_of(r):
                 done.append(f"left #{keep['number']} closed ({r['series']}: every commit ticked)")
                 continue
             gh(["issue", "reopen", str(keep["number"]), "--repo", repo])
@@ -661,6 +703,8 @@ def watch_summary(results, skipped, ticks, kept=None) -> str:
             result = ("clean" if not r["flagged"] else
                       f"{len(open_)} to port" + (f", {len(r['flagged']) - len(open_)} ticked as ported"
                                                  if len(open_) != len(r["flagged"]) else ""))
+            if r.get("history"):
+                result += f"; error: {cell(r['history'])}"
             lines.append(f"| {r['series']} | {r['date']} | {r['through']} | `{r['pin'][:7]}` | `{r['head'][:7]}` | "
                          f"{r['commits']} | {len(r['delivered'])} | {len(r['flagged'])} | {result} |")
         lines.append("")
@@ -671,12 +715,14 @@ def watch_summary(results, skipped, ticks, kept=None) -> str:
     if skipped:
         lines += ["Not watched: " + "; ".join(f"{k} ({why})" for k, why in skipped.items()) + ".", ""]
     for r in results:
-        if r.get("error") or not r["flagged"]:
+        if r.get("error") or not tasks_of(r):
             continue
         lines += [f"#### {r['series']}: commits not from the relay", ""]
         for c in r["flagged"]:
             mark = "x" if c["sha"] in ticks.get(r["series"], set()) else " "
             lines.append(f"- [{mark}] {commit_item(r, c)}")
+        for m in r.get("missing") or []:
+            lines.append(f"- [{'x' if m['sha'] in ticks.get(r['series'], set()) else ' '}] {m['text']}")
         lines.append("")
     return "\n".join(lines) + "\n"
 
@@ -698,7 +744,12 @@ def cmd_watch(args, api=None) -> int:
     series = manifest()
     today = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
     through = parse_pairs(" ".join(args.through or []), "--through", date.fromisoformat)
-    local = {k: Path(v).resolve() for k, v in parse_pairs(" ".join(args.checkout or []), "--checkout", str).items()}
+    local = {}
+    for value in args.checkout or []:  # each at its first `=`: a path may hold spaces
+        key, sep, path = value.partition("=")
+        if not sep or not key or not path:
+            raise CheckError(f"--checkout: {value!r} is not SERIES=DIR")
+        local[key] = Path(path).resolve()
     for k in list(args.series) + list(through) + list(local):
         if k not in series:
             raise CheckError(f"{k} is not a series in sync/manifest.yml")
@@ -736,7 +787,8 @@ def cmd_watch(args, api=None) -> int:
             s = series[k]
             start, end = window(s, through, k)
             r = {"series": k, "repo": s["repo"], "branch": s["branch"], "date": s["mark"]["date"],
-                 "through": end.isoformat(), "pin": s["mark"]["pin"], "kept": k in kept, "error": None}
+                 "through": end.isoformat(), "pin": s["mark"]["pin"], "kept": k in kept, "missing": [],
+                 "history": None, "error": None}
             try:
                 r.update(watch_one(k, s, Path(tmp), local, api))
             except CheckError as exc:
@@ -747,11 +799,11 @@ def cmd_watch(args, api=None) -> int:
     for r in results:
         if existing is not None and not r.get("error"):
             found = existing.get(f"watch:{r['series']}") or []
-            ticks[r["series"]] = set().union(*(ticks_of(it.get("body")) for it in found)) & {
-                c["sha"] for c in r["flagged"]}
+            r["missing"] = listed_missing(found, {c["sha"] for c in r["flagged"] + r["delivered"]}, r["branch"])
+            ticks[r["series"]] = set().union(*(ticks_of(it.get("body")) for it in found)) & tasks_of(r)
     if args.print_issues:
         for r in results:
-            if not r.get("error") and r["flagged"]:
+            if not r.get("error") and tasks_of(r):
                 print(f"--issues would keep this open, labelled `{WATCH_LABEL}`:\n### {watch_title(r['series'])}\n"
                       f"{watch_body(r, ticks.get(r['series'], set()))}\n")
     if args.issues and existing is not None:
@@ -760,6 +812,13 @@ def cmd_watch(args, api=None) -> int:
         except CheckError as exc:  # the summary is still written
             issues_failed = True
             print(f"relay-check watch: error: the issues could not be kept: {exc}", file=sys.stderr)
+    for r in results:
+        gone = [m["sha"] for m in r["missing"] if m["sha"] not in ticks.get(r["series"], set())]
+        if gone:
+            r["history"] = (f"{len(gone)} commit{'s' if len(gone) != 1 else ''} the issue lists, not ticked as "
+                            f"ported, {'are' if len(gone) != 1 else 'is'} no longer on {r['branch']}: its history "
+                            f"was rewritten ({', '.join(sha[:7] for sha in gone)})")
+            print(f"relay-check watch {r['series']}: error: {r['history']}", file=sys.stderr)
     text = watch_summary(results, skipped, ticks, kept)
     print("\n" + text)
     if args.summary:
@@ -769,7 +828,7 @@ def cmd_watch(args, api=None) -> int:
         Path(args.json).write_text(json.dumps({"check": "watch", "today": today.isoformat(), "results": results,
                                                "ticked": {k: sorted(v) for k, v in ticks.items()}}, indent=2) + "\n",
                                    encoding="utf-8")
-    if issues_failed or any(r.get("error") for r in results):
+    if issues_failed or any(r.get("error") or r.get("history") for r in results):
         return 2
     return 1 if any(c["sha"] not in ticks.get(r["series"], set()) for r in results for c in r["flagged"]) else 0
 
@@ -796,7 +855,8 @@ def build_parser():
                    help="SERIES=YYYY-MM-DD: the last day of a series' watch, in place of its default; a "
                         "whitespace-separated list, or the option repeated")
     w.add_argument("--checkout", action="append",
-                   help="SERIES=DIR: read the series from a local checkout's HEAD instead of cloning it")
+                   help="SERIES=DIR: read the series from a local checkout's HEAD instead of cloning it (the "
+                        "option repeated for each series; DIR is taken whole, spaces and all)")
     return p
 
 

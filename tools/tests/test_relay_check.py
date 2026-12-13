@@ -74,8 +74,15 @@ if args[:2] == ["label", "create"]:
 if args[:2] == ["issue", "list"]:
     state = arg("--state")
     label = arg("--label")
-    done(json.dumps([{k: i[k] for k in ("number", "title", "body", "state")} for i in reversed(data["issues"])
-                     if label in i["labels"] and (state == "all" or i["state"] == state)]))
+    out = json.dumps([{k: i[k] for k in ("number", "title", "body", "state")} for i in reversed(data["issues"])
+                      if label in i["labels"] and (state == "all" or i["state"] == state)])
+    # Edits a person makes once the list is read, while the run scans the series.
+    for edit in data.pop("after_list", []):
+        data["issues"][edit["number"] - 1]["body"] = edit["body"]
+    done(out)
+if args[:2] == ["issue", "view"]:
+    it = data["issues"][int(args[2]) - 1]
+    done(json.dumps({"body": it["body"], "state": it["state"].upper()}))
 if args[:2] == ["issue", "create"]:
     n = len(data["issues"]) + 1
     data["issues"].append({"number": n, "title": arg("--title"), "body": sys.stdin.read(), "state": "open",
@@ -658,3 +665,63 @@ def test_an_address_in_a_difference_links_no_issue(scratch):
     body = repo.issues()[0]["body"]
     assert address not in outside_code(body)
     assert "links https:⁠//github.com/QuantEcon/lectures/issues/1" in body
+
+
+
+# --------------------------------------------------------------------------- #
+# After Copilot's review of 2831f00                                            #
+# --------------------------------------------------------------------------- #
+def test_a_tick_made_while_the_run_scans_is_kept_and_counts(watched):
+    repo, series = watched
+    stray = series.commit({"lectures/a.md": "# A, edited\n"}, "Fix a typo")
+    assert watch(repo, series, "--issues").returncode == 1
+    body = repo.issues()[0]["body"]
+    ticked = body.replace(f"- [ ] [`{stray[:7]}`]", f"- [x] [`{stray[:7]}`]")
+    data = json.loads(repo.store.read_text())
+    data["after_list"] = [{"number": 1, "body": ticked}]  # ticked after the run read the issues
+    repo.store.write_text(json.dumps(data), encoding="utf-8")
+    res = watch(repo, series, "--issues")
+    assert f"- [x] [`{stray[:7]}`]" in repo.issues()[0]["body"]
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_a_checkout_path_with_a_space_is_one_path(tmp_path, scratch):
+    series = Series(tmp_path / "my checkout")
+    repo = scratch({"programming": [mark(series.pin)]})
+    res = repo.run("watch", "--today", PIN_DATE, "--checkout", f"programming={series.path}")
+    assert res.returncode == 0, res.stderr
+    assert "| programming |" in res.stdout
+
+
+def test_a_listed_commit_a_force_push_dropped_stays_and_fails_as_an_error(watched, tmp_path):
+    repo, series = watched
+    stray = series.commit({"lectures/a.md": "# A, edited\n"}, "Fix a typo")
+    assert watch(repo, series, "--issues").returncode == 1
+    # The branch is rewritten: the pin kept, the stray commit dropped, another one added.
+    git(series.path, "reset", "-q", "--hard", series.pin)
+    other = series.commit({"lectures/b.md": "# B\n"}, "Another edit")
+    summary = tmp_path / "summary.md"
+    res = watch(repo, series, "--issues", "--summary", str(summary))
+    assert res.returncode == 2
+    assert f"no longer on main: its history was rewritten ({stray[:7]})" in res.stderr
+    body = repo.issues()[0]["body"]
+    assert f"- [ ] [`{stray[:7]}`]" in body and f"- [ ] [`{other[:7]}`]" in body
+    assert body.count("**No longer on `main`: the series' history was rewritten.**") == 1
+    assert "history was rewritten" in summary.read_text()
+    # Still there the next night, marked once.
+    assert watch(repo, series, "--issues").returncode == 2
+    assert repo.issues()[0]["body"].count("**No longer on `main`") == 1
+    # Ticked: no longer an error, and the task stays.
+    repo.edit_issue(1, body=repo.issues()[0]["body"].replace(f"- [ ] [`{stray[:7]}`]", f"- [x] [`{stray[:7]}`]"))
+    assert watch(repo, series, "--issues").returncode == 1  # the other commit is still to port
+    assert f"- [x] [`{stray[:7]}`]" in repo.issues()[0]["body"]
+
+
+def test_a_dropped_commit_alone_is_still_marked_in_the_issue(watched):
+    repo, series = watched
+    stray = series.commit({"lectures/a.md": "# A, edited\n"}, "Fix a typo")
+    assert watch(repo, series, "--issues").returncode == 1
+    git(series.path, "reset", "-q", "--hard", series.pin)
+    assert watch(repo, series, "--issues").returncode == 2
+    body = repo.issues()[0]["body"]
+    assert f"- [ ] [`{stray[:7]}`]" in body and "**No longer on `main`" in body

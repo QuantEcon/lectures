@@ -101,6 +101,13 @@ def test_every_action_is_one_this_repository_already_uses_at_the_same_ref():
     assert ours <= used, ours - used
 
 
+def test_the_comparison_runs_when_a_mirror_could_not_be_rebuilt():
+    # The tool reports a series whose mirror lags its pin as an error of its own and checks the others.
+    assert step("diff", DIFF_STEP)["if"] == "success() || failure()"
+    assert "if" not in step("diff", SYNC_STEP)
+    assert step("diff", "Keep the report")["if"] == "success() || failure()"
+
+
 def test_the_watch_is_kept_on_only_by_an_edit_here():
     assert workflow()["env"] == {"WATCH_THROUGH": ""}
     assert '--through="$WATCH_THROUGH"' in step("watch", WATCH_STEP)["run"]

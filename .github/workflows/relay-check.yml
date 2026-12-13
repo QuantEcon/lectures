@@ -98,6 +98,9 @@ jobs:
           uv run --script tools/sync "${series[@]}"
 
       - name: Compare the relay of the pool with each series
+        # Also when a mirror could not be rebuilt: the tool reports that
+        # series as an error (its mirror lags its pin) and checks the others.
+        if: success() || failure()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
