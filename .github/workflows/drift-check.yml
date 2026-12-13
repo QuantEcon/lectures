@@ -296,9 +296,10 @@ jobs:
 
       - name: Regenerate CODEOWNERS
         # CODEOWNERS is generated from the ledger (tools/codeowners): a refresh
-        # that gives a lecture of a series with owners its first folder adds a
-        # line, and pool-check fails a pull request whose file is stale, so
-        # the refresh carries its own. An error (exit 2) opens no pull request.
+        # that changes the series a lecture belongs to in the ledger changes
+        # its line, and pool-check fails a pull request whose file is stale,
+        # so the refresh carries its own. An error (exit 2) opens no pull
+        # request.
         run: uv run --script tools/codeowners --write
 
       - name: Mint the App's token for this repository
@@ -356,6 +357,7 @@ jobs:
           after=$(grep -c 'interim: true' sync/ledger.yml || true)
           n=$(git diff --cached --name-only -- lectures | grep -c '\.md$' || true)
           bib=$(git diff --cached --name-only -- lectures/_static/quant-econ.bib | grep -c . || true)
+          owners=$(git diff --cached --name-only -- CODEOWNERS | grep -c . || true)
           # Every staged pool change other than the bibliography: lectures,
           # assets, the ledger.
           pool=$(git diff --cached --name-only -- lectures sync/ledger.yml | grep -vxc 'lectures/_static/quant-econ.bib' || true)
@@ -363,8 +365,11 @@ jobs:
             title="promote: refresh $n pool lectures and the merged bibliography"
           elif [ "$pool" -gt 0 ]; then
             title="promote: refresh $n pool lectures whose canonical source moved"
-          else
+          elif [ "$bib" -gt 0 ]; then
             title="bib-merge: refresh the merged bibliography from the series' files"
+          else
+            # Only CODEOWNERS: main's copy was stale.
+            title="codeowners: regenerate CODEOWNERS from the ledger"
           fi
           git switch -c drift/refresh
           git commit -m "$title"
@@ -393,6 +398,10 @@ jobs:
                 echo "$bibfail"
                 echo '```'
               fi
+            fi
+            if [ "$owners" -gt 0 ]; then
+              echo
+              echo "**CODEOWNERS.** \`tools/codeowners --write\` regenerated it from the ledger and the manifest. Review the lines it changed: each names who reviews a lecture or its folder."
             fi
             if [ -n "$failed" ]; then
               echo

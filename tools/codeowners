@@ -15,7 +15,10 @@ generated:
   and, for each lecture whose series it is (``canonical: <key>`` in
   ``sync/ledger.yml`` before the switch, ``switched_at.series: <key>``
   after), a line for ``lectures/<slug>.md`` and one for the lecture's own
-  folder, ``lectures/_static/<slug>/``, when it has one. A lecture written in
+  folder, ``lectures/_static/<slug>/``, whether it has one yet or not, so a
+  pull request that adds a lecture's first figure or removes its last leaves
+  the file as it is, and the file never depends on the folders a working
+  tree happens to hold. A lecture written in
   the pool after a cutover takes a line too, in the block of the first
   cut-over series whose ``sites/<key>/_toc.yml`` lists it, with the owners of
   every one that does: one recorded with ``added_at``, and one with no ledger
@@ -33,8 +36,13 @@ Cut-over series come first, in the order of their cutover, then the series
 still to cut over, in manifest order. Lectures are in ledger-key order, each
 followed by its folder.
 
-So the file follows the records: a refresh that gives a lecture its first
-figure, a switch that marks a series, a lecture written in the pool. The
+A lecture's name must be plain (``[A-Za-z0-9_][A-Za-z0-9_.-]*``, the relay's
+rule for a contents entry): CODEOWNERS reads ``*``, ``?``, ``[`` and ``]`` as
+patterns and skips a line with a space, so any other name stops the run
+(exit 2) rather than give its owners other lectures, or none.
+
+So the file follows the records: a switch that marks a series, a lecture
+written in the pool, a lecture promoted or retired. The
 check (``--check``) runs in ``pool-check.yml`` on every pull request that
 touches the pool, the sites, the records, this tool or ``CODEOWNERS``, and
 fails one whose ``CODEOWNERS`` is not what this tool writes; the nightly
@@ -68,7 +76,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 POOL_DIR = ROOT / "lectures"
-SITES_DIR = ROOT / "sites"
 CODEOWNERS_PATH = ROOT / "CODEOWNERS"
 PROMOTE_PATH = Path(__file__).resolve().parent / "promote"
 
@@ -98,6 +105,8 @@ SERIES_OWNERS = {
     },
 }
 
+# A plain lecture name (tools/relay's SLUG_RE).
+NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 OWNER_RE = re.compile(r"@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9._-]+)?")
 # The width a generated paragraph is wrapped to, "# " included.
 WIDTH = 79
@@ -155,7 +164,9 @@ CUTOVER_INTRO = """\
 # own files in lectures/_static/<slug>/), so a block names each lecture, not
 # a folder: every ledger entry (sync/ledger.yml) whose switched_at.series is
 # the series (canonical: <series> before the switch), its lecture and its
-# _static/<slug>/ folder if it has one, and the site's folder, sites/<key>/.
+# _static/<slug>/ folder, whether it has one yet or not (so a pull request
+# that adds a lecture's first figure, or removes its last, leaves this file
+# as it is), and the site's folder, sites/<key>/.
 # A lecture written in the pool after the cutover (added_at in the ledger)
 # takes a line in the pull request that adds it, with the owners of the site
 # whose _toc.yml lists it. Shared files (lectures/_static/_shared/) stay
@@ -236,28 +247,35 @@ def ledger_key(slug: str) -> str:
     return f"{slug}.md"
 
 
+def plain_name(name: str, what: str) -> str:
+    """``name``, when it is a plain name; otherwise the run stops."""
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise CodeownersError(
+            f"{what} {name!r} is not a plain name ([A-Za-z0-9_][A-Za-z0-9_.-]*): CODEOWNERS reads *, ?, [ and ] "
+            "as patterns and skips a line with a space, so its line would give its owners other files, or none. "
+            "Rename it"
+        )
+    return name
+
+
 def block_lines(key, slugs, owners_of):
     """A series' lines: its site's folder, then each lecture and its own
-    folder. ``owners_of(slug)`` gives a lecture's owners."""
-    lines = []
-    if (SITES_DIR / key).is_dir():
-        lines.append(owners_line(f"/sites/{key}/", owners_of(None)))
+    folder, ``_static/<slug>/``, named whether the folder exists or not.
+    ``owners_of(slug)`` gives a lecture's owners."""
+    plain_name(key, "the series")
+    lines = [owners_line(f"/sites/{key}/", owners_of(None))]
     for slug in slugs:
+        plain_name(slug, f"{key}'s lecture")
         lines.append(owners_line(f"/lectures/{slug}.md", owners_of(slug)))
-        if (POOL_DIR / "_static" / slug).is_dir():
-            lines.append(owners_line(f"/lectures/_static/{slug}/", owners_of(slug)))
+        lines.append(owners_line(f"/lectures/_static/{slug}/", owners_of(slug)))
     return lines
 
 
-def folders(slugs) -> int:
-    return sum(1 for slug in slugs if (POOL_DIR / "_static" / slug).is_dir())
-
-
 def pending_note(key, cfg, slugs) -> list:
-    """The note above a block that is still commented out, as first written."""
+    """The note above a block that is still commented out."""
     text = (
         f"{key} ({cfg['issue']}): the block below is today's, generated from the ledger on {cfg['noted']} "
-        f"({plural(len(slugs), 'lecture')}, {folders(slugs)} with a folder of their own). Regenerate it at "
+        f"({plural(len(slugs), 'lecture')}, each with a line for its own folder). Regenerate it at "
         "the switch, uncomment it, and add the team to the bibliography's line."
     )
     if cfg.get("placeholder"):
@@ -268,8 +286,8 @@ def pending_note(key, cfg, slugs) -> list:
 
 def cutover_note(key, cfg, mark, slugs) -> list:
     text = (
-        f"{key} cut over on {mark['date']} ({cfg['issue']}): {plural(len(slugs), 'lecture')}, "
-        f"{folders(slugs)} with a folder of their own, and its site's folder, sites/{key}/. Generated from "
+        f"{key} cut over on {mark['date']} ({cfg['issue']}): {plural(len(slugs), 'lecture')}, each with a "
+        f"line for its own folder, and its site's folder, sites/{key}/. Generated from "
         "the ledger by tools/codeowners."
     )
     if cfg.get("placeholder"):

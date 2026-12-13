@@ -94,6 +94,11 @@ def commented_block(body, series):
     return [line[2:].split()[0] for line in body[start:].splitlines() if line.startswith("# /")]
 
 
+def flat(body):
+    """The comments' text with their line breaks undone."""
+    return body.replace("\n# ", " ")
+
+
 def live_lines(body):
     """Every line GitHub reads: neither a comment nor blank."""
     return [line for line in body.splitlines() if line.strip() and not line.startswith("#")]
@@ -123,12 +128,10 @@ def test_programming_s_block_is_its_ledger_entries_commented(repo):
     slugs = sorted(k[len("lectures/"):-3] for k, e in ledger.items() if k != "assets" and e.get("canonical") == "programming")
     expected = ["/sites/programming/"]
     for slug in slugs:
-        expected.append(f"/lectures/{slug}.md")
-        if (repo / "lectures" / "_static" / slug).is_dir():
-            expected.append(f"/lectures/_static/{slug}/")
+        # Its folder whether it has one or not: the file never reads the tree's folders.
+        expected += [f"/lectures/{slug}.md", f"/lectures/_static/{slug}/"]
     assert commented_block(body, "programming") == expected
-    n_folders = sum(1 for p in expected if p.startswith("/lectures/_static/"))
-    assert f"({len(slugs)} lectures, {n_folders} with a folder of\n# their own)" in body
+    assert f"({len(slugs)} lectures, each with a line for its own folder)" in flat(body)
     for line in body.splitlines():
         if line.startswith("# /"):
             assert line.endswith(f" {TEAM} @mmcky"), line
@@ -200,7 +203,7 @@ def test_write_on_a_current_file_writes_nothing(repo):
 def test_programming_s_mark_uncomments_its_block(repo, ledger_switched):
     before = text(repo)
     paths = commented_block(before, "programming")
-    assert len(paths) == 33
+    assert len(paths) == 1 + 2 * 24
     mark(repo, "programming")
     if ledger_switched:
         assert switch_ledger(repo, "programming") == 24
@@ -219,11 +222,11 @@ def test_programming_s_mark_uncomments_its_block(repo, ledger_switched):
         assert line + "\n" in body
     # The note gives way to the cutover's, after dp's sentence.
     assert "# programming (QuantEcon/project-monorepo#86): the block below" not in body
-    assert ("# programming cut over on 2027-01-04 (QuantEcon/project-monorepo#86): 24 lectures, 8 with a folder "
-            "of their own, and its site's folder, sites/programming/.") in body.replace("\n# ", " ")
+    assert ("# programming cut over on 2027-01-04 (QuantEcon/project-monorepo#86): 24 lectures, each with a line "
+            "for its own folder, and its site's folder, sites/programming/.") in flat(body)
     assert body.index("# dp cut over") < body.index("# programming cut over")
     # The block's lines come last, so they win over /lectures/ @mmcky (the last match wins).
-    assert body.rstrip("\n").splitlines()[-1] == f"/lectures/writing_good_code.md {TEAM} @mmcky"
+    assert body.rstrip("\n").splitlines()[-1] == f"/lectures/_static/writing_good_code/ {TEAM} @mmcky"
     # Everything before the bibliography's line is as it was.
     cut = before.index(BIB)
     assert body[:cut] == before[:cut]
@@ -244,7 +247,6 @@ def test_a_lecture_written_in_the_pool_takes_a_line_in_its_site_s_block(repo):
     # An author adds a lecture and lists it in programming's site: the same
     # pull request carries its line, before the refresh records it.
     (repo / "lectures" / "pandas_new.md").write_text("", encoding="utf-8")
-    (repo / "lectures" / "_static" / "pandas_new").mkdir()
     toc_path = repo / "sites" / "programming" / "_toc.yml"
     toc = yaml.safe_load(toc_path.read_text(encoding="utf-8"))
     toc["parts"][-1]["chapters"].append({"file": "pandas_new"})
@@ -257,7 +259,7 @@ def test_a_lecture_written_in_the_pool_takes_a_line_in_its_site_s_block(repo):
     assert lines[i - 1] == f"/lectures/_static/pandas/ {TEAM} @mmcky"
     assert lines[i + 1] == f"/lectures/_static/pandas_new/ {TEAM} @mmcky"
     assert lines[i + 2] == f"/lectures/pandas_panel.md {TEAM} @mmcky"
-    assert "25 lectures, 9 with a folder of their own" in body.replace("\n# ", " ")
+    assert "25 lectures, each with a line for its own folder" in flat(body)
     # The refresh then records it (`added_at`): the file does not change.
     ledger_path = repo / "sync" / "ledger.yml"
     ledger = yaml.safe_load(ledger_path.read_text(encoding="utf-8"))
@@ -276,23 +278,119 @@ def test_a_lecture_no_cut_over_site_lists_takes_no_line(repo):
     assert run(repo, "--check").returncode == 0
 
 
-def test_a_lecture_s_first_folder_takes_a_line(repo):
-    """A refresh that gives a programming lecture its first figure adds its
-    folder to the block, commented until the cutover."""
+@pytest.mark.parametrize("marked", [False, True], ids=["before-cutover", "after-cutover"])
+def test_a_folder_added_or_removed_changes_nothing(repo, marked):
+    """A pull request that gives a lecture its first figure, or removes its
+    last, need not touch CODEOWNERS (which only @mmcky may approve); nor
+    does a folder left in a working tree, whatever its name."""
+    if marked:
+        mark(repo, "programming")
+        switch_ledger(repo, "programming")
+        assert run(repo, "--write").returncode == 0
+    before = text(repo)
+    assert f"/lectures/_static/autodiff/ {TEAM} @mmcky\n" in before
     assert not (repo / "lectures" / "_static" / "autodiff").exists()
     (repo / "lectures" / "_static" / "autodiff").mkdir()
-    assert run(repo, "--check").returncode == 1
+    shutil.rmtree(repo / "lectures" / "_static" / "pandas")
+    (repo / "lectures" / "_static" / "Autodiff_old").mkdir()
+    assert run(repo, "--check").returncode == 0
+    assert run(repo, "--write").returncode == 0 and text(repo) == before
+
+
+@pytest.mark.parametrize("name", ["*", "my lecture", "[x]", "a?b", ".hidden", "-dash", "a#b", "ü"])
+def test_a_lecture_whose_name_is_not_plain_stops_the_run(repo, name):
+    """A name GitHub would read as a pattern (``*``, ``?``, ``[x]``), or a
+    line it would skip (a space): after the cutover, a lecture written in
+    the pool and listed in programming's site."""
+    mark(repo, "programming")
+    switch_ledger(repo, "programming")
     assert run(repo, "--write").returncode == 0
-    body = text(repo)
-    assert f"# /lectures/autodiff.md {TEAM} @mmcky\n# /lectures/_static/autodiff/ {TEAM} @mmcky\n" in body
-    assert "(24 lectures, 9 with a folder of" in body
+    before = text(repo)
+    (repo / "lectures" / f"{name}.md").write_text("", encoding="utf-8")
+    toc_path = repo / "sites" / "programming" / "_toc.yml"
+    toc = yaml.safe_load(toc_path.read_text(encoding="utf-8"))
+    toc["parts"][-1]["chapters"].append({"file": name})
+    toc_path.write_text(yaml.safe_dump(toc, sort_keys=False), encoding="utf-8")
+    for args in (["--check"], ["--write"], []):
+        res = run(repo, *args)
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert f"programming's lecture {name!r} is not a plain name" in res.stderr
+    assert text(repo) == before
 
 
-def test_the_owners_are_checked(repo):
+def test_a_ledger_entry_whose_name_is_not_plain_stops_the_run(repo):
+    """Before the cutover too: the commented block would carry the line."""
+    path = repo / "sync" / "ledger.yml"
+    ledger = yaml.safe_load(path.read_text(encoding="utf-8"))
+    ledger["lectures/*.md"] = dict(ledger["lectures/numba.md"])
+    path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    res = run(repo, "--check")
+    assert res.returncode == 2 and "programming's lecture '*' is not a plain name" in res.stderr
+
+
+def test_a_switched_lecture_is_its_series_whatever_its_site_lists(repo):
+    """``switched_at.series`` names the series: a switched lecture the site
+    no longer lists keeps its line in that series' block."""
+    mark(repo, "programming")
+    switch_ledger(repo, "programming")
+    toc_path = repo / "sites" / "programming" / "_toc.yml"
+    toc = yaml.safe_load(toc_path.read_text(encoding="utf-8"))
+    for part in toc["parts"]:
+        part["chapters"] = [c for c in part["chapters"] if c.get("file") != "polars"]
+    toc_path.write_text(yaml.safe_dump(toc, sort_keys=False), encoding="utf-8")
+    assert run(repo, "--write").returncode == 0
+    assert f"/lectures/polars.md {TEAM} @mmcky\n" in text(repo)
+
+
+def test_a_site_page_in_the_pool_takes_no_line(repo):
+    """A site page staged into lectures/ for a build (``intro``, the root of
+    programming's contents) is no pool lecture."""
+    mark(repo, "programming")
+    switch_ledger(repo, "programming")
+    assert run(repo, "--write").returncode == 0
+    for page in ("intro", "status"):
+        (repo / "lectures" / f"{page}.md").write_text("", encoding="utf-8")
+    assert run(repo, "--check").returncode == 0
+
+
+def load_module(repo):
     loader = importlib.machinery.SourceFileLoader("qe_codeowners", str(repo / "tools" / "codeowners"))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
+    return module
+
+
+def test_a_lecture_several_cut_over_sites_list_takes_the_owners_of_each(repo):
+    """With intro and programming cut over under different owners, a lecture
+    written in the pool that both sites list goes in the first block, with
+    both series' owners; the bibliography's line names both too."""
+    intro_team = "@QuantEcon/intro-lectures"
+    mark(repo, "programming")
+    mark(repo, "intro", date="2027-02-01")
+    switch_ledger(repo, "programming")
+    switch_ledger(repo, "intro", date="2027-02-01")
+    (repo / "lectures" / "shared_new.md").write_text("", encoding="utf-8")
+    for key in ("programming", "intro"):
+        toc_path = repo / "sites" / key / "_toc.yml"
+        toc = yaml.safe_load(toc_path.read_text(encoding="utf-8"))
+        toc["parts"][-1]["chapters"].append({"file": "shared_new"})
+        toc_path.write_text(yaml.safe_dump(toc, sort_keys=False), encoding="utf-8")
+    module = load_module(repo)
+    config = {**module.SERIES_OWNERS,
+              "intro": {"owners": [intro_team], "issue": "QuantEcon/project-monorepo#7", "noted": "2027-01-10"}}
+    body = module.render(config)
+    lines = body.splitlines()
+    line = f"/lectures/shared_new.md {TEAM} {intro_team} @mmcky"
+    assert line in lines and f"/lectures/_static/shared_new/ {TEAM} {intro_team} @mmcky" in lines
+    assert lines.index(line) < lines.index(f"/sites/intro/ {intro_team} @mmcky")
+    assert f"{BIB} {TEAM} {intro_team} @mmcky" in lines
+    # Intro's own lectures are its team's alone.
+    assert f"/lectures/long_run_growth.md {intro_team} @mmcky" in lines
+
+
+def test_the_owners_are_checked(repo):
+    module = load_module(repo)
     order, consumers = ["intro", "programming", "dp"], {"dp"}
     good = {"owners": [TEAM], "issue": "QuantEcon/project-monorepo#86", "noted": "2026-12-09"}
     module.checked_config({"programming": good}, order, consumers)
@@ -301,7 +399,11 @@ def test_the_owners_are_checked(repo):
         ({"dp": good}, "consumer series owns no lecture"),
         ({"programming": {**good, "owners": []}}, "`owners`"),
         ({"programming": {**good, "owners": ["QuantEcon/python-lectures"]}}, "`owners`"),
+        ({"programming": {**good, "owners": [f"{TEAM}\n* @someone"]}}, "`owners`"),
+        ({"programming": {**good, "owners": [f"{TEAM} @someone"]}}, "`owners`"),
         ({"programming": {**good, "issue": ""}}, "`issue`"),
+        ({"programming": {**good, "noted": ""}}, "`noted`"),
+        ({"programming": {k: v for k, v in good.items() if k != "noted"}}, "`noted`"),
     ]:
         with pytest.raises(module.CodeownersError, match=why):
             module.checked_config(config, order, consumers)
@@ -330,9 +432,14 @@ def test_pool_check_runs_the_stale_check():
 def test_the_refresh_writes_it_with_the_pool():
     steps = workflow("drift-check.yml")["jobs"]["refresh"]["steps"]
     names = [s.get("name") for s in steps]
-    (i,) = [n for n, s in enumerate(steps) if "tools/codeowners" in s.get("run", "")]
-    assert steps[i]["run"].strip() == "uv run --script tools/codeowners --write"
+    (i,) = [n for n, s in enumerate(steps) if s.get("run", "").strip() == "uv run --script tools/codeowners --write"]
+    assert steps[i]["name"] == "Regenerate CODEOWNERS"
     assert i > names.index("Refresh the pool entries whose canonical source moved")
     opened = names.index("Open or update the refresh pull request")
     assert i < opened
-    assert "git add lectures sync/ledger.yml CODEOWNERS" in steps[opened]["run"]
+    script = steps[opened]["run"]
+    assert "git add lectures sync/ledger.yml CODEOWNERS" in script
+    # A refresh whose only change is CODEOWNERS is titled as one, not as the bibliography's.
+    assert "owners=$(git diff --cached --name-only -- CODEOWNERS | grep -c . || true)" in script
+    assert script.index('elif [ "$bib" -gt 0 ]; then') < script.index(
+        'title="codeowners: regenerate CODEOWNERS from the ledger"')
