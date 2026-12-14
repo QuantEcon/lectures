@@ -22,9 +22,15 @@ name: edition-check
 #            fails the run, but only a new one (the owner's decision of 14
 #            December 2026, "Fail only new refusals"): when the delivery is
 #            refused, the same delivery is linted at the pull request's base
-#            too, and a refusal found there as well is a warning, "already
-#            refused at the base", so an unrelated pull request stays green
-#            while the relay's own notices cover the stuck delivery. A target
+#            too, from a worktree at the base with the base's own tools, and
+#            a refusal found there as well is a warning, "already refused at
+#            the base", so an unrelated pull request stays green while the
+#            relay's own notices cover the stuck delivery. Refusals are
+#            matched by rule, page and detail; a prefix's by its link, its
+#            prefix and the configuration that does not map it, not by the
+#            list of what that one maps. A pair the base's TARGETS does not
+#            hold (a site joining TARGETS in this pull request) has no
+#            result at the base, so each of its refusals is new. A target
 #            or edition that cannot be read, at the merge commit or at the
 #            base, fails the run (fail closed), and so does a refusal on a
 #            manual run, which has no base.
@@ -54,8 +60,10 @@ name: edition-check
 #
 # HOW: each repository is cloned anonymously (each is public), at depth 1,
 # into the runner's temporary folder, and `tools/relay deliver KEY --into
-# CLONE --at COMMIT --plan PLAN` transforms the pool at the merge commit (or
-# the base), reads the editions and lints. A refusal writes nothing (exit 1);
+# CLONE --at COMMIT --plan PLAN` transforms the pool at the merge commit
+# (with the pull request's tools) or at the base (with the base's, from a
+# worktree, so a change to the lint's own code is never read as the
+# base's), reads the editions and lints. A refusal writes nothing (exit 1);
 # a pass overlays the tree on that throwaway clone, which nothing reads
 # again or pushes; an error is exit 2. The summary lists each delivery, the
 # editions read with the prefixes each maps, and each refusal, with the
@@ -130,9 +138,22 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
+          # A pull request's base: the merge commit's first parent, which the checkout holds.
+          base=""
+          if [ "$EVENT" = pull_request ]; then
+            base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}') || base=""
+          fi
+          # The base's own relay.yml, for its TARGETS: a pair it does not hold has no result at the base.
+          base_relay="$RUNNER_TEMP/base-relay.yml"
+          : > "$base_relay"
+          if [ -n "$base" ]; then
+            git show "$base:.github/workflows/relay.yml" > "$base_relay" 2> /dev/null || : > "$base_relay"
+          fi
           # Each delivery that may be checked, in sync/manifest.yml's order: the site, whether a refusal
-          # fails the run or reports, the repository and the branch the delivery is checked against.
-          uv run --no-project --with pyyaml python - > "$RUNNER_TEMP/deliveries" <<'PY'
+          # fails the run or reports, the repository and the branch the delivery is checked against. And
+          # the base's TARGETS, in $RUNNER_TEMP/base-targets.
+          BASE_RELAY="$base_relay" uv run --no-project --with pyyaml python - > "$RUNNER_TEMP/deliveries" <<'PY'
+          import os
           import re
           import sys
           from pathlib import Path
@@ -150,25 +171,41 @@ jobs:
               sys.exit(1)
 
 
+          class Unreadable(Exception):
+              pass
+
+
           def targets(text):
               """relay.yml's TARGETS, [(site, owner/name)] in its order: whitespace-separated
-              site=owner/name pairs, its form today. Any other form stops the run: a site this
-              could not read would be checked as one that only reports."""
+              site=owner/name pairs, its form today. Any other form is Unreadable."""
               data = yaml.safe_load(text)
               value = ((data.get("env") if isinstance(data, dict) else None) or {}).get("TARGETS")
               if not isinstance(value, str):
-                  stop("relay.yml has no TARGETS in its env: the sites a refusal fails for cannot be read")
+                  raise Unreadable("relay.yml has no TARGETS in its env")
               pairs = []
               for pair in value.split():
                   site, sep, repo = pair.partition("=")
                   if not sep or not KEY.fullmatch(site) or not REPO.fullmatch(repo):
-                      stop(f"relay.yml's TARGETS holds {pair!r}, not site=owner/name: the sites a refusal "
-                           "fails for cannot be read")
+                      raise Unreadable(f"relay.yml's TARGETS holds {pair!r}, not site=owner/name")
                   pairs.append((site, repo))
               return pairs
 
 
-          pairs = targets(Path(".github/workflows/relay.yml").read_text(encoding="utf-8"))
+          # This TARGETS stops the run when it cannot be read: a site it could not read would be checked
+          # as one that only reports.
+          try:
+              pairs = targets(Path(".github/workflows/relay.yml").read_text(encoding="utf-8"))
+          except Unreadable as exc:
+              stop(f"{exc}: the sites a refusal fails for cannot be read")
+          # The base's is read leniently: a pair it does not hold, or a TARGETS it cannot read, gives a
+          # delivery no result at the base, so each of its refusals is new.
+          try:
+              text = Path(os.environ["BASE_RELAY"]).read_text(encoding="utf-8")
+              base_pairs = targets(text) if text.strip() else []
+          except Exception:
+              base_pairs = []
+          Path(os.environ["RUNNER_TEMP"], "base-targets").write_text(
+              " ".join(f"{site}={repo}" for site, repo in base_pairs), encoding="utf-8")
           manifest = yaml.safe_load(Path("sync/manifest.yml").read_text(encoding="utf-8")) or {}
           default_branch = (manifest.get("defaults") or {}).get("branch", "main")
           placed = set()
@@ -199,13 +236,11 @@ jobs:
             [[ " ${keys[*]} " == *" $key "* ]] || keys+=("$key")
           done < "$RUNNER_TEMP/deliveries"
           reached="${keys[*]}"
-          base=""
           if [ "${#keys[@]}" -eq 0 ]; then
             why="no series has a site to check"
           elif [ "$EVENT" != pull_request ]; then
             why="every delivery ($EVENT)"
-          elif ! base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}'); then
-            base=""
+          elif [ -z "$base" ]; then
             why="every delivery: the checkout holds no base (the merge commit's first parent), so what the change reaches cannot be told"
           else
             changed="$RUNNER_TEMP/changed-paths"
@@ -227,6 +262,7 @@ jobs:
           {
             echo "checks=${checks[*]}"
             echo "base=$base"
+            echo "base_targets=$(cat "$RUNNER_TEMP/base-targets")"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### The relay's lint"
@@ -244,9 +280,19 @@ jobs:
         env:
           CHECKS: ${{ steps.select.outputs.checks }}
           BASE: ${{ steps.select.outputs.base }}
+          BASE_TARGETS: ${{ steps.select.outputs.base_targets }}
         run: |
           at=$(git rev-parse HEAD)
           escape='gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A")'
+          # What makes a refusal the same at the base: its rule, its page and its detail; for a prefix, the
+          # link, the prefix and which configuration does not map it, not the list of what that one maps, so
+          # a pull request that maps one prefix leaves the other refusals as they were. (jq's own variables.)
+          # shellcheck disable=SC2016
+          same='def same: if .rule == "prefix" then [.rule, .path, (.detail | (capture("^(?<t>.*) names `(?<p>[^`]*)`, which the (?<w>delivered|live) ") // {t: .}) | [.t, .p, .w])] else [.rule, .path, .detail] end; def old($known): same as $s | any($known[]; same == $s);'
+          # The base's own tree, from a worktree at the base (the checkout holds it): the lint at the base
+          # runs the base's tools on the base's pool, so a change to the lint's code is never read as the
+          # base's.
+          base_tree="$RUNNER_TEMP/base-tree"
           status=0
           rows="$RUNNER_TEMP/rows.md"
           details="$RUNNER_TEMP/details.md"
@@ -265,14 +311,24 @@ jobs:
             echo "::endgroup::"
             return "$rc"
           }
-          # lint COMMIT PLAN ERR: the relay's lint of the delivery of the pool at COMMIT into the clone.
-          # (This and clone_and_lint are run through guarded, which shellcheck does not follow.)
+          # lint ROOT COMMIT PLAN ERR: the relay's lint, with ROOT's tools, of the delivery of the pool at COMMIT
+          # into the clone. (It, lint_base and clone_and_lint run through guarded, which shellcheck does not
+          # follow.)
           # shellcheck disable=SC2329
           lint() {
             local rc=0
-            uv run --script tools/relay deliver "$key" --into "$dir" --at "$1" --plan "$2" 2> "$3" || rc=$?
-            cat "$3" >&2
+            (cd "$1" && uv run --script tools/relay deliver "$key" --into "$dir" --at "$2" --plan "$3") 2> "$4" || rc=$?
+            cat "$4" >&2
             return "$rc"
+          }
+          # The same delivery at the base, with the base's tools; a worktree it cannot make is an error.
+          # shellcheck disable=SC2329
+          lint_base() {
+            if [ ! -d "$base_tree" ] && ! git worktree add --quiet --detach "$base_tree" "$BASE" 2> "$berr"; then
+              cat "$berr" >&2
+              return 2
+            fi
+            lint "$base_tree" "$BASE" "$bplan" "$berr"
           }
           # The target at its branch, then the lint at the merge commit; a clone that fails or stalls is an error.
           # shellcheck disable=SC2329
@@ -281,7 +337,7 @@ jobs:
               cat "$err" >&2
               return 2
             fi
-            lint "$at" "$plan" "$err"
+            lint "$PWD" "$at" "$plan" "$err"
           }
           # error_line ERR: the tool's error line in ERR, or its last line, as it stands (each caller escapes it).
           error_line() {
@@ -298,16 +354,21 @@ jobs:
             rm -rf "$dir" "$plan"
             rc=0
             guarded "$key: a delivery to $repo, on its $branch" clone_and_lint || rc=$?
-            # A refusal of a delivery that fails the run: is it new? The same delivery at the base (a refusal
-            # writes nothing, so the clone is as it was); each refusal found there too only warns.
+            # A refusal of a delivery that fails the run: is it new? The same delivery at the base, if the
+            # base's TARGETS pairs the same site and repository (a refusal writes nothing, so the clone is as
+            # it was); each refusal found there too only warns.
             brc=""
             known='[]'
             bplan="$RUNNER_TEMP/plan-$id-base.json"
             berr="$RUNNER_TEMP/err-$id-base.txt"
             if [ "$mode" = fails ] && [ "$rc" = 1 ] && [ -s "$plan" ] && [ -n "$BASE" ]; then
-              rm -f "$bplan"
-              brc=0
-              guarded "$key: the same delivery at the base, ${BASE:0:7}" lint "$BASE" "$bplan" "$berr" || brc=$?
+              if [[ " $BASE_TARGETS " != *" $key=$repo "* ]]; then
+                brc=untargeted
+              else
+                rm -f "$bplan"
+                brc=0
+                guarded "$key: the same delivery at the base, ${BASE:0:7}, with the base's tools" lint_base || brc=$?
+              fi
               if [ "$brc" = 1 ] && [ -s "$bplan" ]; then
                 known=$(jq -c '.lint' "$bplan")
               elif [ "$brc" = 1 ]; then
@@ -324,16 +385,17 @@ jobs:
               result="passes"
             elif [ "$rc" = 1 ] && [ -s "$plan" ]; then
               n=$(jq '.lint | length' "$plan")
-              new=$(jq --argjson known "$known" '[.lint[] | select(. as $x | any($known[]; . == $x) | not)] | length' "$plan")
+              new=$(jq --argjson known "$known" "$same"' [.lint[] | select(old($known) | not)] | length' "$plan")
               case "$brc" in
                 "") result="refused ($n)" ;;
                 0) result="refused ($n), each new (the base passes)" ;;
+                untargeted) result="refused ($n), each new (the base's TARGETS does not pair $key with $repo)" ;;
                 1) if [ "$new" = 0 ]; then result="refused ($n), each already refused at the base"; else result="refused ($n), $new new since the base"; fi ;;
                 *) result="refused ($n), and the base could not be linted" ;;
               esac
               if [ "$mode" = fails ] && [ "$new" != 0 ]; then failing=yes; fi
               jq -r --arg level "$level" --arg key "$key" --arg repo "$repo" --arg base "${BASE:0:7}" --argjson known "$known" \
-                '.lint[] | (. as $x | any($known[]; . == $x)) as $old
+                "$same"' .lint[] | old($known) as $old
                  | "::\(if $old then "warning" else $level end)::\($key), a delivery to \($repo): "
                    + ("[\(.rule)] \(.path): \(.detail)" + (if $old then " (already refused at the base, \($base))" else "" end) | '"$escape"')' "$plan"
               {
@@ -341,13 +403,16 @@ jobs:
                 echo "#### \`$key\`, a delivery to \`$repo\`: refused by the lint"
                 echo
                 echo "<pre>"
-                jq -r --argjson known "$known" '.lint[] | (. as $x | any($known[]; . == $x)) as $old
+                jq -r --argjson known "$known" "$same"' .lint[] | old($known) as $old
                   | (if $old then "(already refused at the base) " else "" end) + "[\(.rule)] \(.path): \(.detail)" | @html' "$plan"
                 echo "</pre>"
                 case "$brc" in
                   0)
                     echo
                     echo "At the base, \`${BASE:0:7}\`, the same delivery passes: each refusal is new." ;;
+                  untargeted)
+                    echo
+                    echo "The base's TARGETS does not pair \`$key\` with \`$repo\`, so there is no result at the base: each refusal is new." ;;
                   1)
                     echo
                     echo "At the base, \`${BASE:0:7}\`, the same delivery is refused too ($(jq '.lint | length' "$bplan")):"

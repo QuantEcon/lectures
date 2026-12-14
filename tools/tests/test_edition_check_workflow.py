@@ -194,7 +194,8 @@ def test_no_expression_is_written_into_a_script():
 def test_the_lint_runs_only_for_the_deliveries_chosen_and_learns_the_base_from_the_choice():
     assert step("Lint each")["if"] == "steps.select.outputs.checks != ''"
     assert step("Lint each")["env"] == {"CHECKS": "${{ steps.select.outputs.checks }}",
-                                        "BASE": "${{ steps.select.outputs.base }}"}
+                                        "BASE": "${{ steps.select.outputs.base }}",
+                                        "BASE_TARGETS": "${{ steps.select.outputs.base_targets }}"}
     assert step("Choose")["env"] == {"EVENT": "${{ github.event_name }}"}
 
 
@@ -458,14 +459,39 @@ def test_a_checkout_with_no_base_reaches_every_delivery(uv_bin, tmp_path):
     run = pull_request(root, uv_bin, tmp_path, append("README.md"))
     assert run.returncode == 0, run.log
     assert [c[0] for c in chosen(run)] == ["intro", "programming", "dp", "jax"]
-    assert run.outputs["base"] == ""
+    assert run.outputs["base"] == "" and run.outputs["base_targets"] == ""
     assert "every delivery: the checkout holds no base (the merge commit's first parent)" in run.summary
 
 
 def test_a_manual_run_has_no_base(uv_bin, tmp_path):
     root, _ = scratch_pool(tmp_path)
     run = choose(root, uv_bin, tmp_path)
-    assert run.outputs["base"] == "" and len(chosen(run)) == 4
+    assert run.outputs["base"] == "" and run.outputs["base_targets"] == "" and len(chosen(run)) == 4
+
+
+def set_targets(value):
+    def change(root):
+        (root / ".github" / "workflows" / "relay.yml").write_text(f"name: relay\nenv:\n  TARGETS: {value}\n",
+                                                                  encoding="utf-8")
+    return change
+
+
+def test_the_base_s_targets_are_read_from_the_base(uv_bin, tmp_path):
+    """A pull request that adds programming to TARGETS (QuantEcon/lectures#185): programming fails from
+    this pull request on, but the base's TARGETS, which the lint at the base goes by, does not hold it."""
+    root, base = scratch_pool(tmp_path)
+    run = pull_request(root, uv_bin, tmp_path, set_targets(f"{TODAY} programming=QuantEcon/lecture-python-programming"))
+    assert run.returncode == 0, run.log
+    assert ("programming", "fails", "QuantEcon/lecture-python-programming", "main") in chosen(run)
+    assert run.outputs["base"] == base and run.outputs["base_targets"] == TODAY
+
+
+def test_a_base_targets_it_cannot_read_gives_no_result_at_the_base(uv_bin, tmp_path):
+    """Read leniently: the run goes on, and no delivery has a result at the base."""
+    root, _ = scratch_pool(tmp_path, relay_yml="name: relay\nenv:\n  TARGETS: dp=QuantEcon/test-lecture-dp:auto\n")
+    run = pull_request(root, uv_bin, tmp_path, set_targets(TODAY))
+    assert run.returncode == 0, run.log
+    assert run.outputs["base_targets"] == "" and len(chosen(run)) == 4
 
 
 # --------------------------------------------------------------------------- #
@@ -480,10 +506,20 @@ def published(repo, upstreams, series):
     return "test/intermediate"
 
 
-def lint(repo, upstreams, uv_bin, tmp_path, mode, target="test/intermediate", base=""):
+def commit(repo):
+    """Commit the pool, the sites, the records and the tools (the lint at the base runs the base's own
+    tools); return the commit."""
     pool_head(repo)
-    return run_step("Lint each", {"CHECKS": f"intermediate:{mode}:{target}:main", "BASE": base, **upstreams.env},
-                    repo.root, uv_bin, tmp_path)
+    git(repo.root, "add", "-A", "tools")
+    git(repo.root, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "the tools")
+    return git(repo.root, "rev-parse", "HEAD").strip()
+
+
+def lint(repo, upstreams, uv_bin, tmp_path, mode, target="test/intermediate", base="",
+         base_targets="intermediate=test/intermediate"):
+    commit(repo)
+    return run_step("Lint each", {"CHECKS": f"intermediate:{mode}:{target}:main", "BASE": base,
+                                  "BASE_TARGETS": base_targets, **upstreams.env}, repo.root, uv_bin, tmp_path)
 
 
 def add_to_lecture(repo, text):
@@ -597,7 +633,7 @@ def refused_at_base(make_repo, edition, upstreams, text_at_base):
     repo, series, _ = delivery_repo(make_repo, text_at_base)
     edition("intermediate.fa", [])
     edition("intermediate.fr", ["intro"])
-    return repo, published(repo, upstreams, series), pool_head(repo)
+    return repo, published(repo, upstreams, series), commit(repo)
 
 
 def test_a_refusal_already_at_the_base_only_warns(make_repo, edition, upstreams, uv_bin, tmp_path):
@@ -654,6 +690,72 @@ def test_a_site_that_only_reports_is_not_linted_at_the_base(make_repo, edition, 
     assert row(run).endswith("| refused (1): reported |")
 
 
+def test_a_refusal_the_pull_request_s_own_tools_bring_fails(make_repo, edition, upstreams, uv_bin, tmp_path):
+    """The lint at the base runs the base's own tools, from a worktree: a pull request that changes the
+    relay so it refuses what it did not refuse before fails, though the pool is unchanged. (Run with the
+    pull request's tools, the base would be refused the same way, and the refusal read as old.)"""
+    repo, target, base = refused_at_base(make_repo, edition, upstreams, "")
+    relay = repo.root / "tools" / "relay"
+    text = relay.read_text(encoding="utf-8")
+    end = "    return sorted(set(out), key=lambda p: (LINT_RULES.index(p[0]), p[1], p[2]))\n"
+    assert text.count(end) == 1
+    relay.write_text(text.replace(end, "    out.append((\"contents\", \"_toc.yml\", \"planted by the pull request's "
+                                       "tools/relay\"))\n" + end), encoding="utf-8")
+
+    run = lint(repo, upstreams, uv_bin, tmp_path, "fails", base=base)
+
+    assert run.returncode == 1, run.log
+    assert annotations(run) == [f"::error::intermediate, a delivery to {target}: [contents] lectures/_toc.yml: "
+                                "planted by the pull request's tools/relay"]
+    assert row(run).endswith("| **refused (1), each new (the base passes): fails** |")
+
+
+def test_a_site_new_to_targets_whose_delivery_is_refused_fails(make_repo, edition, upstreams, uv_bin, tmp_path):
+    """The pull request that adds a site to TARGETS (as QuantEcon/lectures#185 adds programming): the
+    base's TARGETS does not pair it, so it has no result at the base and each refusal is new. A turn-on
+    whose delivery is already refused fails."""
+    repo, target, base = refused_at_base(make_repo, edition, upstreams, "See {doc}`intro:lec`.\n")
+    add_to_lecture(repo, "\nA paragraph more.\n")
+
+    run = lint(repo, upstreams, uv_bin, tmp_path, "fails", base=base, base_targets="dp=QuantEcon/test-lecture-dp")
+
+    assert run.returncode == 1, run.log
+    assert "the same delivery at the base" not in run.log
+    assert annotations(run) == [f"::error::intermediate, a delivery to {target}: " + FA_GAP.format(target="lec")]
+    assert row(run).endswith("| **refused (1), each new (the base's TARGETS does not pair intermediate with "
+                             "test/intermediate): fails** |")
+    assert ("The base's TARGETS does not pair `intermediate` with `test/intermediate`, so there is no result at "
+            "the base: each refusal is new.") in run.summary
+
+
+def test_a_pull_request_that_maps_one_prefix_leaves_the_others_as_they_were(
+        make_repo, edition, upstreams, uv_bin, tmp_path):
+    """A refusal by the delivered configuration lists every prefix it maps, so mapping one prefix changes
+    the text of the others: they are the same refusals (the same link and prefix, by the same
+    configuration), so a partial mend stays green."""
+    repo, series, _ = delivery_repo(make_repo, "See {doc}`nowhere:a` and {doc}`elsewhere:b`.\n")
+    edition("intermediate.fa", ["nowhere"])
+    edition("intermediate.fr", ["nowhere"])
+    target = published(repo, upstreams, series)
+    base = commit(repo)
+    config = repo.root / "sites" / "intermediate" / "_config.yml"
+    text = config.read_text(encoding="utf-8")
+    anchor = "        - https://python.quantecon.org/\n        - null\n"
+    assert text.count(anchor) == 1
+    config.write_text(text.replace(anchor, anchor + "      nowhere:\n        - https://nowhere.quantecon.org/\n"
+                                                    "        - null\n"), encoding="utf-8")
+
+    run = lint(repo, upstreams, uv_bin, tmp_path, "fails", base=base)
+
+    assert run.returncode == 0, run.log
+    assert annotations(run) == [
+        f"::warning::intermediate, a delivery to {target}: [prefix] lectures/kalman.md: {{doc}}`elsewhere:b` names "
+        "`elsewhere`, which the delivered _config.yml does not map (intermediate, intro, nowhere)"
+        f" (already refused at the base, {base[:7]})"]
+    assert row(run).endswith("| refused (1), each already refused at the base: reported |")
+    assert "does not map (intermediate, intro)" in run.summary  # the base's own refusal, as it read there
+
+
 # --------------------------------------------------------------------------- #
 # What the pull request's text can reach                                      #
 # --------------------------------------------------------------------------- #
@@ -699,7 +801,7 @@ sys.exit(case["rc"])
 REFUSAL = {"rule": "prefix", "path": "lectures/a.md", "detail": "{doc}`jax:x` names `jax`, which ..."}
 
 
-def fake(tmp_path, upstreams, uv_bin, cases, mode="fails"):
+def fake(tmp_path, upstreams, uv_bin, cases, mode="fails", base_targets="dp=test/series", base=None):
     """The lint step on a pool of two commits, the base and the merge
     commit, whose tools/relay is the stand-in, answering ``cases``
     (``{"base"|"head": {rc, plan, stderr}}``). Returns (run, the commits
@@ -710,12 +812,12 @@ def fake(tmp_path, upstreams, uv_bin, cases, mode="fails"):
     git(root, "init", "-q", "-b", "main")
     git(root, "add", "-A")
     git(root, *GIT_ID, "commit", "-q", "-m", "the base")
-    base = git(root, "rev-parse", "HEAD").strip()
+    base = base or git(root, "rev-parse", "HEAD").strip()
     git(root, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "the merge commit")
     head = git(root, "rev-parse", "HEAD").strip()
     upstreams.commit("series", {"README.md": "# A series\n"})
     log = tmp_path / "fake.log"
-    run = run_step("Lint each", {"CHECKS": f"dp:{mode}:test/series:main", "BASE": base,
+    run = run_step("Lint each", {"CHECKS": f"dp:{mode}:test/series:main", "BASE": base, "BASE_TARGETS": base_targets,
                                  "FAKE_CASES": json.dumps({base: cases.get("base", {}), head: cases["head"]}),
                                  "FAKE_LOG": str(log), **upstreams.env}, root, uv_bin, tmp_path)
     asked = log.read_text(encoding="utf-8").split() if log.is_file() else []
@@ -733,6 +835,21 @@ def test_a_base_it_cannot_lint_fails_closed(upstreams, uv_bin, tmp_path):
                                 "{doc}`jax:x` names `jax`, which ..."]
     assert (f"At the base, `{base[:7]}`, the lint could not run, so each refusal counts as new:\n\n<pre>\n"
             "relay deliver dp: error: cannot read the pool at &lt;base&gt;\n</pre>") in run.summary
+
+
+def test_a_base_refused_with_no_plan_fails_closed(upstreams, uv_bin, tmp_path):
+    run, asked, _, _ = fake(tmp_path, upstreams, uv_bin, {
+        "head": {"rc": 1, "plan": {"editions": [], "lint": [REFUSAL]}}, "base": {"rc": 1}})
+    assert run.returncode == 1 and asked == ["head", "base"], run.log
+    assert row(run, "dp").endswith("| **refused (1), and the base could not be linted: fails** |")
+
+
+def test_a_base_it_cannot_make_a_worktree_of_fails_closed(upstreams, uv_bin, tmp_path):
+    run, asked, _, _ = fake(tmp_path, upstreams, uv_bin, {
+        "head": {"rc": 1, "plan": {"editions": [], "lint": [REFUSAL]}}}, base="0" * 40)
+    assert run.returncode == 1 and asked == ["head"], run.log
+    assert row(run, "dp").endswith("| **refused (1), and the base could not be linted: fails** |")
+    assert "the lint could not run, so each refusal counts as new" in run.summary
 
 
 def test_a_delivery_that_cannot_run_at_the_merge_commit_is_not_linted_at_the_base(upstreams, uv_bin, tmp_path):
