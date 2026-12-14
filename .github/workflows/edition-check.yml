@@ -18,8 +18,16 @@ name: edition-check
 #   fails    a site that relay.yml's TARGETS pairs with a repository (read
 #            from relay.yml, which stays the only list: today dp with the
 #            test double, QuantEcon/test-lecture-dp), checked against that
-#            repository's main, the commit a delivery is made on. A refusal,
-#            or a target or edition that cannot be read, fails the run.
+#            repository's main, the commit a delivery is made on. A refusal
+#            fails the run, but only a new one (the owner's decision of 14
+#            December 2026, "Fail only new refusals"): when the delivery is
+#            refused, the same delivery is linted at the pull request's base
+#            too, and a refusal found there as well is a warning, "already
+#            refused at the base", so an unrelated pull request stays green
+#            while the relay's own notices cover the stuck delivery. A target
+#            or edition that cannot be read, at the merge commit or at the
+#            base, fails the run (fail closed), and so does a refusal on a
+#            manual run, which has no base.
 #   reports  every other series that owns lectures (no `class: consumer`),
 #            cut over or not, checked against its own repository's branch:
 #            a refusal or an error is a warning in the run and its summary,
@@ -30,23 +38,28 @@ name: edition-check
 # workflows (each step that runs QuantEcon/action-translation in sync mode),
 # so a new edition is checked once its sync exists. TARGETS is read in its
 # form today, whitespace-separated site=owner/name pairs; any other form
-# fails the run, since a site it could not read would otherwise only report.
+# fails the run, and so does a pair whose site is no series with a site
+# folder (a misspelt key), since a site it could not read or place would
+# otherwise only report, or not be checked at all.
 #
-# WHICH SERIES A PULL REQUEST REACHES: tools/affected-sites, given the
-# changed paths against the pull request's base, as site-build.yml asks it.
-# A change to a lint input it does not place (LINT_INPUTS, below: the relay
-# and the tools it loads, the ledger whose rewrites the transform undoes,
-# relay.yml's TARGETS, the rule itself, this workflow) reaches every
-# delivery, and so does a base that cannot be fetched. A manual run checks
-# every delivery.
+# WHICH SERIES A PULL REQUEST REACHES: tools/affected-sites, given the paths
+# the pull request changes, as site-build.yml asks it. The base is the merge
+# commit's first parent, which the checkout holds (fetch-depth: 2), so no
+# fetch after the checkout can fail and leave the reach unknown; were the
+# parent missing, every delivery would be checked, since what the change
+# reaches could not be told. A change to a lint input it does not place
+# (LINT_INPUTS, below: the relay and the tools it loads, the ledger whose
+# rewrites the transform undoes, relay.yml's TARGETS, the rule itself, this
+# workflow) reaches every delivery. A manual run checks every delivery.
 #
 # HOW: each repository is cloned anonymously (each is public), at depth 1,
 # into the runner's temporary folder, and `tools/relay deliver KEY --into
-# CLONE --at HEAD --plan PLAN` transforms the pull request's pool (the merge
-# commit), reads the editions and lints. A refusal writes nothing (exit 1);
+# CLONE --at COMMIT --plan PLAN` transforms the pool at the merge commit (or
+# the base), reads the editions and lints. A refusal writes nothing (exit 1);
 # a pass overlays the tree on that throwaway clone, which nothing reads
 # again or pushes; an error is exit 2. The summary lists each delivery, the
-# editions read with the prefixes each maps, and each refusal.
+# editions read with the prefixes each maps, and each refusal, with the
+# base's result where it was linted.
 #
 # SAFETY: a pull_request run, never pull_request_target: no secret, and a
 # token that reads this repository (contents: read); the checkout keeps no
@@ -75,6 +88,12 @@ on:
 permissions:
   contents: read
 
+# One run per pull request (or branch, by hand): a newer push cancels the run
+# in progress, whose commit is no longer the pull request's head.
+concurrency:
+  group: edition-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 # bash, as `shell: bash` runs it, -eo pipefail.
 defaults:
   run:
@@ -98,6 +117,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # The merge commit and its parents: the first is the base, which a
+          # pull request is compared with and, on a refusal, linted at.
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Install uv
@@ -107,7 +129,6 @@ jobs:
         id: select
         env:
           EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           # Each delivery that may be checked, in sync/manifest.yml's order: the site, whether a refusal
           # fails the run or reports, the repository and the branch the delivery is checked against.
@@ -150,6 +171,7 @@ jobs:
           pairs = targets(Path(".github/workflows/relay.yml").read_text(encoding="utf-8"))
           manifest = yaml.safe_load(Path("sync/manifest.yml").read_text(encoding="utf-8")) or {}
           default_branch = (manifest.get("defaults") or {}).get("branch", "main")
+          placed = set()
           for key, series in (manifest.get("series") or {}).items():
               if not isinstance(key, str) or not KEY.fullmatch(key) or not isinstance(series, dict):
                   stop(f"sync/manifest.yml's series {key!r} is not a key with a stanza")
@@ -158,6 +180,7 @@ jobs:
               mine = [repo for site, repo in pairs if site == key]
               for repo in mine:
                   print(key, "fails", repo, "main")
+                  placed.add(key)
               if mine or series.get("class") == "consumer":
                   continue
               repo, branch = series.get("repo"), series.get("branch", default_branch)
@@ -166,38 +189,45 @@ jobs:
               if not isinstance(branch, str) or not BRANCH.fullmatch(branch):
                   stop(f"sync/manifest.yml's {key} has a branch that is not a plain name")
               print(key, "reports", repo, branch)
+          unplaced = sorted({site for site, _ in pairs} - placed)
+          if unplaced:
+              stop(f"relay.yml's TARGETS names {', '.join(unplaced)}, which is no series in sync/manifest.yml with a "
+                   "folder in sites/: its deliveries cannot be checked")
           PY
           keys=()
           while read -r key _; do
             [[ " ${keys[*]} " == *" $key "* ]] || keys+=("$key")
           done < "$RUNNER_TEMP/deliveries"
           reached="${keys[*]}"
+          base=""
           if [ "${#keys[@]}" -eq 0 ]; then
             why="no series has a site to check"
           elif [ "$EVENT" != pull_request ]; then
             why="every delivery ($EVENT)"
-          elif [ -z "$PR_BASE" ]; then
-            why="every delivery: the pull request has no base"
-          elif ! git fetch --no-tags --depth=1 origin "$PR_BASE"; then
-            why="every delivery: the base ${PR_BASE:0:7} cannot be fetched"
+          elif ! base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}'); then
+            base=""
+            why="every delivery: the checkout holds no base (the merge commit's first parent), so what the change reaches cannot be told"
           else
             changed="$RUNNER_TEMP/changed-paths"
-            git diff --no-renames --name-only -z "$PR_BASE" HEAD > "$changed"
+            git diff --no-renames --name-only -z "$base" HEAD > "$changed"
             n=$(tr -cd '\0' < "$changed" | wc -c | tr -d ' ')
             every=()
             for path in $LINT_INPUTS; do every+=(-e "$path"); done
             if grep -qzxF "${every[@]}" "$changed"; then
-              why="every delivery: the change, $n path(s) against ${PR_BASE:0:7}, touches the lint or what it reads"
+              why="every delivery: the change, $n path(s) against ${base:0:7}, touches the lint or what it reads"
             else
-              reached=$(uv run --script tools/affected-sites -z --base "$PR_BASE" "${keys[@]}" < "$changed")
-              why="the series the change reaches, from $n changed path(s) against ${PR_BASE:0:7}"
+              reached=$(uv run --script tools/affected-sites -z --base "$base" "${keys[@]}" < "$changed")
+              why="the series the change reaches, from $n changed path(s) against ${base:0:7}"
             fi
           fi
           checks=()
           while read -r key mode repo branch; do
             if [[ " $reached " == *" $key "* ]]; then checks+=("$key:$mode:$repo:$branch"); fi
           done < "$RUNNER_TEMP/deliveries"
-          echo "checks=${checks[*]}" >> "$GITHUB_OUTPUT"
+          {
+            echo "checks=${checks[*]}"
+            echo "base=$base"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "### The relay's lint"
             echo
@@ -213,6 +243,7 @@ jobs:
         if: steps.select.outputs.checks != ''
         env:
           CHECKS: ${{ steps.select.outputs.checks }}
+          BASE: ${{ steps.select.outputs.base }}
         run: |
           at=$(git rev-parse HEAD)
           escape='gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A")'
@@ -221,61 +252,133 @@ jobs:
           details="$RUNNER_TEMP/details.md"
           : > "$rows"
           : > "$details"
-          for item in $CHECKS; do
-            IFS=: read -r key mode repo branch <<< "$item"
-            dir="$RUNNER_TEMP/series/$key-${repo//\//-}"
-            plan="$RUNNER_TEMP/plan-$key-${repo//\//-}.json"
-            err="$RUNNER_TEMP/err-$key-${repo//\//-}.txt"
-            rm -rf "$dir" "$plan"
-            # The tool quotes the pull request's text: no line of it may be read as a workflow command.
+          # guarded TITLE COMMAND...: the command's output in a group, between stop-commands markers (the tool
+          # quotes the pull request's text, and no line of it may be read as a workflow command); its status.
+          guarded() {
+            local title=$1 marker rc=0
+            shift
             marker=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-            echo "::group::$key: a delivery to $repo, on its $branch"
+            echo "::group::$title"
             echo "::stop-commands::$marker"
-            rc=0
-            if git clone --quiet --depth 1 --no-tags --branch "$branch" "https://github.com/$repo.git" "$dir" 2> "$err"; then
-              uv run --script tools/relay deliver "$key" --into "$dir" --at "$at" --plan "$plan" 2> "$err" || rc=$?
-            else
-              rc=2
-            fi
-            cat "$err" >&2
+            "$@" || rc=$?
             echo "::$marker::"
             echo "::endgroup::"
+            return "$rc"
+          }
+          # lint COMMIT PLAN ERR: the relay's lint of the delivery of the pool at COMMIT into the clone.
+          # (This and clone_and_lint are run through guarded, which shellcheck does not follow.)
+          # shellcheck disable=SC2329
+          lint() {
+            local rc=0
+            uv run --script tools/relay deliver "$key" --into "$dir" --at "$1" --plan "$2" 2> "$3" || rc=$?
+            cat "$3" >&2
+            return "$rc"
+          }
+          # The target at its branch, then the lint at the merge commit; a clone that fails or stalls is an error.
+          # shellcheck disable=SC2329
+          clone_and_lint() {
+            if ! timeout 300 git clone --quiet --depth 1 --no-tags --branch "$branch" "https://github.com/$repo.git" "$dir" 2> "$err"; then
+              cat "$err" >&2
+              return 2
+            fi
+            lint "$at" "$plan" "$err"
+          }
+          # error_line ERR: the tool's error line in ERR, or its last line, as it stands (each caller escapes it).
+          error_line() {
+            local line
+            line=$(grep -m1 -E '^relay deliver [^ ]+: error: ' "$1" || grep -v '^[[:space:]]*$' "$1" | tail -n 1 || true)
+            printf '%s' "${line:-tools/relay deliver stopped}"
+          }
+          for item in $CHECKS; do
+            IFS=: read -r key mode repo branch <<< "$item"
+            id="$key-${repo//\//-}"
+            dir="$RUNNER_TEMP/series/$id"
+            plan="$RUNNER_TEMP/plan-$id.json"
+            err="$RUNNER_TEMP/err-$id.txt"
+            rm -rf "$dir" "$plan"
+            rc=0
+            guarded "$key: a delivery to $repo, on its $branch" clone_and_lint || rc=$?
+            # A refusal of a delivery that fails the run: is it new? The same delivery at the base (a refusal
+            # writes nothing, so the clone is as it was); each refusal found there too only warns.
+            brc=""
+            known='[]'
+            bplan="$RUNNER_TEMP/plan-$id-base.json"
+            berr="$RUNNER_TEMP/err-$id-base.txt"
+            if [ "$mode" = fails ] && [ "$rc" = 1 ] && [ -s "$plan" ] && [ -n "$BASE" ]; then
+              rm -f "$bplan"
+              brc=0
+              guarded "$key: the same delivery at the base, ${BASE:0:7}" lint "$BASE" "$bplan" "$berr" || brc=$?
+              if [ "$brc" = 1 ] && [ -s "$bplan" ]; then
+                known=$(jq -c '.lint' "$bplan")
+              elif [ "$brc" = 1 ]; then
+                brc=2
+              fi
+            fi
             if [ "$mode" = fails ]; then level=error; else level=warning; fi
             editions="-"
             if [ -s "$plan" ]; then
               editions=$(jq -r '[.editions[] | "\(.repo) at \(.commit[0:7]) (\(.prefixes | join(", ") | if . == "" then "it maps none" else . end))"] | join("; ") | if . == "" then "none" else . end | @html' "$plan")
             fi
+            failing=""
             if [ "$rc" = 0 ]; then
               result="passes"
             elif [ "$rc" = 1 ] && [ -s "$plan" ]; then
               n=$(jq '.lint | length' "$plan")
-              result="refused ($n)"
-              jq -r --arg level "$level" --arg key "$key" --arg repo "$repo" \
-                '.lint[] | "::\($level)::\($key), a delivery to \($repo): " + ("[\(.rule)] \(.path): \(.detail)" | '"$escape"')' "$plan"
+              new=$(jq --argjson known "$known" '[.lint[] | select(. as $x | any($known[]; . == $x) | not)] | length' "$plan")
+              case "$brc" in
+                "") result="refused ($n)" ;;
+                0) result="refused ($n), each new (the base passes)" ;;
+                1) if [ "$new" = 0 ]; then result="refused ($n), each already refused at the base"; else result="refused ($n), $new new since the base"; fi ;;
+                *) result="refused ($n), and the base could not be linted" ;;
+              esac
+              if [ "$mode" = fails ] && [ "$new" != 0 ]; then failing=yes; fi
+              jq -r --arg level "$level" --arg key "$key" --arg repo "$repo" --arg base "${BASE:0:7}" --argjson known "$known" \
+                '.lint[] | (. as $x | any($known[]; . == $x)) as $old
+                 | "::\(if $old then "warning" else $level end)::\($key), a delivery to \($repo): "
+                   + ("[\(.rule)] \(.path): \(.detail)" + (if $old then " (already refused at the base, \($base))" else "" end) | '"$escape"')' "$plan"
               {
                 echo
                 echo "#### \`$key\`, a delivery to \`$repo\`: refused by the lint"
                 echo
                 echo "<pre>"
-                jq -r '.lint[] | "[\(.rule)] \(.path): \(.detail)" | @html' "$plan"
+                jq -r --argjson known "$known" '.lint[] | (. as $x | any($known[]; . == $x)) as $old
+                  | (if $old then "(already refused at the base) " else "" end) + "[\(.rule)] \(.path): \(.detail)" | @html' "$plan"
                 echo "</pre>"
+                case "$brc" in
+                  0)
+                    echo
+                    echo "At the base, \`${BASE:0:7}\`, the same delivery passes: each refusal is new." ;;
+                  1)
+                    echo
+                    echo "At the base, \`${BASE:0:7}\`, the same delivery is refused too ($(jq '.lint | length' "$bplan")):"
+                    echo
+                    echo "<pre>"
+                    jq -r '.lint[] | "[\(.rule)] \(.path): \(.detail)" | @html' "$bplan"
+                    echo "</pre>" ;;
+                  2)
+                    echo
+                    echo "At the base, \`${BASE:0:7}\`, the lint could not run, so each refusal counts as new:"
+                    echo
+                    echo "<pre>"
+                    error_line "$berr" | jq -Rrs '@html'
+                    echo "</pre>" ;;
+                esac
               } >> "$details"
             else
               result="error"
-              line=$(grep -m1 -E '^relay deliver [^ ]+: error: ' "$err" || grep -v '^[[:space:]]*$' "$err" | tail -n 1 || true)
-              line=${line:-tools/relay deliver stopped (exit $rc)}
-              jq -rn --arg level "$level" --arg key "$key" --arg repo "$repo" --arg line "$line" \
-                '"::\($level)::\($key), a delivery to \($repo): the lint could not run: " + ($line | '"$escape"')'
+              if [ "$mode" = fails ]; then failing=yes; fi
+              error_line "$err" | jq -Rrs --arg level "$level" --arg key "$key" --arg repo "$repo" \
+                '"::\($level)::\($key), a delivery to \($repo): the lint could not run: " + (. | '"$escape"')'
               {
                 echo
                 echo "#### \`$key\`, a delivery to \`$repo\`: the lint could not run"
                 echo
                 echo "<pre>"
-                jq -rn --arg line "$line" '$line | @html'
+                error_line "$err" | jq -Rrs '@html'
                 echo "</pre>"
               } >> "$details"
             fi
-            if [ "$mode" = fails ] && [ "$rc" != 0 ]; then
+            if [ -n "$failing" ]; then
               status=1
               result="**$result: fails**"
             elif [ "$rc" != 0 ]; then
@@ -285,7 +388,7 @@ jobs:
           done
           {
             echo
-            echo "The pool at \`${at:0:7}\`. A refusal fails the run for a site relay.yml's TARGETS lists, and is reported for any other."
+            echo "The pool at \`${at:0:7}\`. A refusal fails the run for a site relay.yml's TARGETS lists, unless it was already refused at the base${BASE:+ (\`${BASE:0:7}\`)}, and is reported for any other."
             echo
             echo "| Site | Checked against | A refusal | Editions read (the prefixes each maps) | Result |"
             echo "|---|---|---|---|---|"
