@@ -202,7 +202,8 @@ def test_a_commit_with_the_trailer_and_no_record_is_no_delivery(relay):
     is not the last delivery, so the relay does not count from it."""
     (relay.target / "lectures" / "intro.md").write_text("# probe\n", encoding="utf-8")
     git(relay.target, "add", "-A")
-    env = {**os.environ, "GIT_COMMITTER_NAME": APP, "GIT_COMMITTER_EMAIL": f"1+{APP}@users.noreply.github.com"}
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Ada Author", "GIT_AUTHOR_EMAIL": "ada@example.org",
+           "GIT_COMMITTER_NAME": APP, "GIT_COMMITTER_EMAIL": f"1+{APP}@users.noreply.github.com"}
     subprocess.run(["git", "-C", str(relay.target), "-c", "commit.gpgsign=false", "commit", "-q", "-m",
                     f"relay probe\n\nRelayed-from: QuantEcon/lectures@{relay.switch}\n"], env=env, check=True)
     probe = git(relay.target, "rev-parse", "HEAD").strip()
