@@ -1,0 +1,518 @@
+""".github/workflows/edition-check.yml (QuantEcon/project-monorepo#81): the
+relay's lint, its edition prefixes among its rules (QuantEcon/lectures#183),
+run on a pull request for each delivery the change reaches.
+
+The workflow is read as YAML and checked: its trigger and path filter (every
+input of the lint), its permissions, no secret and no expression in a
+script. Then its two scripts are run as they stand in the file, with a
+stand-in for uv: the choice of deliveries (relay.yml's TARGETS, read in its
+form today, fail; every other series that owns lectures reports; the
+series a pull request reaches, by tools/affected-sites, or every one when it
+touches the lint or what it reads), and the lint of each, end to end on a
+scratch series whose editions are local repositories: a refusal fails the
+run for a TARGETS site and is reported for any other, an edition or a
+target it cannot read fails closed, and the pull request's text can start
+no workflow command and reaches the summary escaped."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from conftest import GIT_ID, git
+from test_relay import pool_head
+from test_relay_editions import delivery_repo, edition_config
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+WORKFLOWS = ROOT / ".github" / "workflows"
+NAME = "edition-check.yml"
+
+
+def workflow():
+    return yaml.safe_load((WORKFLOWS / NAME).read_text(encoding="utf-8"))
+
+
+def steps():
+    return workflow()["jobs"]["lint"]["steps"]
+
+
+def step(name_start):
+    found = [s for s in steps() if s.get("name", "").startswith(name_start)]
+    assert len(found) == 1, name_start
+    return found[0]
+
+
+def lint_inputs():
+    return workflow()["env"]["LINT_INPUTS"].split()
+
+
+@pytest.fixture
+def edition(upstreams):
+    """``edition(name, prefixes)``: an edition repository ``test/<name>``
+    whose ``lectures/_config.yml`` maps ``prefixes`` (test_relay_editions'
+    fixture); returns its commit."""
+    def make(name, prefixes):
+        sha = upstreams.commit(name, {"lectures/_config.yml": edition_config(prefixes),
+                                      "lectures/intro.md": "# An edition\n"})
+        git(upstreams.root / "test" / f"{name}.git", "config", "uploadpack.allowFilter", "true")
+        return sha
+    return make
+
+
+@pytest.fixture
+def uv_bin(tmp_path):
+    """A ``uv`` first on PATH, offline: ``uv run --script TOOL ARGS`` runs
+    ``python TOOL ARGS`` and ``uv run --no-project --with pyyaml python -``
+    runs ``python -``, with this interpreter."""
+    bin_dir = tmp_path / "uv-bin"
+    bin_dir.mkdir()
+    (bin_dir / "uv").write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['run', '--script']:\n"
+        "    rest = args[2:]\n"
+        "elif args[:4] == ['run', '--no-project', '--with', 'pyyaml'] and args[4] == 'python':\n"
+        "    rest = args[5:]\n"
+        "else:\n"
+        "    sys.exit(f'uv stand-in: unexpected {args}')\n"
+        "os.execv(sys.executable, [sys.executable, *rest])\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    return bin_dir
+
+
+class Run:
+    """A step's run: its exit status, its log (stdout and stderr as they
+    interleave), its outputs and the summary it wrote."""
+
+    def __init__(self, res, outputs, summary, temp):
+        self.returncode, self.log, self.outputs, self.summary, self.temp = (
+            res.returncode, res.stdout, outputs, summary, temp)
+
+
+def run_step(name_start, env, cwd, uv_bin, tmp_path):
+    """The step's script as GitHub runs it (``shell: bash``), with the
+    workflow's and the step's static ``env:`` (the values that are no
+    expression) under the test's, and its own ``RUNNER_TEMP``,
+    ``GITHUB_OUTPUT`` and ``GITHUB_STEP_SUMMARY``."""
+    s = step(name_start)
+    where = Path(tempfile_dir(tmp_path))
+    temp = where / "temp"
+    temp.mkdir()
+    static = {k: str(v) for src in (workflow().get("env") or {}, s.get("env") or {}) for k, v in src.items()
+              if "${{" not in str(v)}
+    full = {**{k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GIT_CONFIG_"))},
+            **static, **env, "RUNNER_TEMP": str(temp), "GITHUB_OUTPUT": str(where / "output"),
+            "GITHUB_STEP_SUMMARY": str(where / "summary.md"),
+            "PATH": os.pathsep.join([str(uv_bin), os.environ.get("PATH", "")])}
+    (where / "output").write_text("", encoding="utf-8")
+    (where / "summary.md").write_text("", encoding="utf-8")
+    script = where / "step.sh"
+    script.write_text(s["run"], encoding="utf-8")
+    res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)], env=full,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(cwd))
+    outputs = dict(line.split("=", 1) for line in (where / "output").read_text(encoding="utf-8").splitlines()
+                   if "=" in line)
+    return Run(res, outputs, (where / "summary.md").read_text(encoding="utf-8"), temp)
+
+
+def tempfile_dir(tmp_path):
+    n = 0
+    while (tmp_path / f"run-{n}").exists():
+        n += 1
+    (tmp_path / f"run-{n}").mkdir()
+    return tmp_path / f"run-{n}"
+
+
+# --------------------------------------------------------------------------- #
+# The workflow's shape                                                        #
+# --------------------------------------------------------------------------- #
+def test_it_runs_on_pull_requests_and_by_hand_never_with_the_base_s_secrets():
+    on = workflow()[True]
+    assert sorted(on) == ["pull_request", "workflow_dispatch"]
+
+
+def test_the_path_filter_holds_every_input_of_the_lint():
+    """What a delivery's text and lint are made from: the pool, the sites,
+    the manifest and the ledger, the relay and every tool it loads, the
+    selection's rule, relay.yml's TARGETS and the workflow itself."""
+    paths = workflow()[True]["pull_request"]["paths"]
+    assert len(paths) == len(set(paths))
+    for path in ("lectures/**", "sites/**", "sync/manifest.yml", "sync/ledger.yml"):
+        assert path in paths, path
+    loaded = re.findall(r'load_tool\("([\w-]+)"', (ROOT / "tools" / "relay").read_text(encoding="utf-8"))
+    assert sorted(set(loaded)) == ["pool-check", "promote", "stage-site"]
+    for name in ["relay", *loaded, "affected-sites"]:
+        assert f"tools/{name}" in lint_inputs(), name
+    for path in (".github/workflows/relay.yml", f".github/workflows/{NAME}", "sync/ledger.yml"):
+        assert path in lint_inputs(), path
+    # A change to any of them runs the workflow, and each is a file that exists.
+    for path in lint_inputs():
+        assert path in paths and (ROOT / path).is_file(), path
+
+
+def test_it_reads_this_repository_and_holds_no_secret_and_no_token():
+    text = (WORKFLOWS / NAME).read_text(encoding="utf-8")
+    assert workflow()["permissions"] == {"contents": "read"}
+    assert workflow()["jobs"]["lint"]["permissions"] == {"contents": "read"}
+    for word in ("secrets.", "github.token", "GH_TOKEN", "GITHUB_TOKEN", "environment:"):
+        assert word not in text, word
+
+
+def test_the_checkout_keeps_no_credential_and_every_action_is_one_already_used():
+    used = set()
+    for path in WORKFLOWS.glob("*.yml"):
+        if path.name != NAME:
+            used |= set(re.findall(r"uses:\s*(\S+@\S+)", path.read_text(encoding="utf-8")))
+    ours = {s["uses"] for s in steps() if "uses" in s}
+    assert ours <= used, ours - used
+    assert step("Checkout")["with"] == {"persist-credentials": False}
+
+
+def test_no_expression_is_written_into_a_script():
+    for s in steps():
+        assert "${{" not in s.get("run", ""), s.get("name")
+
+
+def test_the_lint_runs_only_for_the_deliveries_chosen():
+    assert step("Lint each")["if"] == "steps.select.outputs.checks != ''"
+    assert step("Lint each")["env"] == {"CHECKS": "${{ steps.select.outputs.checks }}"}
+
+
+# --------------------------------------------------------------------------- #
+# Which deliveries: TARGETS fail, every other owner reports                   #
+# --------------------------------------------------------------------------- #
+MANIFEST = """\
+defaults:
+  branch: main
+series:
+  intro:
+    repo: QuantEcon/lecture-python-intro
+  programming:
+    repo: QuantEcon/lecture-python-programming
+  advanced:
+    repo: QuantEcon/lecture-python-advanced.myst
+  dp:
+    repo: QuantEcon/lecture-dp
+    class: consumer
+  jax:
+    repo: QuantEcon/lecture-jax
+    branch: develop
+"""
+# advanced has no site, so nothing builds it or delivers it.
+SITES = {"intro": ["a"], "programming": ["b", "c"], "dp": ["c"], "jax": ["d"]}
+TODAY = "dp=QuantEcon/test-lecture-dp"
+
+
+def scratch_pool(tmp_path, targets=TODAY, relay_yml=None):
+    """A pool the selection reads: relay.yml's TARGETS, the manifest, the
+    sites' contents, their lectures, the ledger, tools/affected-sites and a
+    stand-in for each other lint input, committed, with ``origin`` itself.
+    Returns (root, the commit)."""
+    root = tmp_path / "pool"
+    (root / ".github" / "workflows").mkdir(parents=True)
+    (root / ".github" / "workflows" / "relay.yml").write_text(
+        relay_yml if relay_yml is not None else f"name: relay\nenv:\n  TARGETS: {targets}\n", encoding="utf-8")
+    shutil.copy(WORKFLOWS / NAME, root / ".github" / "workflows" / NAME)
+    (root / "tools").mkdir()
+    shutil.copy(ROOT / "tools" / "affected-sites", root / "tools" / "affected-sites")
+    for name in ("relay", "promote", "pool-check", "stage-site"):
+        (root / "tools" / name).write_text("# a stand-in\n", encoding="utf-8")
+    (root / "sync").mkdir()
+    (root / "sync" / "manifest.yml").write_text(MANIFEST, encoding="utf-8")
+    (root / "sync" / "ledger.yml").write_text("{}\n", encoding="utf-8")
+    (root / "lectures").mkdir()
+    for key, slugs in SITES.items():
+        folder = root / "sites" / key
+        folder.mkdir(parents=True)
+        (folder / "_toc.yml").write_text("format: jb-book\nroot: intro\nchapters:\n"
+                                         + "".join(f"- file: {slug}\n" for slug in slugs), encoding="utf-8")
+        (folder / "site.yml").write_text("type: series\nenvironment: base\n", encoding="utf-8")
+        for slug in slugs:
+            (root / "lectures" / f"{slug}.md").write_text(f"# {slug}\n", encoding="utf-8")
+    (root / "README.md").write_text("# The pool\n", encoding="utf-8")
+    git(root, "init", "-q", "-b", "main")
+    git(root, "config", "uploadpack.allowAnySHA1InWant", "true")
+    git(root, "add", "-A")
+    git(root, *GIT_ID, "commit", "-q", "-m", "the base")
+    git(root, "remote", "add", "origin", root.as_uri())
+    return root, git(root, "rev-parse", "HEAD").strip()
+
+
+def choose(root, uv_bin, tmp_path, **env):
+    return run_step("Choose", {"EVENT": "workflow_dispatch", **env}, root, uv_bin, tmp_path)
+
+
+def chosen(run):
+    """The deliveries chosen, as (site, on a refusal, repository, branch)."""
+    return [tuple(item.split(":")) for item in run.outputs["checks"].split()]
+
+
+def test_targets_is_read_in_its_form_today(uv_bin, tmp_path):
+    """The real relay.yml and manifest: TARGETS, whitespace-separated
+    site=owner/name pairs, pairs dp with the test double, so dp fails, and
+    each of the five series that own lectures reports. relay.yml's TARGETS is
+    the only list: if its form changes, this test and the selection change
+    with it (the second of the two pull requests to merge takes the other's
+    form)."""
+    targets = yaml.safe_load((WORKFLOWS / "relay.yml").read_text(encoding="utf-8"))["env"]["TARGETS"]
+    assert all(re.fullmatch(r"[\w-]+=[\w.-]+/[\w.-]+", pair) for pair in targets.split()), targets
+    run = choose(ROOT, uv_bin, tmp_path)
+    assert run.returncode == 0, run.log
+    assert chosen(run) == [
+        ("intro", "reports", "QuantEcon/lecture-python-intro", "main"),
+        ("programming", "reports", "QuantEcon/lecture-python-programming", "main"),
+        ("intermediate", "reports", "QuantEcon/lecture-python.myst", "main"),
+        ("advanced", "reports", "QuantEcon/lecture-python-advanced.myst", "main"),
+        ("dp", "fails", "QuantEcon/test-lecture-dp", "main"),
+        ("jax", "reports", "QuantEcon/lecture-jax", "main"),
+    ]
+    assert "Deliveries checked: every delivery (workflow_dispatch)." in run.summary
+
+
+def test_a_site_targets_pairs_fails_against_its_target_and_every_other_owner_reports(uv_bin, tmp_path):
+    """Programming joins TARGETS at its cutover (QuantEcon/lectures#185): it
+    then fails, checked against the repository the relay delivers to, on its
+    main. A series with no site is not checked; one that names a branch is
+    checked on it."""
+    root, _ = scratch_pool(tmp_path, targets=f"{TODAY} programming=QuantEcon/lecture-python-programming")
+    run = choose(root, uv_bin, tmp_path)
+    assert run.returncode == 0, run.log
+    assert chosen(run) == [
+        ("intro", "reports", "QuantEcon/lecture-python-intro", "main"),
+        ("programming", "fails", "QuantEcon/lecture-python-programming", "main"),
+        ("dp", "fails", "QuantEcon/test-lecture-dp", "main"),
+        ("jax", "reports", "QuantEcon/lecture-jax", "develop"),
+    ]
+
+
+def test_a_site_with_two_targets_is_checked_against_each(uv_bin, tmp_path):
+    root, _ = scratch_pool(tmp_path, targets=f"{TODAY} dp=QuantEcon/lecture-dp")
+    run = choose(root, uv_bin, tmp_path)
+    assert [c for c in chosen(run) if c[0] == "dp"] == [("dp", "fails", "QuantEcon/test-lecture-dp", "main"),
+                                                         ("dp", "fails", "QuantEcon/lecture-dp", "main")]
+
+
+def test_a_consumer_targets_does_not_list_is_not_checked(uv_bin, tmp_path):
+    root, _ = scratch_pool(tmp_path, targets="''")
+    run = choose(root, uv_bin, tmp_path)
+    assert run.returncode == 0, run.log
+    assert [c[0] for c in chosen(run)] == ["intro", "programming", "jax"]
+    assert all(c[1] == "reports" for c in chosen(run))
+
+
+@pytest.mark.parametrize("relay_yml", [
+    "name: relay\nenv:\n  TARGETS: dp=QuantEcon/test-lecture-dp:auto\n",
+    "name: relay\nenv:\n  TARGETS: dp\n",
+    "name: relay\nenv:\n  TARGETS: dp=QuantEcon\n",
+    "name: relay\nenv:\n  TARGETS: dp=../test-lecture-dp\n",
+    "name: relay\nenv:\n  TARGETS: dp=QuantEcon/..\n",
+    "name: relay\nenv:\n  TARGETS: dp=QuantEcon/test-lecture-dp,programming=QuantEcon/x\n",
+    "name: relay\nenv:\n  TARGETS: [dp=QuantEcon/test-lecture-dp]\n",
+    "name: relay\nenv:\n  OTHER: x\n",
+    "name: relay\n",
+])
+def test_a_targets_it_cannot_read_stops_the_run(uv_bin, tmp_path, relay_yml):
+    """Any other form of TARGETS stops the run, before any delivery is
+    chosen: a site it could not read would otherwise only report."""
+    root, _ = scratch_pool(tmp_path, relay_yml=relay_yml)
+    run = choose(root, uv_bin, tmp_path)
+    assert run.returncode != 0, run.log
+    assert "::error::relay.yml" in run.log and "checks" not in run.outputs
+
+
+# --------------------------------------------------------------------------- #
+# Which deliveries a pull request reaches                                     #
+# --------------------------------------------------------------------------- #
+def pull_request(root, base, uv_bin, tmp_path, change):
+    """``change(root)``, committed, as a pull request against ``base``."""
+    change(root)
+    git(root, "add", "-A")
+    git(root, *GIT_ID, "commit", "-q", "-m", "the change")
+    return choose(root, uv_bin, tmp_path, EVENT="pull_request", PR_BASE=base)
+
+
+def append(rel):
+    def change(root):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            f.write("\n# changed\n")
+    return change
+
+
+def test_a_lecture_reaches_the_deliveries_of_the_sites_that_list_it(uv_bin, tmp_path):
+    root, base = scratch_pool(tmp_path)
+    run = pull_request(root, base, uv_bin, tmp_path, append("lectures/c.md"))
+    assert run.returncode == 0, run.log
+    assert chosen(run) == [("programming", "reports", "QuantEcon/lecture-python-programming", "main"),
+                           ("dp", "fails", "QuantEcon/test-lecture-dp", "main")]
+    assert "Deliveries checked: the series the change reaches, from 1 changed path(s)" in run.summary
+
+
+def test_a_site_s_own_file_reaches_that_site_alone(uv_bin, tmp_path):
+    root, base = scratch_pool(tmp_path)
+    run = pull_request(root, base, uv_bin, tmp_path, append("sites/intro/_toc.yml"))
+    assert [c[0] for c in chosen(run)] == ["intro"]
+
+
+@pytest.mark.parametrize("path", [
+    "tools/relay", "tools/promote", "tools/pool-check", "tools/stage-site", "tools/affected-sites",
+    "sync/ledger.yml", ".github/workflows/relay.yml", f".github/workflows/{NAME}",
+])
+def test_a_change_to_the_lint_or_what_it_reads_reaches_every_delivery(uv_bin, tmp_path, path):
+    """tools/affected-sites places none of these as reaching a site (or is
+    the rule itself), and each can change what a delivery carries or how it
+    is linted."""
+    assert path in lint_inputs()
+    root, base = scratch_pool(tmp_path)
+    run = pull_request(root, base, uv_bin, tmp_path, append(path))
+    assert run.returncode == 0, run.log
+    assert [c[0] for c in chosen(run)] == ["intro", "programming", "dp", "jax"]
+    assert "every delivery: the change, 1 path(s) against" in run.summary
+
+
+def test_a_change_that_reaches_no_site_checks_nothing(uv_bin, tmp_path):
+    root, base = scratch_pool(tmp_path)
+    run = pull_request(root, base, uv_bin, tmp_path, append("README.md"))
+    assert run.returncode == 0, run.log
+    assert run.outputs["checks"] == ""
+    assert "No delivery checked: the series the change reaches" in run.summary
+
+
+def test_a_base_that_cannot_be_fetched_reaches_every_delivery(uv_bin, tmp_path):
+    root, _ = scratch_pool(tmp_path)
+    run = pull_request(root, "0" * 40, uv_bin, tmp_path, append("README.md"))
+    assert run.returncode == 0, run.log
+    assert [c[0] for c in chosen(run)] == ["intro", "programming", "dp", "jax"]
+    assert f"every delivery: the base {'0' * 7} cannot be fetched" in run.summary
+
+
+# --------------------------------------------------------------------------- #
+# The lint of each delivery, end to end on a scratch series                   #
+# --------------------------------------------------------------------------- #
+def published(repo, upstreams, series):
+    """The scratch series' checkout, published as ``test/intermediate``,
+    where the workflow clones it from (``https://github.com/test/...``)."""
+    bare = upstreams.root / "test" / "intermediate.git"
+    bare.parent.mkdir(parents=True, exist_ok=True)
+    git(repo.root, "clone", "-q", "--bare", str(series), str(bare))
+    return "test/intermediate"
+
+
+def lint(repo, upstreams, uv_bin, tmp_path, mode, target="test/intermediate"):
+    pool_head(repo)
+    return run_step("Lint each", {"CHECKS": f"intermediate:{mode}:{target}:main", **upstreams.env},
+                    repo.root, uv_bin, tmp_path)
+
+
+def outside_markers(log):
+    """The lines of the log a runner reads as workflow commands: those not
+    between a ``::stop-commands::M`` and its ``::M::``."""
+    out, marker = [], None
+    for line in log.splitlines():
+        if marker is None:
+            out.append(line)
+            m = re.fullmatch(r"::stop-commands::(\w+)", line)
+            if m:
+                marker = m.group(1)
+        elif line == f"::{marker}::":
+            marker = None
+            out.append(line)
+    assert marker is None, "the log ends inside a stop-commands block"
+    return out
+
+
+@pytest.mark.parametrize("mode, rc, level, result", [
+    ("fails", 1, "error", "**refused (1): fails**"),
+    ("reports", 0, "warning", "refused (1): reported"),
+])
+def test_a_refusal_fails_the_run_for_a_targets_site_and_is_reported_for_another(
+        make_repo, edition, upstreams, uv_bin, tmp_path, mode, rc, level, result):
+    """The edition gap this check is for: the series' own configuration maps
+    `intro`, and so does fr's; fa's maps nothing."""
+    repo, series, _ = delivery_repo(make_repo, "See {doc}`intro:lec`.\n")
+    fa = edition("intermediate.fa", [])
+    fr = edition("intermediate.fr", ["intro", "intermediate"])
+    target = published(repo, upstreams, series)
+
+    run = lint(repo, upstreams, uv_bin, tmp_path, mode)
+
+    assert run.returncode == rc, run.log
+    annotations = [line for line in outside_markers(run.log) if line.startswith(("::error", "::warning"))]
+    assert annotations == [
+        f"::{level}::intermediate, a delivery to {target}: [prefix] lectures/kalman.md: {{doc}}`intro:lec` names "
+        "`intro`, which the live _config.yml of the edition test/intermediate.fa (it maps none) does not map: the "
+        "edition's build of the translated page would not resolve it"]
+    row = [line for line in run.summary.splitlines() if line.startswith("| `intermediate`")]
+    assert row == [f"| `intermediate` | `{target}` at its `main` | {mode} | test/intermediate.fa at {fa[:7]} "
+                   f"(it maps none); test/intermediate.fr at {fr[:7]} (intermediate, intro) | {result} |"]
+    assert "#### `intermediate`, a delivery to `test/intermediate`: refused by the lint" in run.summary
+
+
+def test_a_delivery_the_lint_passes_passes(make_repo, edition, upstreams, uv_bin, tmp_path):
+    """Today's programming: no page names another site by prefix, and its fa
+    edition maps none. The throwaway clone takes the overlay; nothing else
+    is written."""
+    repo, series, _ = delivery_repo(make_repo)
+    edition("intermediate.fa", [])
+    edition("intermediate.fr", [])
+    published(repo, upstreams, series)
+    run = lint(repo, upstreams, uv_bin, tmp_path, "fails")
+    assert run.returncode == 0, run.log
+    assert not [line for line in outside_markers(run.log) if line.startswith(("::error", "::warning"))]
+    assert "(it maps none) | passes |" in run.summary and "####" not in run.summary
+    assert git(series, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("unreadable", ["edition", "target"])
+@pytest.mark.parametrize("mode, rc, level", [("fails", 1, "error"), ("reports", 0, "warning")])
+def test_what_it_cannot_read_fails_closed_for_a_targets_site(make_repo, edition, upstreams, uv_bin, tmp_path,
+                                                             unreadable, mode, rc, level):
+    """An edition (fr's repository is not there) or the target itself it
+    cannot read: the delivery would stop, so a TARGETS site fails; another
+    reports."""
+    repo, series, _ = delivery_repo(make_repo, "See {doc}`intro:lec`.\n")
+    edition("intermediate.fa", ["intro"])
+    if unreadable == "edition":
+        target = published(repo, upstreams, series)
+    else:
+        edition("intermediate.fr", ["intro"])
+        target = "test/nowhere"
+    run = lint(repo, upstreams, uv_bin, tmp_path, mode, target=target)
+    assert run.returncode == rc, run.log
+    annotations = [line for line in outside_markers(run.log) if line.startswith(("::error", "::warning"))]
+    assert len(annotations) == 1, run.log
+    assert annotations[0].startswith(f"::{level}::intermediate, a delivery to {target}: the lint could not run: ")
+    if unreadable == "edition":
+        assert "the edition test/intermediate.fr (its sync is sync-translations-fr.yml): cannot read" in annotations[0]
+    assert f"| {mode} | - | " + ("**error: fails**" if mode == "fails" else "error: reported") in run.summary
+    assert "the lint could not run\n\n<pre>\n" in run.summary
+
+
+def test_the_pull_request_s_text_starts_no_workflow_command_and_reaches_the_summary_escaped(
+        make_repo, edition, upstreams, uv_bin, tmp_path):
+    """A {doc} target may run over lines: the tool prints it as it is, so
+    its output sits between stop-commands markers; the annotation escapes
+    the line break, and the summary the HTML."""
+    repo, series, _ = delivery_repo(make_repo, "See {doc}`intro:a<b>&\n::error::planted`.\n")
+    edition("intermediate.fa", [])
+    edition("intermediate.fr", ["intro"])
+    published(repo, upstreams, series)
+
+    run = lint(repo, upstreams, uv_bin, tmp_path, "fails")
+
+    assert run.returncode == 1, run.log
+    assert "\n::error::planted" in run.log, "the planted line is in the tool's output"
+    commands = outside_markers(run.log)
+    assert not [line for line in commands if "planted" in line and not line.startswith("::error::intermediate")]
+    annotation = [line for line in commands if line.startswith("::error::")]
+    assert len(annotation) == 1 and "{doc}`intro:a<b>&%0A::error::planted` names `intro`" in annotation[0]
+    assert "intro:a&lt;b&gt;&amp;\n::error::planted" in run.summary and "<b>" not in run.summary
