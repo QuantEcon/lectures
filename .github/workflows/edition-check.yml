@@ -286,9 +286,12 @@ jobs:
           escape='gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A")'
           # What makes a refusal the same at the base: its rule, its page and its detail; for a prefix, the
           # link, the prefix and which configuration does not map it, not the list of what that one maps, so
-          # a pull request that maps one prefix leaves the other refusals as they were. (jq's own variables.)
+          # a pull request that maps one prefix leaves the other refusals as they were. For an edition's
+          # (live) refusal, the editions that refuse it count too: one the base's refusal does not name is
+          # new. The `m` flag lets a link that runs over a line break match like any other. (jq's own
+          # variables.)
           # shellcheck disable=SC2016
-          same='def same: if .rule == "prefix" then [.rule, .path, (.detail | (capture("^(?<t>.*) names `(?<p>[^`]*)`, which the (?<w>delivered|live) ") // {t: .}) | [.t, .p, .w])] else [.rule, .path, .detail] end; def old($known): same as $s | any($known[]; same == $s);'
+          same='def same: if .rule == "prefix" then (.detail | (capture("^(?<t>.*) names `(?<p>[^`]*)`, which the (?<w>delivered|live) (?<r>.*)$"; "m") // {t: ., p: null, w: null, r: ""})) as $c | {id: [.rule, .path, $c.t, $c.p, $c.w], eds: (if $c.w == "live" then [$c.r | scan("([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+) \\(") | .[0]] | unique else [] end)} else {id: [.rule, .path, .detail], eds: []} end; def old($known): same as $s | any($known[]; same as $b | $b.id == $s.id and (($s.eds - $b.eds) | length) == 0);'
           # The base's own tree, from a worktree at the base (the checkout holds it): the lint at the base
           # runs the base's tools on the base's pool, so a change to the lint's code is never read as the
           # base's.

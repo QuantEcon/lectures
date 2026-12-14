@@ -866,3 +866,53 @@ def test_an_edition_s_name_reaches_the_summary_escaped(upstreams, uv_bin, tmp_pa
     assert run.returncode == 0, run.log
     assert "| a/&lt;b&gt;&amp; at 0123456 (&lt;i&gt;, x) | passes |" in row(run, "dp")
     assert "<b>" not in run.summary and "<i>" not in run.summary
+
+
+# --------------------------------------------------------------------------- #
+# What makes a refusal the same at the base (Copilot's review of a3e996c)     #
+# --------------------------------------------------------------------------- #
+def old_at_base(known, lint):
+    """Run the workflow's own jq comparison (`same`, from the lint step) on a
+    base's refusals ``known`` and a pull request's ``lint``: whether each
+    of the pull request's refusals is old."""
+    script = step("Lint each delivery")["run"]
+    match = re.search(r"^\s*same='(def same: .*)'$", script, re.M)
+    assert match, "the lint step defines no `same`"
+    jq = shutil.which("jq")
+    assert jq, "jq is needed (GitHub's runners carry it)"
+    out = subprocess.run([jq, "-c", "--argjson", "known", json.dumps(known), match.group(1) + " [.lint[] | old($known)]"],
+                         input=json.dumps({"lint": lint}), capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+def live_gap(path, target, editions):
+    """A refusal as tools/relay words an edition's gap, for ``editions``, a list of (repo, its prefixes)."""
+    listed = ", ".join(f"{repo} ({', '.join(maps) or 'it maps none'})" for repo, maps in editions)
+    return {"rule": "prefix", "path": path,
+            "detail": f"{{doc}}`{target}` names `{target.partition(':')[0]}`, which the live _config.yml of the "
+                      f"edition{'s' if len(editions) > 1 else ''} {listed} does not map: the edition's build of "
+                      "the translated page would not resolve it"}
+
+
+def test_an_edition_newly_refusing_a_link_makes_the_refusal_new():
+    """fa refused the link at the base; the pull request makes fr refuse it too: the grouped refusal is new,
+    though its link, its prefix and its page are the base's."""
+    base = [live_gap("lectures/a.md", "intro:lec", [("test/x.fa", [])])]
+    pr = [live_gap("lectures/a.md", "intro:lec", [("test/x.fa", []), ("test/x.fr", ["jax"])]),
+          live_gap("lectures/a.md", "intro:lec", [("test/x.fa", ["jax"])])]
+    assert old_at_base(base, pr) == [False, True]
+
+
+def test_an_edition_that_stops_refusing_leaves_the_refusal_old():
+    base = [live_gap("lectures/a.md", "intro:lec", [("test/x.fa", []), ("test/x.fr", [])])]
+    pr = [live_gap("lectures/a.md", "intro:lec", [("test/x.fa", [])])]
+    assert old_at_base(base, pr) == [True]
+
+
+def test_a_link_over_a_line_break_is_matched_like_any_other():
+    """A {doc} target that runs over a line break, refused at the base; the pull request maps another
+    prefix, so the list in the detail changes: the refusal is still the base's."""
+    detail = "{{doc}}`jax:long\ntarget` names `jax`, which the delivered _config.yml does not map ({})"
+    base = [{"rule": "prefix", "path": "lectures/b.md", "detail": detail.format("intro")}]
+    pr = [{"rule": "prefix", "path": "lectures/b.md", "detail": detail.format("intro, quantecon")}]
+    assert old_at_base(base, pr) == [True]
