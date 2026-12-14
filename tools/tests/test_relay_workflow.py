@@ -168,8 +168,9 @@ def test_no_permissions_at_the_top_and_each_jobs_least():
     assert workflow()["permissions"] == {}
     assert {name: job.get("permissions") for name, job in jobs().items()} == {
         "plan": {"contents": "read"},
-        # issues: write for the notices alone, which only the deliver job posts.
-        "deliver": {"contents": "read", "issues": "write"},
+        # issues and pull-requests: write for the notices alone, which only the deliver job posts (a comment on a
+        # pull request needs pull-requests: write).
+        "deliver": {"contents": "read", "issues": "write", "pull-requests": "write"},
     }
     assert jobs()["deliver"]["environment"] == "lectures-app"
 
@@ -1050,13 +1051,13 @@ def notice_step(tmp_path, refusal=None, **env):
     if refusal:
         (tmp_path / "refusal.json").write_text(json.dumps(refusal), encoding="utf-8")
     base = {"SITE": "dp", "REPOSITORY": "QuantEcon/test-lecture-dp", "COMMIT": SHA, "STATUS": "success",
-            "NOTICE_ISSUE_ONLY": workflow()["env"]["NOTICE_ISSUE_ONLY"]}
+            "NOTICE_POOL_PRS": workflow()["env"]["NOTICE_POOL_PRS"]}
     res, _ = run_step(step("deliver", "Post the notice"), {**base, **env}, tmp_path, [bin_dir])
     assert res.returncode == 0, res.stdout + res.stderr
     return res, log.read_text(encoding="utf-8").strip()
 
 
-NOTICE = f"run --script tools/relay-check notice dp QuantEcon/test-lecture-dp --commit {SHA} --issue-only"
+NOTICE = f"run --script tools/relay-check notice dp QuantEcon/test-lecture-dp --commit {SHA}"
 
 
 @pytest.mark.parametrize("refusal, env, call", [
@@ -1081,10 +1082,18 @@ def test_the_notice_follows_what_the_slot_did(tmp_path, refusal, env, call):
     assert made == call
 
 
-def test_a_live_targets_notices_also_go_to_the_pool_pull_request(tmp_path):
-    _, made = notice_step(tmp_path, {"kind": "hold", "why": "x"}, REPOSITORY="QuantEcon/lecture-python-programming")
-    assert made.startswith("run --script tools/relay-check notice dp QuantEcon/lecture-python-programming --commit")
-    assert "--issue-only" not in made
+@pytest.mark.parametrize("live, pool_pr", [("", False), ("a/b", False), ("a/b QuantEcon/lecture-python-programming", True)])
+def test_only_a_target_named_live_notifies_the_pool_pull_request(tmp_path, live, pool_pr):
+    """Opt-in: a target NOTICE_POOL_PRS does not name (the test double, or a
+    target renamed) notifies its issue alone."""
+    target = "QuantEcon/lecture-python-programming"
+    _, made = notice_step(tmp_path, {"kind": "hold", "why": "x"}, REPOSITORY=target, NOTICE_POOL_PRS=live)
+    assert made == (f"run --script tools/relay-check notice dp {target} --commit {SHA}" + (" --pool-pr" if pool_pr else "")
+                    + " --kind hold --why x")
+
+
+def test_no_target_is_live_yet():
+    assert workflow()["env"]["NOTICE_POOL_PRS"] == ""
 
 
 def test_a_notice_that_cannot_be_posted_is_a_warning(tmp_path):
@@ -1093,7 +1102,7 @@ def test_a_notice_that_cannot_be_posted_is_a_warning(tmp_path):
     (bin_dir / "uv").write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
     (bin_dir / "uv").chmod(0o755)
     env = {"SITE": "dp", "REPOSITORY": "QuantEcon/test-lecture-dp", "COMMIT": SHA, "STATUS": "success",
-           "MERGED": "a" * 40, "NOTICE_ISSUE_ONLY": ""}
+           "MERGED": "a" * 40, "NOTICE_POOL_PRS": ""}
     res, _ = run_step(step("deliver", "Post the notice"), env, tmp_path, [bin_dir])
     assert res.returncode == 0 and "::warning::the notice could not be posted" in res.stdout
 

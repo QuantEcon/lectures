@@ -56,16 +56,25 @@ if args[0] == "api":
                   "comments": [], "pr": True}
             data["issues"].append(it)
         if "--method" in args:
-            it["comments"].append(json.loads(sys.stdin.read())["body"])
+            it["comments"].append({"body": json.loads(sys.stdin.read())["body"], "user": "github-actions[bot]"})
             done("{}")
-        marker = arg("--jq").split('contains("', 1)[1].split('")', 1)[0]
-        done("\n".join(str(n) for n, c in enumerate(it["comments"], 1) if marker in c))
+        jq = arg("--jq")
+        marker = jq.split('contains("', 1)[1].split('")', 1)[0]
+        login = jq.split('.user.login == "', 1)[1].split('"', 1)[0] if '.user.login == "' in jq else None
+        done("\n".join(str(n) for n, c in enumerate(it["comments"], 1)
+                       if marker in c["body"] and login in (None, c["user"])))
     answers = json.loads(os.environ.get("FAKE_GH_API", "{}"))
     if path not in answers:
         json.dump(data, open(store, "w"), indent=1)
         sys.stderr.write(f"gh: Not Found (HTTP 404) {path}\n")
         sys.exit(1)
-    done(json.dumps(answers[path]))
+    answer = answers[path]
+    if isinstance(answer, dict) and "__seq__" in answer:
+        # A record GitHub makes a little later: each read takes the next answer, the last one repeating.
+        n = data.setdefault("seq", {}).get(path, 0)
+        data["seq"][path] = n + 1
+        answer = answer["__seq__"][min(n, len(answer["__seq__"]) - 1)]
+    done(json.dumps(answer))
 if args[:2] == ["label", "create"]:
     done()
 if args[:2] == ["issue", "list"]:
@@ -84,7 +93,7 @@ if args[:2] == ["issue", "edit"]:
 if args[:2] == ["issue", "close"]:
     it = next(i for i in data["issues"] if i["number"] == int(args[2]))
     it["state"] = "closed"
-    it["comments"].append(arg("--comment"))
+    it["comments"].append({"body": arg("--comment"), "user": "github-actions[bot]"})
     done()
 sys.exit(3)
 '''
@@ -158,7 +167,7 @@ class Relay:
     # -- running --------------------------------------------------------- #
     def run(self, *args, env=None):
         full = {**os.environ, "PATH": self.path, "FAKE_GH_STORE": str(self.store), "FAKE_GH_API": json.dumps(self.api),
-                "GITHUB_REPOSITORY": "QuantEcon/lectures", **(env or {})}
+                "GITHUB_REPOSITORY": "QuantEcon/lectures", "RELAY_CHECK_LAG_SECONDS": "0", **(env or {})}
         for k in ("GITHUB_RUN_ID", "GITHUB_SERVER_URL", "GITHUB_STEP_SUMMARY"):
             full.pop(k, None)
         return subprocess.run([sys.executable, str(self.root / "tools" / "relay-check"), *args], capture_output=True,
@@ -226,6 +235,101 @@ def test_a_delivery_github_does_not_record_as_the_apps_merge_is_passed_over(rela
 
     assert q["last_delivery"]["sha"] == first and q["last_delivery"]["pool"] == relay.switch
     assert q["passed_over"][0]["sha"] == second and "came by no merged pull request" in q["passed_over"][0]["why"]
+    # Read again while git says it is a delivery and GitHub does not, then passed over.
+    reads = [c for c in json.loads(relay.store.read_text())["log"]
+             if c[-1] == f"repos/{TARGET}/commits/{second}/pulls"]
+    assert len(reads) == 5
+
+
+def test_a_delivery_github_records_a_moment_late_is_still_the_last(relay):
+    """The delivery merged moments ago, before GitHub records it against its
+    pull request: the next slot reads it again rather than count from the
+    delivery before it and refuse the relay's own commit as an edit."""
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+    delivered = relay.deliver(a)
+    path = f"repos/{TARGET}/commits/{delivered}/pulls"
+    relay.api[path] = {"__seq__": [[], [], relay.api[path]]}
+
+    out = relay.ready(b)
+
+    assert (out["decision"], out["kind"]) == ("deliver", "head"), out
+    assert out["last_delivery"]["sha"] == delivered and out["edited"] is None
+    assert sum(c[-1] == path for c in json.loads(relay.store.read_text())["log"]) == 3
+
+
+def test_only_the_newest_trailer_commit_is_read_again(relay):
+    """An older commit GitHub does not record as the App's merge is long
+    settled: one read each."""
+    first = relay.deliver(relay.switch)
+    second = relay.deliver(relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More.")))
+    third = relay.deliver(relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More.")))
+    for sha in (second, third):
+        relay.api[f"repos/{TARGET}/commits/{sha}/pulls"] = []
+
+    q = relay.queue()
+
+    assert q["last_delivery"]["sha"] == first
+    log = json.loads(relay.store.read_text())["log"]
+    assert sum(c[-1] == f"repos/{TARGET}/commits/{third}/pulls" for c in log) == 5
+    assert sum(c[-1] == f"repos/{TARGET}/commits/{second}/pulls" for c in log) == 1
+
+
+def test_a_pool_merge_commit_is_one_delivery_not_one_per_commit_it_brings(relay):
+    """The pool's first-parent line: a pull request merged with a merge
+    commit is delivered once, as that commit, not once for each of its own."""
+    relay.deliver(relay.switch)
+    git(relay.root, "switch", "-q", "-c", "feature")
+    side = relay.merge("on a branch", relay.edit_lecture("kalman", "More."))
+    git(relay.root, "switch", "-q", "main")
+    git(relay.root, *GIT_ID, "merge", "-q", "--no-ff", "feature", "-m", "Merge pull request #95 from someone/feature")
+    merge = git(relay.root, "rev-parse", "HEAD").strip()
+
+    q = relay.queue()
+
+    assert side not in q["candidates"] and shas(q["queue"]) == [merge] and q["queue"][0]["pr"] == 95
+    assert relay.ready(merge)["decision"] == "deliver"
+
+
+def test_a_series_merge_commit_is_not_read_through_for_the_last_delivery(relay):
+    """The target's first-parent line: a delivery on a branch merged into the
+    series' main by a person is not its last delivery."""
+    git(relay.target, "switch", "-q", "-c", "side")
+    side = relay.deliver(relay.switch)
+    git(relay.target, "switch", "-q", "main")
+    git(relay.target, *GIT_ID, "merge", "-q", "--no-ff", "side", "-m", "a person merges a branch")
+
+    q = relay.queue()
+
+    assert q["last_delivery"] is None and q["state"] == "none"
+    assert side not in [p["sha"] for p in q["passed_over"]]
+    assert relay.ready(relay.switch)["kind"] == "none"
+
+
+def test_after_main_is_rewritten_a_dispatch_with_fold_earlier_delivers_from_a_commit_on_main(relay):
+    """The last delivery's pool commit is no longer on main: no run can count
+    from it, each says how to go on, and a by-hand dispatch with
+    fold-earlier delivers from a commit on main, after which the queue is
+    counted from it."""
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    relay.deliver(a)
+    git(relay.root, "reset", "-q", "--hard", relay.switch)
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "Other."))
+    git(relay.root, "reflog", "expire", "--expire=now", "--all")
+    git(relay.root, "gc", "-q", "--prune=now")
+
+    for args in ((), ("--by-hand",)):
+        res = relay.run("ready", "dp", TARGET, "--target-dir", str(relay.target), "--commit", b, *args)
+        assert res.returncode == 2 and "main was rewritten" in res.stderr and "fold-earlier" in res.stderr
+    res = relay.run("queue", "dp", TARGET, "--target-dir", str(relay.target))
+    assert res.returncode == 2 and "main was rewritten" in res.stderr
+
+    out = relay.ready(b, "--by-hand", "--fold")
+    assert (out["decision"], out["kind"]) == ("deliver", "rewritten"), out
+    relay.deliver(b)
+    assert relay.queue()["state"] == "delivered"
 
 
 # --------------------------------------------------------------------------- #
@@ -424,13 +528,13 @@ def notice(relay, commit, kind, *args):
 
 
 def comments(relay):
-    return {i["number"]: i["comments"] for i in relay.issues()}
+    return {i["number"]: [c["body"] for c in i["comments"]] for i in relay.issues()}
 
 
 def test_a_delivery_that_changes_text_is_noticed_on_the_pool_pull_request_and_the_targets_issue(relay):
     a = relay.merge("Fixes #12: kalman (#91)", relay.edit_lecture("kalman", "More."))
     notice(relay, a, "delivered", "--plan", plan_file(relay), "--merged", "c" * 40,
-           "--pull-request", f"https://github.com/{TARGET}/pull/5")
+           "--pull-request", f"https://github.com/{TARGET}/pull/5", "--pool-pr")
     issue = next(i for i in relay.issues() if "relay-notice" in i["labels"])
     assert issue["title"] == f"relay({TARGET}): notices"
     assert issue["body"].rstrip().endswith(f"<!-- relay-check: notice:{TARGET} -->")
@@ -448,16 +552,35 @@ def test_a_figure_only_delivery_posts_no_notice(relay):
     assert "changes no lecture text" in res.stdout and relay.issues() == []
 
 
-def test_the_test_double_notices_go_to_its_issue_alone_and_are_posted_once(relay):
+def test_a_target_not_named_live_notifies_its_issue_alone_once_and_links_no_pool_pull_request(relay):
+    """The default: no comment on the pool pull request, which the notice
+    names as code, so GitHub records no mention there."""
     a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
     for _ in range(2):
-        notice(relay, a, "hold", "--why", "it writes 12 pages, more than 10", "--issue-only")
+        notice(relay, a, "hold", "--why", "it writes 12 pages, more than 10")
     posted = comments(relay)
     assert 91 not in posted
     (only,) = posted.values()
     assert len(only) == 1
     assert only[0].startswith(f"**Not delivered to {TARGET}** (hold)") and "`release-hold`" in only[0]
     assert f"<!-- relay-notice: {TARGET} {a} hold -->" in only[0]
+    assert f"(`QuantEcon/lectures#91`)" in only[0] and only[0].count("QuantEcon/lectures#91") == 1
+
+
+def test_a_marker_in_someone_elses_comment_holds_no_notice_back(relay):
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    marker = f"<!-- relay-notice: {TARGET} {a} hold -->"
+    data = json.loads(relay.store.read_text()) if relay.store.exists() else {"issues": [], "log": []}
+    data["issues"].append({"number": 91, "title": "a pool pull request", "body": "", "state": "open", "labels": [],
+                           "comments": [{"body": marker, "user": "someone"}]})
+    relay.store.write_text(json.dumps(data), encoding="utf-8")
+
+    notice(relay, a, "hold", "--why", "x", "--pool-pr")
+
+    assert [c["user"] for c in next(i for i in relay.issues() if i["number"] == 91)["comments"]] == [
+        "someone", "github-actions[bot]"]
+    jq = next(c for c in json.loads(relay.store.read_text())["log"] if "--jq" in c)
+    assert '.user.login == "github-actions[bot]"' in jq[jq.index("--jq") + 1]
 
 
 @pytest.mark.parametrize("kind, how", [("edited", "`overwrite-edits`"), ("lint", "`fold-earlier`"),

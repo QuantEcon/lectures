@@ -26,7 +26,10 @@ name: relay
 #            pair it names. The first delivery to a target is made this way
 #            (E1), and so is each override: `release-hold` (the volume hold),
 #            `fold-earlier` (the undelivered commits before `commit` folded
-#            into its delivery, past one the lint refused) and
+#            into its delivery, past one the lint refused; and, when main
+#            was rewritten since the last delivery, so that its pool commit
+#            is no longer on main and no run can count from it, a delivery
+#            from the pool at `commit`, from which the next are counted) and
 #            `overwrite-edits` (delivered over edits made in the series since
 #            the last delivery).
 #
@@ -90,9 +93,12 @@ name: relay
 #            sync acts on; a figure-only delivery posts none), and each
 #            refusal, with why and how to deliver it, go to the target's
 #            notice issue in this repository (opened by its first notice)
-#            and, for a target not in NOTICE_ISSUE_ONLY, to the merged pool
-#            pull request. A notice posted already for the same target,
-#            commit and kind is not posted again.
+#            and, for a target NOTICE_POOL_PRS names (a live series; none
+#            yet), to the merged pool pull request: opt-in, so a target not
+#            named, the test double among them, never comments on a pool pull
+#            request, and names it as code, which GitHub does not link. A
+#            notice posted already for the same target, commit and kind (a
+#            comment by the workflow holding its marker) is not posted again.
 #
 # A REFUSAL IS A RESULT, NOT A FAILURE, ON A PUSH: the check before each
 # delivery, the lint, the volume hold and a moved main each refuse by design.
@@ -124,8 +130,9 @@ name: relay
 # PERMISSIONS: none at the top. The plan job reads this repository, and
 # GITHUB_TOKEN reads the target's public pull requests and commits through
 # the API (the proof of the last delivery). The deliver job reads this
-# repository and writes its issues (issues: write, for the notices: the
-# target's notice issue, and a comment on the merged pool pull request);
+# repository and writes its issues and pull requests' comments (issues and
+# pull-requests: write, for the notices alone: the target's notice issue,
+# and a comment on the merged pool pull request);
 # GITHUB_TOKEN reaches only the steps that read the API or post a notice,
 # never one that holds the App's token. Every input reaches a script through
 # `env:`, never written into its text.
@@ -162,7 +169,7 @@ on:
         type: boolean
         default: false
       fold-earlier:
-        description: 'Fold the undelivered commits before it into its delivery (past one the lint refused)'
+        description: 'Fold the undelivered commits before it into its delivery (past one the lint refused, or after main was rewritten)'
         required: false
         type: boolean
         default: false
@@ -189,8 +196,9 @@ env:
   TARGETS: dp=QuantEcon/test-lecture-dp
   # The volume hold: a delivery that deletes a page, or writes more than this many, waits for a person.
   HOLD_OVER: '10'
-  # Targets whose notices go to their notice issue alone, never to the pool pull request: the test double.
-  NOTICE_ISSUE_ONLY: QuantEcon/test-lecture-dp
+  # Live targets, whose notices go to the merged pool pull request as well as their notice issue. Opt-in: every
+  # other target, the test double among them, notifies its issue alone.
+  NOTICE_POOL_PRS: ''
 
 jobs:
   plan:
@@ -312,8 +320,10 @@ jobs:
     environment: lectures-app
     permissions:
       contents: read
-      # The notices: the target's notice issue here, and a comment on the merged pool pull request.
+      # The notices: the target's notice issue here, and a comment on the merged pool pull request (a comment on
+      # a pull request needs pull-requests: write as well as issues: write).
       issues: write
+      pull-requests: write
     strategy:
       # One delivery at a time, in the plan's order; a slot that fails does not cancel the next, which waits
       # (green) if it comes after it in the same target's queue.
@@ -773,11 +783,12 @@ jobs:
           CHECK: ${{ steps.check.outcome }}
           STATUS: ${{ job.status }}
         run: |
-          only=()
-          for t in $NOTICE_ISSUE_ONLY; do
-            if [ "$t" = "$REPOSITORY" ]; then only=(--issue-only); fi
+          # A live target, named in NOTICE_POOL_PRS, notifies the pool pull request too; any other, its issue alone.
+          live=()
+          for t in $NOTICE_POOL_PRS; do
+            if [ "$t" = "$REPOSITORY" ]; then live=(--pool-pr); fi
           done
-          notice=(uv run --script tools/relay-check notice "$SITE" "$REPOSITORY" --commit "$COMMIT" "${only[@]}")
+          notice=(uv run --script tools/relay-check notice "$SITE" "$REPOSITORY" --commit "$COMMIT" "${live[@]}")
           if [ -f refusal.json ]; then
             kind=$(jq -r .kind refusal.json)
             case "$kind" in
