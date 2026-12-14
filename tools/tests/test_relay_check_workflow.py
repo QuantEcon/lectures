@@ -25,6 +25,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 SYNC_STEP = "Reconstruct the mirror of each series the relay is checked for"
 DIFF_STEP = "Compare the relay of the pool with each series"
 WATCH_STEP = "Watch each series inside its watch after its cutover"
+PENDING_STEP = "List the pool commits each target is owed, late after the grace period"
 
 
 def read(name):
@@ -58,7 +59,7 @@ def test_never_after_a_drift_check_that_ran_for_a_pull_request():
 
 def test_no_permissions_at_the_top_and_each_job_reads_and_keeps_its_issues():
     assert workflow()["permissions"] == {}
-    assert sorted(workflow()["jobs"]) == ["diff", "watch"]
+    assert sorted(workflow()["jobs"]) == ["diff", "pending", "watch"]
     for name, job in workflow()["jobs"].items():
         assert job["permissions"] == {"contents": "read", "issues": "write"}, name
 
@@ -74,10 +75,11 @@ def test_it_holds_no_secret_pushes_nothing_and_dispatches_nothing():
         assert "environment" not in job, name
         for s in job["steps"]:
             if str(s.get("uses", "")).startswith("actions/checkout@"):
-                assert s["with"] == {"persist-credentials": False}
+                # The morning check reads the pool's history since each target's last delivery.
+                assert s["with"] == {"persist-credentials": False, **({"fetch-depth": 0} if name == "pending" else {})}
     holders = [(job, s["name"]) for job, j in workflow()["jobs"].items() for s in j["steps"]
                if "GH_TOKEN" in (s.get("env") or {})]
-    assert holders == [("diff", DIFF_STEP), ("watch", WATCH_STEP)]
+    assert holders == [("diff", DIFF_STEP), ("watch", WATCH_STEP), ("pending", PENDING_STEP)]
     for job, name in holders:
         assert step(job, name)["env"] == {"GH_TOKEN": "${{ github.token }}"}
 
@@ -109,7 +111,7 @@ def test_the_comparison_runs_when_a_mirror_could_not_be_rebuilt():
 
 
 def test_the_watch_is_kept_on_only_by_an_edit_here():
-    assert workflow()["env"] == {"WATCH_THROUGH": ""}
+    assert workflow()["env"] == {"WATCH_THROUGH": "", "PENDING_GRACE_HOURS": "6"}
     assert '--through="$WATCH_THROUGH"' in step("watch", WATCH_STEP)["run"]
 
 
@@ -185,3 +187,21 @@ def test_issues_are_kept_only_on_a_run_from_main(fake_uv, tmp_path, ref, how, jo
     res = run_step(step(job, name)["run"], bin_dir, tmp_path, GITHUB_REF=ref)
     assert res.returncode == 0, res.stderr
     assert log.read_text().splitlines() == [command.format(summary=tmp_path / "summary.md") + f" {how}"]
+
+
+# --------------------------------------------------------------------------- #
+# The morning check (QuantEcon/project-monorepo#81)                           #
+# --------------------------------------------------------------------------- #
+def test_the_morning_check_reads_relays_targets_and_keeps_its_issues_only_from_main(fake_uv, tmp_path):
+    run = step("pending", PENDING_STEP)["run"]
+    assert '--grace "$PENDING_GRACE_HOURS"' in run and "--summary" in run
+    assert "TARGETS" not in yaml.safe_dump(workflow())  # read from relay.yml by the tool, so a new target needs no edit here
+    assert step("pending", "Keep the report")["if"] == "success() || failure()"
+    bin_dir, log = fake_uv
+    for ref, how in (("refs/heads/main", "--issues"), ("refs/heads/relay-auto", "--print-issues")):
+        log.write_text("", encoding="utf-8")
+        res = subprocess.run(["bash", "-eo", "pipefail", "-c", run], capture_output=True, text=True,
+                             env={"PATH": f"{bin_dir}:/usr/bin:/bin", "GITHUB_REF": ref, "PENDING_GRACE_HOURS": "6",
+                                  "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md")})
+        assert res.returncode == 0, res.stderr
+        assert log.read_text(encoding="utf-8").split()[-1] == how

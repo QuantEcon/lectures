@@ -1,5 +1,5 @@
 """.github/workflows/relay.yml (QuantEcon/project-monorepo#81): the relay's
-delivery, run by hand, to the test double alone.
+delivery, on each push to main and by hand, to the test double alone.
 
 The workflow is read as YAML and checked: its trigger, its allow-list of
 targets, its permissions job by job, where the App's secrets and token are,
@@ -91,16 +91,20 @@ def evaluate(expression, context, cancelled=False, failed=False):
 # --------------------------------------------------------------------------- #
 # Trigger and targets (A10)                                                   #
 # --------------------------------------------------------------------------- #
-def test_it_runs_only_when_a_person_dispatches_it():
-    """The trigger on a merged pool pull request waits for the test double's
-    run (the design's E1 to E11), so dispatch is the only one."""
+def test_it_runs_on_each_push_to_main_and_by_dispatch_never_for_a_pull_request():
+    """A push to main runs main's code alone and is admitted to the
+    lectures-app environment; a pull_request run's ref is refs/pull/N/merge,
+    which the environment refuses, and pull_request_target would run with
+    secrets on a pull request's event."""
     on = workflow()[True]
-    assert list(on) == ["workflow_dispatch"]
+    assert sorted(on) == ["push", "workflow_dispatch"]
+    assert on["push"] == {"branches": ["main"]}
     inputs = on["workflow_dispatch"]["inputs"]
-    assert sorted(inputs) == ["commit", "site", "target"]
-    assert all(i["required"] is True for i in inputs.values())
+    assert sorted(inputs) == ["commit", "fold-earlier", "overwrite-edits", "release-hold", "site", "target"]
+    assert all(inputs[k]["required"] is True for k in ("commit", "site", "target"))
     assert inputs["site"]["type"] == "choice" and inputs["target"]["type"] == inputs["commit"]["type"] == "string"
-    assert "#   pull_request:\n#     types: [closed]" in (WORKFLOWS / "relay.yml").read_text(encoding="utf-8")
+    for k in ("fold-earlier", "overwrite-edits", "release-hold"):
+        assert inputs[k] == {**inputs[k], "required": False, "type": "boolean", "default": False}, k
 
 
 def targets():
@@ -113,16 +117,25 @@ def test_the_only_target_is_the_test_double():
 
 
 def check(env, tmp_path):
-    script = step("target", "Refuse a run off main")["run"]
+    script = step("plan", "Refuse a run off main")["run"]
     base = {"GITHUB_REF": "refs/heads/main", "TARGETS": workflow()["env"]["TARGETS"], "SITE": "dp",
-            "TARGET": "QuantEcon/test-lecture-dp", "COMMIT": SHA}
+            "TARGET": "QuantEcon/test-lecture-dp", "COMMIT": SHA, "EVENT": "workflow_dispatch"}
     return run_script(script, {**base, **env}, tmp_path)
 
 
 def test_the_listed_pair_passes_and_names_the_target(tmp_path):
     res, outputs = check({}, tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert outputs == {"repository": "QuantEcon/test-lecture-dp", "owner": "QuantEcon", "name": "test-lecture-dp"}
+    assert outputs == {"pairs": "dp=QuantEcon/test-lecture-dp"}
+
+
+def test_a_push_reaches_every_target_and_no_input_is_read(tmp_path):
+    res, outputs = check({"EVENT": "push", "SITE": "", "TARGET": "", "COMMIT": "", "TARGETS": "dp=a/b x=c/d"},
+                         tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert outputs == {"pairs": "dp=a/b x=c/d"}
+    res, outputs = check({"EVENT": "push", "GITHUB_REF": "refs/heads/other"}, tmp_path)
+    assert res.returncode == 1 and "relay runs from main alone" in res.stdout and outputs == {}
 
 
 @pytest.mark.parametrize("env, error", [
@@ -143,9 +156,9 @@ def test_a_target_the_list_does_not_pair_with_the_site_is_refused_before_any_tok
 
 
 def test_no_token_and_no_secret_before_the_target_is_checked():
-    target = yaml.safe_dump(jobs()["target"])
-    assert "secrets." not in target and "create-github-app-token" not in target and "environment" not in jobs()["target"]
-    assert jobs()["deliver"]["needs"] == "target"
+    plan = yaml.safe_dump(jobs()["plan"])
+    assert "secrets." not in plan and "create-github-app-token" not in plan and "environment" not in jobs()["plan"]
+    assert jobs()["deliver"]["needs"] == "plan"
 
 
 # --------------------------------------------------------------------------- #
@@ -154,8 +167,9 @@ def test_no_token_and_no_secret_before_the_target_is_checked():
 def test_no_permissions_at_the_top_and_each_jobs_least():
     assert workflow()["permissions"] == {}
     assert {name: job.get("permissions") for name, job in jobs().items()} == {
-        "target": {},
-        "deliver": {"contents": "read"},
+        "plan": {"contents": "read"},
+        # issues: write for the notices alone, which only the deliver job posts.
+        "deliver": {"contents": "read", "issues": "write"},
     }
     assert jobs()["deliver"]["environment"] == "lectures-app"
 
@@ -166,8 +180,8 @@ def test_the_token_is_for_the_target_alone_with_contents_and_pull_requests_write
     assert mint["with"] == {
         "app-id": "${{ secrets.LECTURES_APP_ID }}",
         "private-key": "${{ secrets.LECTURES_APP_PRIVATE_KEY }}",
-        "owner": "${{ needs.target.outputs.owner }}",
-        "repositories": "${{ needs.target.outputs.name }}",
+        "owner": "${{ matrix.owner }}",
+        "repositories": "${{ matrix.name }}",
         "permission-contents": "write",
         "permission-pull-requests": "write",
     }
@@ -215,25 +229,42 @@ def test_every_input_reaches_a_step_through_its_env():
             assert "inputs." not in yaml.safe_dump(rest), (name, s.get("name"))
     uses = [v for job in jobs().values() for s in job.get("steps") or [] for v in (s.get("env") or {}).values()
             if "inputs." in str(v)]
-    assert sorted(set(uses)) == ["${{ inputs.commit }}", "${{ inputs.site }}", "${{ inputs.target }}"]
+    assert sorted(set(uses)) == ["${{ inputs.commit }}", "${{ inputs.fold-earlier }}", "${{ inputs.overwrite-edits }}",
+                                 "${{ inputs.release-hold }}", "${{ inputs.site }}", "${{ inputs.target }}"]
+    # Read in the plan alone; each slot reads its matrix.
+    assert "inputs." not in yaml.safe_dump(jobs()["deliver"])
 
 
 # --------------------------------------------------------------------------- #
 # Concurrency: deliveries to one target queue in order                        #
 # --------------------------------------------------------------------------- #
-def test_one_group_per_target_never_cancelled_every_waiting_run_kept():
-    assert workflow()["concurrency"] == {"group": "relay-${{ inputs.target }}", "cancel-in-progress": False,
-                                         "queue": "max"}
+def test_one_group_for_every_run_never_cancelled_every_waiting_run_kept_and_one_slot_at_a_time():
+    """A push run and a dispatch to the same target never deliver at once."""
+    assert workflow()["concurrency"] == {"group": "relay", "cancel-in-progress": False, "queue": "max"}
     assert all("concurrency" not in job for job in jobs().values())
+    assert jobs()["deliver"]["strategy"] == {"matrix": "${{ fromJSON(needs.plan.outputs.matrix) }}",
+                                             "max-parallel": 1, "fail-fast": False}
+    assert jobs()["deliver"]["if"] == ("${{ !cancelled() && needs.plan.outputs.count != '' && "
+                                       "needs.plan.outputs.count != '0' }}")
 
 
 def test_the_token_reaches_only_the_steps_that_write_to_the_target():
     holders = {s["name"]: s["env"]["GH_TOKEN"] for job in jobs().values() for s in job.get("steps") or []
-               if "GH_TOKEN" in (s.get("env") or {})}
+               if "steps.app.outputs.token" in str((s.get("env") or {}).get("GH_TOKEN"))}
     assert sorted(holders) == sorted(step("deliver", name)["name"] for name in (
         "Commit as the monorepo commit's author", "Merge by rebase", "Close the pull request"))
     assert set(holders.values()) == {"${{ steps.app.outputs.token }}"}
-    assert "github.token" not in (WORKFLOWS / "relay.yml").read_text(encoding="utf-8")
+
+
+def test_github_token_reaches_only_the_steps_that_read_the_api_or_post_a_notice():
+    holders = {(name, s["name"]) for name, job in jobs().items() for s in job.get("steps") or []
+               if "${{ github.token }}" in yaml.safe_dump(s)}
+    assert holders == {("plan", step("plan", "Plan the deliveries")["name"]),
+                       ("deliver", step("deliver", "Check the target before the delivery")["name"]),
+                       ("deliver", step("deliver", "Post the notice")["name"])}
+    for _, name in holders:
+        assert "steps.app" not in yaml.safe_dump(next(s for j in jobs().values() for s in j["steps"]
+                                                      if s.get("name") == name))
 
 
 # --------------------------------------------------------------------------- #
@@ -348,9 +379,9 @@ def calls(log):
 # The merge: by rebase, only onto the commit the delivery was made on (A12),  #
 # and read back from GitHub                                                   #
 # --------------------------------------------------------------------------- #
-def merge(tmp_path, **scenario):
+def merge(tmp_path, by_hand="false", **scenario):
     bin_dir, log, env = fake_gh(tmp_path, **scenario)
-    env |= {"NUMBER": "7", "HEAD_SHA": "f" * 40, "BRANCH": "relay/dp-x", "MADE_ON": MADE_ON}
+    env |= {"NUMBER": "7", "HEAD_SHA": "f" * 40, "BRANCH": "relay/dp-x", "MADE_ON": MADE_ON, "BY_HAND": by_hand}
     res, outputs = run_step(step("deliver", "Merge by rebase"), env, tmp_path, [bin_dir])
     return res, outputs, calls(log)
 
@@ -362,11 +393,18 @@ def test_it_merges_by_rebase_while_main_is_still_the_commit_it_was_made_on(tmp_p
     assert outputs == {"merged": "a" * 40} and "sleep" not in made
 
 
-def test_it_does_not_merge_once_main_has_moved(tmp_path):
-    res, outputs, made = merge(tmp_path, main="b" * 40)
-    assert res.returncode == 1
-    assert f"main moved from {MADE_ON} to {'b' * 40} after the delivery was made, so it is not merged" in res.stdout
-    assert not any(c.startswith("pr merge") for c in made) and outputs == {}
+@pytest.mark.parametrize("by_hand, returncode", [("false", 0), ("true", 1)])
+def test_it_does_not_merge_once_main_has_moved(tmp_path, by_hand, returncode):
+    """A designed refusal (A12): a push's slot stays green and says why, a
+    dispatch's fails; neither merges, and the refusal is kept for the notice."""
+    res, outputs, made = merge(tmp_path, by_hand, main="b" * 40)
+    assert res.returncode == returncode, res.stdout + res.stderr
+    said = f"main moved from {MADE_ON} to {'b' * 40} after the delivery was made, so it is not merged"
+    assert said in res.stdout
+    assert ("::error::not delivered (moved)" if by_hand == "true" else "::warning::not delivered (moved)") in res.stdout
+    assert not any(c.startswith("pr merge") for c in made) and outputs == {"refused": "moved"}
+    refusal = json.loads((tmp_path / "refusal.json").read_text(encoding="utf-8"))
+    assert refusal["kind"] == "moved" and said in refusal["why"]
 
 
 def test_it_does_not_merge_what_is_not_mergeable_and_does_not_wait_for_it(tmp_path):
@@ -570,7 +608,8 @@ def fake_uv_script(tmp_path):
 
 
 def deliver_step(repo, at, made_on, bin_dir, tmp_path, **env):
-    env = {"SITE": "dp", "COMMIT": at, "MADE_ON": made_on, **env}
+    env = {"SITE": "dp", "COMMIT": at, "MADE_ON": made_on, "HOLD_OVER": workflow()["env"]["HOLD_OVER"],
+           "BY_HAND": "false", **env}
     return run_step(step("deliver", "Transform, lint and overlay"), env, tmp_path, [bin_dir], cwd=repo.root)
 
 
@@ -711,17 +750,46 @@ def test_what_is_staged_must_be_what_the_delivery_names(make_repo, tmp_path, fak
     assert "what is staged is not what the delivery names" in res.stdout and outputs == {}
 
 
-def test_the_delivery_step_fails_on_a_lint_refusal(make_repo, tmp_path, fake_uv_script):
+@pytest.mark.parametrize("by_hand, returncode, said", [("false", 0, "::warning::not delivered (lint)"),
+                                                       ("true", 1, "::error::not delivered (lint)")])
+def test_the_delivery_step_refuses_on_a_lint_refusal(make_repo, tmp_path, fake_uv_script, by_hand, returncode, said):
+    """E8, as the workflow meets it: nothing is written, no token is minted
+    (no `changed`), and the refusal is kept for the failure notice (E10); a
+    push's slot stays green, a dispatch's fails."""
     repo = dp_repo(make_repo)
     lecture = repo.pool("kalman.md")
     lecture.write_text(lecture.read_text(encoding="utf-8") + "\nSee {doc}`nowhere:kalman`.\n", encoding="utf-8")
     series, _ = series_checkout(repo, "dp")
     target, made_on = target_of(repo, series)
 
-    res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path)
+    res, outputs = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path, BY_HAND=by_hand)
 
-    assert res.returncode == 1 and "::error::the lint refused the delivery" in res.stdout
-    assert outputs == {} and git(target, "status", "--porcelain") == ""
+    assert res.returncode == returncode and said in res.stdout, res.stdout + res.stderr
+    assert "the lint refused the delivery, so nothing is delivered: [prefix] lectures/kalman.md" in res.stdout
+    assert outputs == {"refused": "lint"} and git(target, "status", "--porcelain") == ""
+    assert json.loads((repo.root / "refusal.json").read_text(encoding="utf-8"))["kind"] == "lint"
+
+
+@pytest.mark.parametrize("by_hand, release, returncode, outputs", [
+    ("false", "false", 0, {"refused": "hold"}),
+    ("true", "false", 1, {"refused": "hold"}),
+    ("true", "true", 0, {"changed": "true"}),
+])
+def test_the_volume_hold_refuses_a_large_delivery_unless_a_dispatch_releases_it(make_repo, tmp_path, fake_uv_script,
+                                                                                by_hand, release, returncode, outputs):
+    """The first delivery to dp's repository writes its pages: over a limit
+    of 0, it is held, before any token, unless released by hand."""
+    repo = dp_repo(make_repo)
+    series, _ = series_checkout(repo, "dp")
+    target, made_on = target_of(repo, series)
+
+    res, got = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path, HOLD_OVER="0", BY_HAND=by_hand,
+                            RELEASE=release)
+
+    assert res.returncode == returncode, res.stdout + res.stderr
+    assert got == outputs
+    assert "the volume hold" in res.stdout and "more than 0" in res.stdout
+    assert ("refusal.json" in os.listdir(repo.root)) == ("refused" in outputs)
 
 
 # --------------------------------------------------------------------------- #
@@ -827,3 +895,212 @@ def test_the_check_reads_a_fresh_checkout_of_the_merged_commit(make_repo, tmp_pa
     assert res.returncode == returncode, res.stdout + res.stderr
     if returncode:
         assert "lectures/gone.md" in res.stdout
+
+
+# --------------------------------------------------------------------------- #
+# The plan: one slot per pool commit owed, oldest first (E9)                  #
+# --------------------------------------------------------------------------- #
+def plan_step(tmp_path, env, queues=None):
+    """The plan step with a ``uv`` that answers ``tools/relay-check queue``
+    with ``queues`` (target -> its slots) and logs its call, and each target
+    cloned from a local repository through git's insteadOf."""
+    bin_dir = tmp_path / "plan-bin"
+    bin_dir.mkdir()
+    log = tmp_path / "uv.log"
+    (bin_dir / "uv").write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        f"open({str(log)!r}, 'a').write(' '.join(args) + '\\n')\n"
+        "queues = json.loads(os.environ['QUEUES'])\n"
+        "target = args[5]\n"
+        "if target not in queues:\n"
+        "    sys.exit(2)\n"
+        "json.dump({'slots': queues[target]}, open(args[args.index('--json') + 1], 'w'))\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    github = tmp_path / "github"
+    for target in (queues or {}):
+        bare = github / f"{target}.git"
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        git(tmp_path, "init", "-q", "--bare", "-b", "main", str(bare))
+        work = tmp_path / f"work-{target.replace('/', '-')}"
+        git(tmp_path, "init", "-q", "-b", "main", str(work))
+        git(work, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "main")
+        git(work, "push", "-q", str(bare), "main")
+    base = {"GITHUB_SHA": "e" * 40, "HOLD_OVER": "10", "QUEUES": json.dumps(queues or {}), "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{github.as_uri()}/.insteadOf", "GIT_CONFIG_VALUE_0": "https://github.com/"}
+    work_dir = tmp_path / "run"
+    work_dir.mkdir()
+    res, outputs = run_step(step("plan", "Plan the deliveries"), {**base, **env}, tmp_path, [bin_dir], cwd=work_dir)
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return res, outputs, calls
+
+
+def test_a_dispatch_is_one_slot_exactly_the_commit_it_names(tmp_path):
+    res, outputs, calls = plan_step(tmp_path, {"EVENT": "workflow_dispatch", "PAIRS": "dp=QuantEcon/test-lecture-dp",
+                                               "COMMIT": SHA, "RELEASE": "true", "FOLD": "false",
+                                               "OVERWRITE": "false"})
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert calls == [] and outputs["count"] == "1"
+    assert json.loads(outputs["matrix"]) == {"include": [{
+        "site": "dp", "target": "QuantEcon/test-lecture-dp", "owner": "QuantEcon", "name": "test-lecture-dp",
+        "commit": SHA, "by_hand": "true", "release": "true", "fold": "false", "overwrite": "false"}]}
+
+
+def test_a_push_is_each_targets_queue_in_order_and_a_target_that_cannot_be_read_fails_the_plan_alone(tmp_path):
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    queues = {"QuantEcon/test-lecture-dp": [a, b], "QuantEcon/other": [c]}
+    res, outputs, calls = plan_step(tmp_path, {"EVENT": "push",
+                                               "PAIRS": "dp=QuantEcon/test-lecture-dp x=QuantEcon/other y=QuantEcon/gone",
+                                               "COMMIT": "", "RELEASE": "", "FOLD": "", "OVERWRITE": ""}, queues)
+    assert res.returncode == 1 and "could not clone QuantEcon/gone" in res.stdout
+    include = json.loads(outputs["matrix"])["include"]
+    assert [(i["target"], i["commit"], i["by_hand"], i["release"]) for i in include] == [
+        ("QuantEcon/test-lecture-dp", a, "false", "false"), ("QuantEcon/test-lecture-dp", b, "false", "false"),
+        ("QuantEcon/other", c, "false", "false")]
+    assert outputs["count"] == "3"
+    assert calls[0] == ("run --script tools/relay-check queue dp QuantEcon/test-lecture-dp --target-dir target-1 "
+                        f"--through {'e' * 40} --hold-over 10 --json queue-1.json")
+
+
+# --------------------------------------------------------------------------- #
+# The check before each delivery, as the slot meets it                        #
+# --------------------------------------------------------------------------- #
+def ready_step(tmp_path, decision, by_hand="false", **flags):
+    bin_dir = tmp_path / "ready-bin"
+    bin_dir.mkdir()
+    log = tmp_path / "uv.log"
+    (bin_dir / "uv").write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        f"open({str(log)!r}, 'a').write(' '.join(args) + '\\n')\n"
+        f"json.dump({json.dumps(decision)}, open(args[args.index('--json') + 1], 'w'))\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    env = {"SITE": "dp", "REPOSITORY": "QuantEcon/test-lecture-dp", "COMMIT": SHA, "BY_HAND": by_hand,
+           "FOLD": flags.get("fold", "false"), "OVERWRITE": flags.get("overwrite", "false"), "HOLD_OVER": "10"}
+    res, outputs = run_step(step("deliver", "Check the target before the delivery"), env, tmp_path, [bin_dir])
+    return res, outputs, log.read_text(encoding="utf-8").strip()
+
+
+@pytest.mark.parametrize("decision, by_hand, returncode, outputs, said", [
+    ({"decision": "deliver", "kind": "head", "why": "the oldest"}, "false", 0, {"go": "true"}, ""),
+    ({"decision": "skip", "kind": "waits", "why": "aaaaaaa comes first"}, "false", 0, {"go": "false"},
+     "Nothing delivered by this slot (waits): aaaaaaa comes first"),
+    ({"decision": "refuse", "kind": "edited", "why": "lectures/ changed\n::error::x"}, "false", 0,
+     {"refused": "edited"}, "::warning::not delivered (edited): lectures/ changed ::error::x"),
+    ({"decision": "refuse", "kind": "edited", "why": "lectures/ changed"}, "true", 1, {"refused": "edited"},
+     "::error::not delivered (edited): lectures/ changed"),
+    ({"decision": "nonsense", "kind": "", "why": ""}, "false", 1, {}, "decided nothing"),
+])
+def test_the_slot_delivers_skips_or_refuses_as_the_check_before_it_decides(tmp_path, decision, by_hand, returncode,
+                                                                          outputs, said):
+    res, got, call = ready_step(tmp_path, decision, by_hand)
+    assert res.returncode == returncode, res.stdout + res.stderr
+    assert got == outputs and said in res.stdout
+    assert call.startswith(f"run --script tools/relay-check ready dp QuantEcon/test-lecture-dp --target-dir target "
+                           f"--commit {SHA} --hold-over 10 --json ready.json")
+    if "refused" in outputs:
+        assert json.loads((tmp_path / "refusal.json").read_text(encoding="utf-8")) == {"kind": decision["kind"],
+                                                                                     "why": decision["why"]}
+
+
+@pytest.mark.parametrize("by_hand, flags, passed", [
+    ("false", {"fold": "true", "overwrite": "true"}, ""),
+    ("true", {}, " --by-hand"),
+    ("true", {"fold": "true"}, " --by-hand --fold"),
+    ("true", {"overwrite": "true"}, " --by-hand --overwrite-edits"),
+])
+def test_only_a_dispatch_passes_its_overrides(tmp_path, by_hand, flags, passed):
+    _, _, call = ready_step(tmp_path, {"decision": "deliver", "kind": "head", "why": "x"}, by_hand, **flags)
+    assert call.endswith("--json ready.json" + passed)
+
+
+def test_every_designed_refusal_is_made_the_same_way():
+    bodies = [s["run"][s["run"].index("refuse() {"):s["run"].index("\n}\n")]
+              for s in jobs()["deliver"]["steps"] if "refuse() {" in s.get("run", "")]
+    assert len(bodies) == 3 and len(set(bodies)) == 1
+    names = [s["name"] for s in jobs()["deliver"]["steps"] if "refuse() {" in s.get("run", "")]
+    assert names == [step("deliver", n)["name"] for n in ("Check the target before", "Transform, lint and overlay",
+                                                          "Merge by rebase")]
+    for n in names:
+        assert "BY_HAND" in step("deliver", n)["env"], n
+
+
+def test_a_slot_delivers_only_when_the_check_before_it_says_so():
+    assert step("deliver", "Transform, lint and overlay")["if"] == "steps.ready.outputs.go == 'true'"
+    for context, runs in (({"steps.ready.outputs.go": "true"}, True), ({"steps.ready.outputs.go": "false"}, False),
+                          ({}, False)):
+        assert evaluate(step("deliver", "Transform, lint and overlay")["if"], context) is runs
+
+
+# --------------------------------------------------------------------------- #
+# The notices (E6, E10)                                                        #
+# --------------------------------------------------------------------------- #
+def notice_step(tmp_path, refusal=None, **env):
+    bin_dir = tmp_path / "notice-bin"
+    bin_dir.mkdir()
+    log = tmp_path / "uv.log"
+    log.write_text("", encoding="utf-8")
+    (bin_dir / "uv").write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"open({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    if refusal:
+        (tmp_path / "refusal.json").write_text(json.dumps(refusal), encoding="utf-8")
+    base = {"SITE": "dp", "REPOSITORY": "QuantEcon/test-lecture-dp", "COMMIT": SHA, "STATUS": "success",
+            "NOTICE_ISSUE_ONLY": workflow()["env"]["NOTICE_ISSUE_ONLY"]}
+    res, _ = run_step(step("deliver", "Post the notice"), {**base, **env}, tmp_path, [bin_dir])
+    assert res.returncode == 0, res.stdout + res.stderr
+    return res, log.read_text(encoding="utf-8").strip()
+
+
+NOTICE = f"run --script tools/relay-check notice dp QuantEcon/test-lecture-dp --commit {SHA} --issue-only"
+
+
+@pytest.mark.parametrize("refusal, env, call", [
+    (None, {"MERGED": "a" * 40, "URL": "https://github.com/QuantEcon/test-lecture-dp/pull/7"},
+     f"{NOTICE} --kind delivered --plan plan.json --merged {'a' * 40} --pull-request "
+     "https://github.com/QuantEcon/test-lecture-dp/pull/7"),
+    ({"kind": "hold", "why": "the volume hold holds it"}, {}, f"{NOTICE} --kind hold --why the volume hold holds it"),
+    ({"kind": "edited", "why": "changed"}, {"STATUS": "failure"}, f"{NOTICE} --kind edited --why changed"),
+    ({"kind": "lint", "why": "refused"}, {}, f"{NOTICE} --kind lint --why refused"),
+    ({"kind": "moved", "why": "moved"}, {}, f"{NOTICE} --kind moved --why moved"),
+    (None, {"STATUS": "failure"}, f"{NOTICE} --kind failed --why the slot failed (failed): its log says where"),
+    (None, {"STATUS": "failure", "CHECK": "failure", "MERGED": "a" * 40},
+     f"{NOTICE} --kind check --why the slot failed (check): its log says where"),
+    # A dispatch refused for what it asked: its run says why, to the person who asked.
+    ({"kind": "earlier", "why": "x"}, {"STATUS": "failure"}, ""),
+    ({"kind": "delivered", "why": "x"}, {"STATUS": "failure"}, ""),
+    # Nothing delivered and nothing refused (a slot that waited, or nothing to deliver).
+    (None, {}, ""),
+])
+def test_the_notice_follows_what_the_slot_did(tmp_path, refusal, env, call):
+    _, made = notice_step(tmp_path, refusal, **env)
+    assert made == call
+
+
+def test_a_live_targets_notices_also_go_to_the_pool_pull_request(tmp_path):
+    _, made = notice_step(tmp_path, {"kind": "hold", "why": "x"}, REPOSITORY="QuantEcon/lecture-python-programming")
+    assert made.startswith("run --script tools/relay-check notice dp QuantEcon/lecture-python-programming --commit")
+    assert "--issue-only" not in made
+
+
+def test_a_notice_that_cannot_be_posted_is_a_warning(tmp_path):
+    bin_dir = tmp_path / "fail-bin"
+    bin_dir.mkdir()
+    (bin_dir / "uv").write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    env = {"SITE": "dp", "REPOSITORY": "QuantEcon/test-lecture-dp", "COMMIT": SHA, "STATUS": "success",
+           "MERGED": "a" * 40, "NOTICE_ISSUE_ONLY": ""}
+    res, _ = run_step(step("deliver", "Post the notice"), env, tmp_path, [bin_dir])
+    assert res.returncode == 0 and "::warning::the notice could not be posted" in res.stdout
+
+
+def test_the_notice_runs_after_a_refusal_or_a_failure_never_after_a_cancel():
+    expression = step("deliver", "Post the notice")["if"]
+    assert expression == "${{ !cancelled() && steps.clone.outcome == 'success' }}"
+    assert step("deliver", "Post the notice")["env"]["STATUS"] == "${{ job.status }}"
+    names = [s["name"] for s in jobs()["deliver"]["steps"]]
+    assert names[-2:] == [step("deliver", "Write the summary")["name"], step("deliver", "Post the notice")["name"]]

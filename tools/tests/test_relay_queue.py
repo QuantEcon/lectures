@@ -1,0 +1,530 @@
+"""tools/relay-check queue, ready, notice and pending: the relay's queue, the
+check before each delivery, its notices and the morning check
+(QuantEcon/project-monorepo#81; relay.yml and relay-check.yml).
+
+A scratch pool (test_relay_deliver's dp_repo, with dp cut over) is a git
+repository whose commits are the pool's merges; the target is a git
+repository made from dp's mirror, and each delivery is made into it with the
+real ``tools/relay deliver`` and committed as relay.yml commits it, the App as
+committer. GitHub is a stand-in ``gh`` on PATH: it answers the reads that
+prove a commit is the App's merge (the watch's test), and keeps this
+repository's issues and their comments in a file."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from conftest import GIT_ID, TOOLS_DIR, git, lecture_text
+from test_relay import FIG2
+from test_relay_deliver import commit_delivery, deliver, dp_repo, pool_commit_as, series_checkout
+
+APP = "quantecon-lectures[bot]"
+TARGET = "QuantEcon/test-lecture-dp"
+SWITCH = {"date": "2026-12-07", "pin": "7b" * 20}
+
+FAKE_GH = r'''
+import json, os, sys
+store = os.environ["FAKE_GH_STORE"]
+args = sys.argv[1:]
+data = json.load(open(store)) if os.path.exists(store) else {"issues": [], "log": []}
+data["log"].append(args)
+
+def arg(name):
+    return args[args.index(name) + 1] if name in args else None
+
+def done(out=""):
+    json.dump(data, open(store, "w"), indent=1)
+    if out:
+        print(out)
+    sys.exit(0)
+
+if args[0] == "api":
+    path = next((a for a in args if a.startswith("repos/")), args[-1])
+    if path.endswith("/comments"):
+        number = int(path.split("/")[-2])
+        it = next((i for i in data["issues"] if i["number"] == number), None)
+        if it is None:
+            it = {"number": number, "title": "a pool pull request", "body": "", "state": "open", "labels": [],
+                  "comments": [], "pr": True}
+            data["issues"].append(it)
+        if "--method" in args:
+            it["comments"].append(json.loads(sys.stdin.read())["body"])
+            done("{}")
+        marker = arg("--jq").split('contains("', 1)[1].split('")', 1)[0]
+        done("\n".join(str(n) for n, c in enumerate(it["comments"], 1) if marker in c))
+    answers = json.loads(os.environ.get("FAKE_GH_API", "{}"))
+    if path not in answers:
+        json.dump(data, open(store, "w"), indent=1)
+        sys.stderr.write(f"gh: Not Found (HTTP 404) {path}\n")
+        sys.exit(1)
+    done(json.dumps(answers[path]))
+if args[:2] == ["label", "create"]:
+    done()
+if args[:2] == ["issue", "list"]:
+    state, label = arg("--state"), arg("--label")
+    done(json.dumps([{k: i[k] for k in ("number", "title", "body", "state")} for i in reversed(data["issues"])
+                     if label in i["labels"] and (state == "all" or i["state"] == state)]))
+if args[:2] == ["issue", "create"]:
+    n = max([i["number"] for i in data["issues"]] + [100]) + 1
+    data["issues"].append({"number": n, "title": arg("--title"), "body": sys.stdin.read(), "state": "open",
+                           "labels": [arg("--label")], "comments": []})
+    done(f"https://github.com/test/lectures/issues/{n}")
+if args[:2] == ["issue", "edit"]:
+    it = next(i for i in data["issues"] if i["number"] == int(args[2]))
+    it["body"], it["title"] = sys.stdin.read(), arg("--title") or it["title"]
+    done()
+if args[:2] == ["issue", "close"]:
+    it = next(i for i in data["issues"] if i["number"] == int(args[2]))
+    it["state"] = "closed"
+    it["comments"].append(arg("--comment"))
+    done()
+sys.exit(3)
+'''
+
+
+class Relay:
+    """The pool (``repo``, a scratch repository with dp cut over), the target
+    (``target``, dp's repository) and a stand-in GitHub."""
+
+    def __init__(self, make_repo, tmp_path, extra=("gone",)):
+        repo = dp_repo(make_repo, extra=extra)
+        pool_commit_as(repo, "the pool before dp's cutover")
+        repo.write_manifest(consumers=("dp",), marks={"dp": SWITCH})
+        for name in ("relay-check",):
+            shutil.copy(TOOLS_DIR / name, repo.root / "tools" / name)
+        workflows = repo.root / ".github" / "workflows"
+        workflows.mkdir(parents=True)
+        (workflows / "relay.yml").write_text(f"env:\n  TARGETS: dp={TARGET}\n  HOLD_OVER: '10'\n", encoding="utf-8")
+        self.repo, self.root = repo, repo.root
+        self.switch = pool_commit_as(repo, "dp's cutover (#90)")
+        self.target, self.made_on = series_checkout(repo, "dp")
+        self.api = {}
+        self.prs = 0
+        bin_dir = tmp_path / "gh-bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(f"#!{sys.executable}\n" + FAKE_GH, encoding="utf-8")
+        (bin_dir / "gh").chmod(0o755)
+        self.store = tmp_path / "gh.json"
+        self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+    # -- the pool -------------------------------------------------------- #
+    def merge(self, subject, edit=None):
+        """A pool merge: ``edit(repo)`` changes the pool, then it is committed."""
+        if edit:
+            edit(self.repo)
+        return pool_commit_as(self.repo, subject)
+
+    def edit_lecture(self, slug, line):
+        def edit(repo):
+            path = repo.pool(f"{slug}.md")
+            path.write_text(path.read_text(encoding="utf-8") + f"\n{line}\n", encoding="utf-8")
+        return edit
+
+    # -- the target ------------------------------------------------------ #
+    def deliver(self, at, *args):
+        """Deliver ``at`` as relay.yml does, the App merging it: returns the
+        commit on the target's main."""
+        head = git(self.target, "rev-parse", "HEAD").strip()
+        res, plan = deliver(self.repo, "dp", self.target, at, "--base-at", head, *args)
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert plan["changed"], res.stdout
+        sha = commit_delivery(self.target, plan)
+        self.prove(sha)
+        return sha
+
+    def prove(self, sha):
+        """GitHub's record that ``sha`` is the merge commit of a pull request the App merged."""
+        self.prs += 1
+        n = self.prs
+        self.api[f"repos/{TARGET}/commits/{sha}"] = {"committer": {"login": APP}}
+        self.api[f"repos/{TARGET}/commits/{sha}/pulls"] = [
+            {"number": n, "merged_at": "2026-12-15T00:00:00Z", "base": {"ref": "main", "repo": {"full_name": TARGET}}}]
+        self.api[f"repos/{TARGET}/pulls/{n}"] = {"merged_by": {"login": APP}, "merge_commit_sha": sha}
+
+    def person_edits(self, rel="lectures/kalman.md", text="A person's edit.\n"):
+        path = self.target / rel
+        path.write_text(path.read_text(encoding="utf-8") + text, encoding="utf-8")
+        git(self.target, *GIT_ID, "commit", "-q", "-am", "a person edits a lecture")
+        return git(self.target, "rev-parse", "HEAD").strip()
+
+    # -- running --------------------------------------------------------- #
+    def run(self, *args, env=None):
+        full = {**os.environ, "PATH": self.path, "FAKE_GH_STORE": str(self.store), "FAKE_GH_API": json.dumps(self.api),
+                "GITHUB_REPOSITORY": "QuantEcon/lectures", **(env or {})}
+        for k in ("GITHUB_RUN_ID", "GITHUB_SERVER_URL", "GITHUB_STEP_SUMMARY"):
+            full.pop(k, None)
+        return subprocess.run([sys.executable, str(self.root / "tools" / "relay-check"), *args], capture_output=True,
+                              text=True, env=full, cwd=self.root)
+
+    def queue(self, *args):
+        out = self.root / "queue.json"
+        out.unlink(missing_ok=True)
+        res = self.run("queue", "dp", TARGET, "--target-dir", str(self.target), "--hold-over", "10", "--json", str(out),
+                       *args)
+        assert res.returncode == 0, res.stdout + res.stderr
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    def ready(self, commit, *args):
+        out = self.root / "ready.json"
+        out.unlink(missing_ok=True)
+        res = self.run("ready", "dp", TARGET, "--target-dir", str(self.target), "--hold-over", "10", "--commit", commit,
+                       "--json", str(out), *args)
+        assert res.returncode == 0, res.stdout + res.stderr
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    def issues(self):
+        return json.loads(self.store.read_text())["issues"] if self.store.exists() else []
+
+
+@pytest.fixture
+def relay(make_repo, tmp_path):
+    return Relay(make_repo, tmp_path)
+
+
+def shas(entries):
+    return [e["sha"] for e in entries]
+
+
+# --------------------------------------------------------------------------- #
+# The last delivery (the trailer, proved)                                     #
+# --------------------------------------------------------------------------- #
+def test_a_commit_with_the_trailer_and_no_record_is_no_delivery(relay):
+    """The test double's probe (test-lecture-dp's bb260a8) carries the trailer,
+    the App as committer, and was merged by the App, but wrote no record: it
+    is not the last delivery, so the relay does not count from it."""
+    (relay.target / "lectures" / "intro.md").write_text("# probe\n", encoding="utf-8")
+    git(relay.target, "add", "-A")
+    env = {**os.environ, "GIT_COMMITTER_NAME": APP, "GIT_COMMITTER_EMAIL": f"1+{APP}@users.noreply.github.com"}
+    subprocess.run(["git", "-C", str(relay.target), "-c", "commit.gpgsign=false", "commit", "-q", "-m",
+                    f"relay probe\n\nRelayed-from: QuantEcon/lectures@{relay.switch}\n"], env=env, check=True)
+    probe = git(relay.target, "rev-parse", "HEAD").strip()
+    relay.prove(probe)
+
+    q = relay.queue()
+    assert q["state"] == "none" and q["last_delivery"] is None
+    assert q["passed_over"][0]["sha"] == probe and ".relay/delivered.json of dp" in q["passed_over"][0]["why"]
+    first = relay.ready(relay.switch, "--by-hand")
+    assert (first["decision"], first["kind"]) == ("deliver", "first")
+    assert relay.ready(relay.switch)["decision"] == "skip"
+
+
+def test_a_delivery_github_does_not_record_as_the_apps_merge_is_passed_over(relay):
+    first = relay.deliver(relay.switch)
+    second = relay.deliver(relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More.")))
+    relay.api[f"repos/{TARGET}/commits/{second}/pulls"] = []
+
+    q = relay.queue()
+
+    assert q["last_delivery"]["sha"] == first and q["last_delivery"]["pool"] == relay.switch
+    assert q["passed_over"][0]["sha"] == second and "came by no merged pull request" in q["passed_over"][0]["why"]
+
+
+# --------------------------------------------------------------------------- #
+# The queue (E9): what is owed, in order, no-ops dropped                      #
+# --------------------------------------------------------------------------- #
+def test_the_queue_is_each_undelivered_merge_that_changes_the_target_oldest_first(relay):
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    pins = relay.merge("the nightly pins", lambda repo: repo.move_pin("intro"))
+    docs = relay.merge("a README", lambda repo: (repo.root / "sites" / "README.md").write_text("x\n"))
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+
+    q = relay.queue()
+
+    assert q["state"] == "ok" and q["edited"] is None
+    assert pins in q["candidates"] and docs not in q["candidates"]
+    assert q["no_op"] == [pins]
+    assert shas(q["queue"]) == q["slots"] == [a, b]
+    assert [e["outcome"] for e in q["queue"]] == ["deliver", "deliver"]
+    assert [e["pr"] for e in q["queue"]] == [91, 92]
+    assert q["queue"][0]["pages"] == ["lectures/kalman.md"] and q["queue"][0]["text"]
+    # The target's own checkout is not touched by the simulation.
+    assert git(relay.target, "status", "--porcelain") == "" and "worktree" not in git(relay.target, "worktree", "list")
+
+
+def test_a_cancelled_delivery_is_delivered_first_by_the_next_run(relay):
+    """E9: a's run was cancelled, so b's run finds a undelivered: b's slot
+    waits, a is the head, and once a lands b is."""
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+
+    assert relay.queue("--through", b)["slots"] == [a, b]
+    waits = relay.ready(b)
+    assert (waits["decision"], waits["kind"]) == ("skip", "waits") and waits["head"]["sha"] == a
+    assert relay.ready(a)["decision"] == "deliver"
+    relay.deliver(a)
+    assert relay.ready(b)["decision"] == "deliver"
+    relay.deliver(b)
+    assert relay.queue()["state"] == "delivered"
+    done = relay.ready(b)
+    assert (done["decision"], done["kind"]) == ("skip", "delivered")
+
+
+def test_a_commit_that_changes_nothing_is_skipped(relay):
+    relay.deliver(relay.switch)
+    pins = relay.merge("the nightly pins", lambda repo: repo.move_pin("intro"))
+    out = relay.ready(pins)
+    assert (out["decision"], out["kind"]) == ("skip", "nothing")
+    assert relay.queue()["slots"] == []
+
+
+@pytest.mark.parametrize("args, decision, kind", [
+    ((), "skip", "waits"),
+    (("--by-hand",), "refuse", "earlier"),
+    (("--by-hand", "--fold"), "deliver", "fold"),
+])
+def test_a_later_commit_is_delivered_before_an_earlier_one_only_by_hand_and_folded(relay, args, decision, kind):
+    relay.deliver(relay.switch)
+    relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+    out = relay.ready(b, *args)
+    assert (out["decision"], out["kind"]) == (decision, kind), out
+
+
+def test_a_commit_before_the_last_delivery_is_not_delivered_again(relay):
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+    relay.deliver(a)
+    relay.deliver(b)
+    assert (relay.ready(a)["decision"], relay.ready(a)["kind"]) == ("skip", "delivered")
+    by_hand = relay.ready(a, "--by-hand")
+    assert (by_hand["decision"], by_hand["kind"]) == ("refuse", "delivered") and "revert it in the pool" in by_hand["why"]
+
+
+def test_nothing_is_delivered_for_a_site_with_no_cutover_mark(relay):
+    relay.repo.write_manifest(consumers=("dp",))
+    out = relay.ready(relay.switch, "--by-hand")
+    assert (out["decision"], out["kind"]) == ("refuse", "unmarked")
+    assert relay.ready(relay.switch)["decision"] == "skip"
+    assert relay.queue()["state"] == "unmarked"
+
+
+# --------------------------------------------------------------------------- #
+# The check before each delivery: the series' lectures/ edited since          #
+# --------------------------------------------------------------------------- #
+def test_an_edit_in_the_series_since_the_last_delivery_stops_the_next(relay):
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("lqcontrol", "More."))
+    edit = relay.person_edits()
+
+    out = relay.ready(a)
+    assert (out["decision"], out["kind"]) == ("refuse", "edited")
+    assert out["edited"]["files"] == ["lectures/kalman.md"] and out["edited"]["commits"][0]["sha"] == edit
+    assert edit[:7] in out["why"]
+    q = relay.queue()
+    assert q["state"] == "edited" and q["slots"] == [a]
+    assert relay.ready(a, "--by-hand")["decision"] == "refuse"
+    over = relay.ready(a, "--by-hand", "--overwrite-edits")
+    assert (over["decision"], over["kind"]) == ("deliver", "head")
+
+
+@pytest.mark.parametrize("where", ["lectures/old_page.md", ".relay/delivered.json"])
+def test_an_edit_outside_the_tree_or_to_the_record_stops_it_too(relay, where):
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    relay.person_edits(where, "\n")
+    assert relay.ready(a)["kind"] == "edited"
+
+
+def test_an_edit_reverted_in_the_series_no_longer_stops_it(relay):
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    edit = relay.person_edits()
+    git(relay.target, *GIT_ID, "revert", "--no-edit", edit)
+    assert relay.ready(a)["decision"] == "deliver"
+
+
+# --------------------------------------------------------------------------- #
+# The volume hold                                                             #
+# --------------------------------------------------------------------------- #
+def test_a_delivery_that_deletes_a_page_or_writes_many_is_held(relay):
+    relay.deliver(relay.switch)
+    toc = relay.root / "sites" / "dp" / "_toc.yml"
+    drop = relay.merge("drop gone (#93)", lambda repo: toc.write_text(
+        toc.read_text(encoding="utf-8").replace("  - file: gone\n", ""), encoding="utf-8"))
+    later = relay.merge("kalman (#94)", relay.edit_lecture("kalman", "More."))
+
+    q = relay.queue()
+
+    assert [e["outcome"] for e in q["queue"]] == ["held"] and q["slots"] == [drop]
+    assert q["queue"][0]["hold"] == "it deletes 1 page (lectures/gone.md)"
+    assert relay.ready(later)["kind"] == "waits"
+    res, plan = deliver(relay.repo, "dp", relay.target, drop, "--hold-over", "0")
+    assert plan["hold"] == "it deletes 1 page (lectures/gone.md)" and res.returncode == 0
+    git(relay.target, "checkout", "-q", "--", ".")
+    git(relay.target, "clean", "-qfd")
+
+
+def test_the_volume_counts_pages_and_says_whether_text_changed():
+    relay = load_relay_module()
+    v = relay.volume(["lectures/a.md", "lectures/b.md", "lectures/_static/x.png"], [], hold_over=1)
+    assert v == {"pages": ["lectures/a.md", "lectures/b.md"], "deleted_pages": [], "text": True,
+                 "hold": "it writes 2 pages, more than 1"}
+    figure = relay.volume(["lectures/_static/lecture_specific/kalman/k.png", ".relay/delivered.json"], [], 1)
+    assert figure["text"] is False and figure["hold"] is None
+    assert relay.volume([], ["lectures/_admonition/gpu.md"], 0)["text"] is True
+    assert relay.volume(["lectures/_toc.yml"], [], None)["text"] is True
+    assert relay.volume(["lectures/a.md"] * 20, ["lectures/b.md"], None)["hold"] is None
+
+
+def load_relay_module():
+    import importlib.machinery
+    import importlib.util
+
+    loader = importlib.machinery.SourceFileLoader("relay_for_volume", str(TOOLS_DIR / "relay"))
+    spec = importlib.util.spec_from_loader("relay_for_volume", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+# --------------------------------------------------------------------------- #
+# E11: a lecture dropped from the site is deleted by the delivery, and only it #
+# --------------------------------------------------------------------------- #
+def test_a_lecture_dropped_from_the_contents_is_deleted_by_its_delivery_and_only_it(relay):
+    relay.deliver(relay.switch)
+    toc = relay.root / "sites" / "dp" / "_toc.yml"
+    drop = relay.merge("drop gone (#93)", lambda repo: toc.write_text(
+        toc.read_text(encoding="utf-8").replace("  - file: gone\n", ""), encoding="utf-8"))
+    head = git(relay.target, "rev-parse", "HEAD").strip()
+    res, plan = deliver(relay.repo, "dp", relay.target, drop, "--base-at", head, "--hold-over", "10")
+    assert res.returncode == 0 and plan["hold"] and plan["deleted"] == ["lectures/gone.md"]
+    sha = commit_delivery(relay.target, plan)
+    changed = git(relay.target, "diff", "--name-status", "--no-renames", f"{sha}^", sha).split("\n")
+    assert sorted(l for l in changed if l) == ["D\tlectures/gone.md", "M\t.relay/delivered.json",
+                                                "M\tlectures/_toc.yml"]
+    assert (relay.target / "lectures" / "old_page.md").is_file()
+
+
+# --------------------------------------------------------------------------- #
+# The notices                                                                 #
+# --------------------------------------------------------------------------- #
+def plan_file(relay, text=True):
+    path = relay.root / "notice-plan.json"
+    pages = ["lectures/kalman.md"] if text else []
+    path.write_text(json.dumps({"volume": {"pages": pages, "deleted_pages": [], "text": text}}), encoding="utf-8")
+    return str(path)
+
+
+def notice(relay, commit, kind, *args):
+    res = relay.run("notice", "dp", TARGET, "--commit", commit, "--kind", kind, *args)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return res
+
+
+def comments(relay):
+    return {i["number"]: i["comments"] for i in relay.issues()}
+
+
+def test_a_delivery_that_changes_text_is_noticed_on_the_pool_pull_request_and_the_targets_issue(relay):
+    a = relay.merge("Fixes #12: kalman (#91)", relay.edit_lecture("kalman", "More."))
+    notice(relay, a, "delivered", "--plan", plan_file(relay), "--merged", "c" * 40,
+           "--pull-request", f"https://github.com/{TARGET}/pull/5")
+    issue = next(i for i in relay.issues() if "relay-notice" in i["labels"])
+    assert issue["title"] == f"relay({TARGET}): notices"
+    assert issue["body"].rstrip().endswith(f"<!-- relay-check: notice:{TARGET} -->")
+    posted = comments(relay)
+    assert len(posted[issue["number"]]) == 1 and posted[91] == posted[issue["number"]]
+    body = posted[91][0]
+    assert body.startswith(f"**Delivered to {TARGET}:**") and "1 page written (`lectures/kalman.md`)" in body
+    assert f"QuantEcon/lectures@{a} (QuantEcon/lectures#91)" in body and f"commit/{'c' * 40}" in body
+    assert "`Fixes #12: kalman (#91)`" in body  # the subject as inert code: it closes and links nothing
+
+
+def test_a_figure_only_delivery_posts_no_notice(relay):
+    a = relay.merge("a figure (#91)")
+    res = notice(relay, a, "delivered", "--plan", plan_file(relay, text=False))
+    assert "changes no lecture text" in res.stdout and relay.issues() == []
+
+
+def test_the_test_double_notices_go_to_its_issue_alone_and_are_posted_once(relay):
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    for _ in range(2):
+        notice(relay, a, "hold", "--why", "it writes 12 pages, more than 10", "--issue-only")
+    posted = comments(relay)
+    assert 91 not in posted
+    (only,) = posted.values()
+    assert len(only) == 1
+    assert only[0].startswith(f"**Not delivered to {TARGET}** (hold)") and "`release-hold`" in only[0]
+    assert f"<!-- relay-notice: {TARGET} {a} hold -->" in only[0]
+
+
+@pytest.mark.parametrize("kind, how", [("edited", "`overwrite-edits`"), ("lint", "`fold-earlier`"),
+                                       ("moved", "on the new main"), ("failed", "The run's log says why"),
+                                       ("check", "tools/relay diff --delivered")])
+def test_each_refusal_says_how_to_deliver(relay, kind, how):
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    res = notice(relay, a, kind, "--why", "a reason", "--print")
+    assert f"(**{kind}**)" not in res.stdout and f"** ({kind}):" in res.stdout and how in res.stdout
+    assert relay.issues() == []
+
+
+# --------------------------------------------------------------------------- #
+# The morning check                                                           #
+# --------------------------------------------------------------------------- #
+def pending(relay, now, *args):
+    out = relay.root / "pending.json"
+    res = relay.run("pending", "--checkout", f"{TARGET}={relay.target}", "--now", now, "--json", str(out), *args)
+    return res, json.loads(out.read_text(encoding="utf-8"))["results"]
+
+
+LATER = "2099-01-01T00:00:00+00:00"
+NOW = "2000-01-01T00:00:00+00:00"
+
+
+def test_the_morning_check_fails_on_a_merge_not_delivered_after_the_grace_period(relay):
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    relay.merge("the nightly pins", lambda repo: repo.move_pin("intro"))
+
+    merged = datetime.fromisoformat(git(relay.root, "log", "-1", "--format=%cI", a).strip())
+    # Inside the six hours' grace: owed, and not late.
+    res, (r,) = pending(relay, (merged + timedelta(hours=1)).isoformat(), "--issues")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert shas(r["queue"]) == [a] and r["late"] == [] and r["grace_hours"] == 6
+    assert not any("relay-pending" in i["labels"] for i in relay.issues())
+    res, (r,) = pending(relay, (merged + timedelta(hours=7)).isoformat())
+    assert res.returncode == 1 and shas(r["late"]) == [a]
+
+    res, (r,) = pending(relay, LATER, "--issues")
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert shas(r["late"]) == [a]
+    (issue,) = [i for i in relay.issues() if "relay-pending" in i["labels"]]
+    assert issue["state"] == "open" and issue["body"].rstrip().endswith(f"<!-- relay-check: pending:{TARGET} -->")
+    assert f"`{a[:7]}`" in issue["body"] and "(late)" in issue["body"]
+
+    relay.deliver(a)
+    res, (r,) = pending(relay, LATER, "--issues")
+    assert res.returncode == 0 and r["queue"] == [] and r["late"] == []
+    assert next(i for i in relay.issues() if "relay-pending" in i["labels"])["state"] == "closed"
+
+
+def test_before_the_first_delivery_it_counts_from_the_switch(relay):
+    res, (r,) = pending(relay, LATER)
+    assert res.returncode == 1
+    assert r["last_delivery"] is None and shas(r["late"]) == [relay.switch]
+    assert "no delivery yet" in res.stdout or "none yet" in res.stdout
+
+
+def test_an_edited_series_fails_the_morning_check(relay):
+    relay.deliver(relay.switch)
+    relay.person_edits()
+    res, (r,) = pending(relay, NOW)
+    assert res.returncode == 1 and r["edited"] and r["late"] == []
+    assert "deliveries stopped" in res.stdout
+
+
+def test_a_target_whose_site_has_not_cut_over_is_not_checked(relay):
+    relay.repo.write_manifest(consumers=("dp",))
+    res, results = pending(relay, LATER)
+    assert res.returncode == 0 and results == [] and "has not cut over" in res.stdout
