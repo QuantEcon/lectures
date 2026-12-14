@@ -332,6 +332,89 @@ def test_after_main_is_rewritten_a_dispatch_with_fold_earlier_delivers_from_a_co
     assert relay.queue()["state"] == "delivered"
 
 
+def test_after_main_is_rewritten_an_edit_in_the_series_still_stops_the_fold(relay):
+    relay.deliver(relay.switch)
+    relay.deliver(relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More.")))
+    git(relay.root, "reset", "-q", "--hard", relay.switch)
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "Other."))
+    relay.person_edits()
+
+    out = relay.ready(b, "--by-hand", "--fold")
+    assert (out["decision"], out["kind"]) == ("refuse", "edited"), out
+    out = relay.ready(b, "--by-hand", "--fold", "--overwrite-edits")
+    assert (out["decision"], out["kind"]) == ("deliver", "rewritten"), out
+
+
+@pytest.mark.parametrize("args, decision", [((), "skip"), (("--by-hand",), "refuse"), (("--by-hand", "--fold"), "refuse")])
+def test_a_commit_of_a_branch_merged_into_main_is_never_delivered(relay, args, decision):
+    """main never held its state: delivered, it would undo what main holds
+    (lqcontrol's later change) and the next delivery would put it back. Only
+    main's first-parent line is delivered, fold-earlier or not; and main was
+    not rewritten, so no run is steered to the rewrite's override."""
+    relay.deliver(relay.switch)
+    git(relay.root, "switch", "-q", "-c", "feature")
+    side = relay.merge("kalman, on a branch", relay.edit_lecture("kalman", "More."))
+    git(relay.root, "switch", "-q", "main")
+    a = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+    relay.deliver(a)
+    git(relay.root, *GIT_ID, "merge", "-q", "--no-ff", "feature", "-m", "Merge pull request #95 from someone/feature")
+
+    out = relay.ready(side, *args)
+
+    assert (out["decision"], out["kind"]) == (decision, "off-main"), out
+    assert "rewritten" not in out["why"] and "first-parent line" in out["why"]
+
+
+def test_a_last_delivery_from_a_merged_branch_is_no_rewrite_of_main(relay):
+    """The last delivery's pool commit is on main, brought by a merge, and
+    not before the commit dispatched (a delivery an older dispatch made of a
+    branch's commit): main was not rewritten, so fold-earlier is no way past
+    it, and the run stops rather than deliver a state that undoes it."""
+    relay.deliver(relay.switch)
+    git(relay.root, "switch", "-q", "-c", "feature")
+    side = relay.merge("kalman, on a branch", relay.edit_lecture("kalman", "More."))
+    relay.deliver(side)
+    git(relay.root, "switch", "-q", "main")
+    a = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+    git(relay.root, *GIT_ID, "merge", "-q", "--no-ff", "feature", "-m", "Merge pull request #95 from someone/feature")
+
+    res = relay.run("ready", "dp", TARGET, "--target-dir", str(relay.target), "--commit", a, "--by-hand", "--fold")
+
+    assert res.returncode == 2 and "is on main and not before" in res.stderr and "rewritten" not in res.stderr
+
+
+def test_a_dispatchs_overrides_do_nothing_without_by_hand(relay):
+    """At the command line too, --fold and --overwrite-edits are a person's:
+    a push's slot passes neither, and each alone changes nothing."""
+    relay.deliver(relay.switch)
+    relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+    out = relay.ready(b, "--fold")
+    assert (out["decision"], out["kind"]) == ("skip", "waits"), out
+    relay.person_edits()
+    out = relay.ready(b, "--overwrite-edits")
+    assert (out["decision"], out["kind"]) == ("refuse", "edited"), out
+
+
+def test_a_trailer_commit_git_rules_out_is_never_read_again(relay):
+    """The second read is for GitHub's late record alone: a commit git already
+    rules out (a person's, with the trailer typed and the record in its tree)
+    costs no read of GitHub at all."""
+    first = relay.deliver(relay.switch)
+    path = relay.target / "lectures" / "kalman.md"
+    path.write_text(path.read_text(encoding="utf-8") + "A person's edit.\n", encoding="utf-8")
+    git(relay.target, *GIT_ID, "commit", "-q", "-am",
+        f"a person's commit\n\nRelayed-from: QuantEcon/lectures@{relay.switch}")
+    typed = git(relay.target, "rev-parse", "HEAD").strip()
+
+    q = relay.queue()
+
+    assert q["last_delivery"]["sha"] == first and q["passed_over"][0]["sha"] == typed
+    assert "as its committer" in q["passed_over"][0]["why"]
+    log = json.loads(relay.store.read_text())["log"] if relay.store.exists() else []
+    assert not [c for c in log if typed in c[-1]]
+
+
 # --------------------------------------------------------------------------- #
 # The queue (E9): what is owed, in order, no-ops dropped                      #
 # --------------------------------------------------------------------------- #
@@ -583,6 +666,14 @@ def test_a_marker_in_someone_elses_comment_holds_no_notice_back(relay):
     assert '.user.login == "github-actions[bot]"' in jq[jq.index("--jq") + 1]
 
 
+def test_a_delivery_made_with_an_override_is_noticed_and_names_it_though_it_changes_no_text(relay):
+    a = relay.merge("a figure (#91)")
+    notice(relay, a, "delivered", "--plan", plan_file(relay, text=False), "--override", "release-hold: it deletes 1 page")
+    (only,) = comments(relay).values()
+    assert only[0].startswith(f"**Delivered to {TARGET}:**")
+    assert "Made by hand, with overrides:\n- release-hold: it deletes 1 page" in only[0]
+
+
 @pytest.mark.parametrize("kind, how", [("edited", "`overwrite-edits`"), ("lint", "`fold-earlier`"),
                                        ("moved", "on the new main"), ("failed", "The run's log says why"),
                                        ("check", "tools/relay diff --delivered")])
@@ -631,6 +722,21 @@ def test_the_morning_check_fails_on_a_merge_not_delivered_after_the_grace_period
     res, (r,) = pending(relay, LATER, "--issues")
     assert res.returncode == 0 and r["queue"] == [] and r["late"] == []
     assert next(i for i in relay.issues() if "relay-pending" in i["labels"])["state"] == "closed"
+
+
+def test_the_morning_check_reads_the_last_delivery_once(relay):
+    """Each read of a delivery GitHub has not recorded yet waits: the morning
+    check reads it once, not once for itself and again for the queue."""
+    first = relay.deliver(relay.switch)
+    relay.deliver(relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More.")))
+    late = git(relay.target, "rev-parse", "HEAD").strip()
+    relay.api[f"repos/{TARGET}/commits/{late}/pulls"] = []
+
+    _, (r,) = pending(relay, NOW)
+
+    assert r["last_delivery"]["sha"] == first
+    reads = [c for c in json.loads(relay.store.read_text())["log"] if c[-1] == f"repos/{TARGET}/commits/{late}/pulls"]
+    assert len(reads) == 5
 
 
 def test_before_the_first_delivery_it_counts_from_the_switch(relay):

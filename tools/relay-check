@@ -1040,13 +1040,28 @@ def known(rev: str) -> bool:
                           capture_output=True).returncode == 0
 
 
+def left_main(pool: str) -> bool:
+    """Whether the last delivery's pool commit has left main (main was
+    rewritten since it was delivered): it is no commit here, or no ancestor
+    of main's HEAD. Only then is a delivery counted from anywhere else."""
+    return not known(pool) or not is_ancestor(pool, "HEAD")
+
+
+def on_main_line(commit: str) -> bool:
+    """Whether a pool commit is on main's first-parent line: a squash or a
+    merge commit that landed on main, not a commit of a branch merged into
+    it, whose state main never held (so delivering it would undo what main
+    holds and later deliveries would put back)."""
+    return commit in git(ROOT, "rev-list", "--first-parent", "HEAD").split()
+
+
 def rewritten(pool: str, commit: str) -> str:
     """Why the queue cannot be read when main was rewritten (a force push)
     since the last delivery, and how a person goes on."""
-    return (f"the last delivery's pool commit {pool[:7]} is not on main before {commit[:7]}: main was rewritten "
-            "since it was delivered, so what is owed cannot be counted from it. To go on, dispatch relay.yml by hand "
-            "with a commit on main and fold-earlier: it is delivered from the pool at that commit, after the check "
-            "before each delivery, and the next deliveries are counted from it")
+    return (f"the last delivery's pool commit {pool[:7]} is no longer on main: main was rewritten since it was "
+            "delivered, so what is owed cannot be counted from it. To go on, dispatch relay.yml by hand with a commit "
+            f"on main (such as {commit[:7]}) and fold-earlier: it is delivered from the pool at that commit, after "
+            "the check before each delivery, and the next deliveries are counted from it")
 
 
 def is_ancestor(a: str, b: str) -> bool:
@@ -1185,7 +1200,7 @@ def switch_commit(site: str) -> str:
     raise CheckError(f"no commit on main adds {site}'s `cutover:` mark to sync/manifest.yml")
 
 
-def queue(site, target, target_dir: Path, through, since=None, first=False, hold=None, api=None) -> dict:
+def queue(site, target, target_dir: Path, through, since=None, first=False, hold=None, api=None, found=None) -> dict:
     """What the relay owes ``target``: its last delivery, what changed in its
     ``lectures/`` since (``edited``), and the deliveries still to make
     through the pool commit ``through``, oldest first (``queue``, from
@@ -1197,7 +1212,9 @@ def queue(site, target, target_dir: Path, through, since=None, first=False, hold
     run delivers, one each, in order: the queue (its head alone when the
     series was edited, whose delivery the check before it refuses), at most
     MAX_SLOTS. ``since``: the pool commit to count from when there is no
-    delivery yet (the morning check passes the switch's parent)."""
+    delivery yet (the morning check passes the switch's parent). ``found``:
+    ``last_delivery``'s answer when the caller has it, so GitHub is not read,
+    and waited for, twice."""
     through = pool_sha(through)
     result = {"site": site, "target": target, "made_on": git(target_dir, "rev-parse", "HEAD").strip(),
               "through": through, "state": None, "last_delivery": None, "passed_over": [], "edited": None,
@@ -1205,12 +1222,12 @@ def queue(site, target, target_dir: Path, through, since=None, first=False, hold
     if not series_of(site)["mark"]:
         result["state"] = "unmarked"
         return result
-    d, result["passed_over"] = last_delivery(target_dir, target, site, api=api)
+    d, result["passed_over"] = found if found is not None else last_delivery(target_dir, target, site, api=api)
     result["last_delivery"] = d
     if d is None and since is None:
         result["state"] = "none"
         return result
-    if d is not None and not known(d["pool"]):
+    if d is not None and left_main(d["pool"]):
         raise CheckError(rewritten(d["pool"], through))
     after = pool_sha(d["pool"] if d else since)
     if d is not None:
@@ -1261,6 +1278,10 @@ def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, ove
     if not series_of(site)["mark"]:
         return decide("refuse" if by_hand else "skip", "unmarked", f"{site} has no `cutover:` mark in "
                       "sync/manifest.yml: nothing is delivered for a series before its switch")
+    if not on_main_line(commit):
+        return decide("refuse" if by_hand else "skip", "off-main", f"{commit[:7]} is not on main's first-parent "
+                      "line (a commit of a branch merged into main, say): main never held its state, so only a "
+                      "commit that landed on main is delivered; dispatch the merge that brought it")
     d, out["passed_over"] = last_delivery(target_dir, target, site, api=api)
     out["last_delivery"] = d
     if d is None:
@@ -1276,9 +1297,12 @@ def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, ove
                       f"{commit[:7]} comes before the last delivery's pool commit, {pool[:7]}, so it is delivered "
                       "already, within a later delivery; to undo a delivery, revert it in the pool by pull request, "
                       "and the revert is delivered")
-    rewrite = not on_main or not is_ancestor(pool, commit)
+    rewrite = left_main(pool)
     if rewrite and not (by_hand and fold):
         raise CheckError(rewritten(pool, commit))
+    if not rewrite and not is_ancestor(pool, commit):
+        raise CheckError(f"the last delivery's pool commit {pool[:7]} is on main and not before {commit[:7]}, "
+                         "which is on main's first-parent line after it: the pool's history cannot be read")
     out["edited"] = edited_since(target_dir, d["sha"])
     if out["edited"] and not (by_hand and overwrite):
         return decide("refuse", "edited", edited_text(target, d, out["edited"]))
@@ -1290,8 +1314,8 @@ def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, ove
         if not entries:
             return decide("skip", "nothing", f"nothing to deliver: {target} holds the pool at {commit[:7]} already")
         return decide("deliver", "rewritten", f"main was rewritten since the last delivery (its pool commit "
-                      f"{pool[:7]} is not on main before {commit[:7]}): delivered by hand from the pool at "
-                      f"{commit[:7]}, as the dispatch asks")
+                      f"{pool[:7]} is no longer on main): delivered by hand from the pool at {commit[:7]}, as the "
+                      "dispatch asks")
     candidates = reaching(site, pool, commit)
     if by_hand and commit not in candidates:
         candidates.append(commit)
@@ -1378,7 +1402,8 @@ def notice_marker(target, commit, kind):
 def notice_body(args, info, plan) -> str:
     run = run_url()
     # The pool pull request is linked only where the notice goes to it too: a notice in the target's issue alone
-    # (the test double's) names it as code, so a test delivery leaves no mention in a real pool pull request.
+    # (the test double's) names it as code, which GitHub does not link. That removes the notice's mention of it;
+    # the delivery's commit, whose title and trailer name it in full on the series' main, still mentions it.
     ref = f"QuantEcon/lectures#{info['pr']}"
     pool = f"QuantEcon/lectures@{info['sha']}" + (f" ({ref if args.pool_pr else f'`{ref}`'})" if info["pr"] else "")
     if args.kind == "delivered":
@@ -1398,6 +1423,8 @@ def notice_body(args, info, plan) -> str:
                      + (f" ({', '.join(inert(p) for p in pages[:20])}{', …' if len(pages) > 20 else ''})" if pages else "")
                      + (f", {len(gone)} deleted ({', '.join(inert(p) for p in gone)})" if gone else "")
                      + ". The series' translation sync acts on this merge.")
+        if args.override:
+            lines += ["", "Made by hand, with overrides:", *[f"- {cell(o)}" for o in args.override]]
     else:
         lines = [f"**Not delivered to {args.target}** ({args.kind}): the site `{args.site}` at {pool}, "
                  f"{inert(info['subject'])}.", "", f"Why: {cell(args.why or 'the run failed')}.", "",
@@ -1448,14 +1475,15 @@ def cmd_notice(args) -> int:
     ``--pool-pr`` (a target relay.yml names live), as a comment on the merged
     pool pull request; any other target, the test double among them, posts to
     its issue alone. A delivery that changes no lecture text (``volume.text`` in its
-    plan: no ``lectures/**/*.md`` or ``_toc.yml``) posts none. A notice
+    plan: no ``lectures/**/*.md`` or ``_toc.yml``) posts none, unless it was made
+    with an override (``--override``, each named in the notice). A notice
     already posted for the same target, commit and kind (a later run that
     meets the same refusal) is not posted again."""
     if args.kind not in NOTICE_KINDS:
         raise CheckError(f"--kind {args.kind!r} is none of {', '.join(NOTICE_KINDS)}")
     plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if args.plan and Path(args.plan).is_file() else None
-    if args.kind == "delivered" and not ((plan or {}).get("volume") or {}).get("text"):
-        print("relay-check notice: the delivery changes no lecture text, so no notice is posted")
+    if args.kind == "delivered" and not ((plan or {}).get("volume") or {}).get("text") and not args.override:
+        print("relay-check notice: the delivery changes no lecture text and used no override, so no notice is posted")
         return 0
     info = pool_info(pool_sha(args.commit))
     body = notice_body(args, info, plan)
@@ -1486,7 +1514,8 @@ PENDING_GRACE_HOURS = 6
 
 
 def pending_one(site, target, target_dir, now, grace, hold, api=None) -> dict:
-    d, _ = last_delivery(target_dir, target, site, api=api)
+    found = last_delivery(target_dir, target, site, api=api)
+    d = found[0]
     since = None
     if d is None:
         switch = switch_commit(site)
@@ -1495,7 +1524,7 @@ def pending_one(site, target, target_dir, now, grace, hold, api=None) -> dict:
             raise CheckError(f"no delivery to {target} yet, and the commit that marked {site}'s cutover, {switch[:7]}, "
                              "has no parent here to count from (is the checkout shallow?)")
         since = parents[0]
-    q = queue(site, target, target_dir, "HEAD", since=since, hold=hold, api=api)
+    q = queue(site, target, target_dir, "HEAD", since=since, hold=hold, api=api, found=found)
     due = now - timedelta(hours=grace)
     late = [e for e in q["queue"] if datetime.fromisoformat(e["date"]).astimezone(timezone.utc) <= due]
     return {**q, "late": late, "grace_hours": grace}
@@ -1682,6 +1711,8 @@ def build_parser():
     n.add_argument("--plan", help="tools/relay deliver's plan.json")
     n.add_argument("--pull-request", help="the delivery's pull request in the target")
     n.add_argument("--merged", help="the delivery's merge commit in the target")
+    n.add_argument("--override", action="append", help="an override a person's dispatch used, named in the notice "
+                   "(repeated for each); a delivery made with one is noticed even when it changes no lecture text")
     n.add_argument("--pool-pr", action="store_true", help="post to the merged pool pull request as well as the "
                    "target's notice issue (a live target; by default only the issue, so a target not named live, "
                    "the test double among them, never comments on a pool pull request)")

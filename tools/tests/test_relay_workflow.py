@@ -272,10 +272,14 @@ def test_github_token_reaches_only_the_steps_that_read_the_api_or_post_a_notice(
 # Only a merged pool state is delivered                                       #
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("which, error", [
-    ("main", None), ("an ancestor", None),
-    ("a side branch", "is not on main (at "), ("no commit", "QuantEcon/lectures has no commit"),
+    ("main", None), ("an ancestor", None), ("the merge", None),
+    ("a side branch", "is not on main's first-parent line (at "),
+    ("a merged side branch", "is not on main's first-parent line (at "),
+    ("no commit", "QuantEcon/lectures has no commit"),
 ])
 def test_a_commit_that_is_not_on_main_is_refused(tmp_path, which, error):
+    """Only main's first-parent line: a commit of a branch merged into main is
+    an ancestor of main, but main never held its state."""
     pool = tmp_path / "pool"
     pool.mkdir()
     git(pool, "init", "-q", "-b", "main")
@@ -285,9 +289,14 @@ def test_a_commit_that_is_not_on_main_is_refused(tmp_path, which, error):
     git(pool, "switch", "-q", "-c", "side", first)
     git(pool, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "a pull request not merged")
     side = git(pool, "rev-parse", "HEAD").strip()
+    git(pool, "switch", "-q", "-c", "merged", first)
+    git(pool, *GIT_ID, "commit", "-q", "--allow-empty", "-m", "a pull request merged with a merge commit")
+    merged = git(pool, "rev-parse", "HEAD").strip()
     git(pool, "switch", "-q", "main")
-    commit = {"main": git(pool, "rev-parse", "HEAD").strip(), "an ancestor": first, "a side branch": side,
-              "no commit": "0" * 40}[which]
+    git(pool, *GIT_ID, "merge", "-q", "--no-ff", "merged", "-m", "Merge pull request #95")
+    commit = {"main": git(pool, "rev-parse", "HEAD~1").strip(), "an ancestor": first,
+              "the merge": git(pool, "rev-parse", "HEAD").strip(), "a side branch": side,
+              "a merged side branch": merged, "no commit": "0" * 40}[which]
 
     res, _ = run_script(step("deliver", "Refuse a commit that is not on main")["run"],
                         {"COMMIT": commit, "GITHUB_SHA": "main's"}, tmp_path, cwd=pool)
@@ -791,6 +800,28 @@ def test_the_volume_hold_refuses_a_large_delivery_unless_a_dispatch_releases_it(
     assert got == outputs
     assert "the volume hold" in res.stdout and "more than 0" in res.stdout
     assert ("refusal.json" in os.listdir(repo.root)) == ("refused" in outputs)
+    if outputs == {"changed": "true"}:
+        assert (repo.root / "overrides.txt").read_text(encoding="utf-8").startswith("release-hold: it writes ")
+
+
+@pytest.mark.parametrize("ready, line", [
+    ({"kind": "fold", "why": "aaaaaaa comes first: folded", "edited": None}, "fold-earlier: aaaaaaa comes first: folded"),
+    ({"kind": "rewritten", "why": "main was rewritten", "edited": None}, "fold-earlier: main was rewritten"),
+    ({"kind": "head", "why": "x", "edited": {"files": ["lectures/kalman.md"], "commits": []}},
+     "overwrite-edits: delivered over the series' edits to lectures/kalman.md"),
+    ({"kind": "head", "why": "x", "edited": None}, None),
+])
+def test_each_override_the_dispatch_used_is_recorded_for_the_pull_request_and_the_notice(make_repo, tmp_path,
+                                                                                       fake_uv_script, ready, line):
+    repo = dp_repo(make_repo)
+    series, _ = series_checkout(repo, "dp")
+    target, made_on = target_of(repo, series)
+    (repo.root / "ready.json").write_text(json.dumps({"decision": "deliver", **ready}), encoding="utf-8")
+
+    res, got = deliver_step(repo, pool_head(repo), made_on, fake_uv_script, tmp_path, BY_HAND="true")
+
+    assert res.returncode == 0 and got == {"changed": "true"}, res.stdout + res.stderr
+    assert (repo.root / "overrides.txt").read_text(encoding="utf-8") == (f"{line}\n" if line else "")
 
 
 # --------------------------------------------------------------------------- #
@@ -814,8 +845,14 @@ def staged_delivery(make_repo, tmp_path, fake_uv_script):
     return repo, series, target, at, made_on
 
 
-def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(make_repo, tmp_path, fake_uv_script):
+@pytest.mark.parametrize("live", [False, True])
+def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(make_repo, tmp_path, fake_uv_script, live):
+    """The commit is the same whatever the target. A target not named live
+    (the test double) names the pool pull request as code in its pull
+    request's title and body, so GitHub records no mention of it there;
+    the overrides a dispatch used are named in the body."""
     repo, series, target, at, made_on = staged_delivery(make_repo, tmp_path, fake_uv_script)
+    (repo.root / "overrides.txt").write_text("release-hold: it writes 12 pages, more than 10\n", encoding="utf-8")
     # Hooks an earlier step could have left in the clone: none may run while the token is in the step.
     leaked = tmp_path / "leaked"
     for hook in ("pre-commit", "commit-msg", "pre-push"):
@@ -828,6 +865,7 @@ def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(mak
     bin_dir, log, env = fake_gh(tmp_path)
     plan = plan_of(repo)
 
+    env["NOTICE_POOL_PRS"] = "QuantEcon/test-lecture-dp" if live else ""
     res, outputs = commit_step(repo, at, made_on, tmp_path, bin_dir, env)
 
     assert res.returncode == 0, res.stdout + res.stderr
@@ -845,10 +883,14 @@ def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(mak
     assert git(series, "rev-parse", f"refs/heads/{branch}").strip() == head
     made = calls(log)
     create = next(c for c in made if c.startswith("pr create"))
+    title = plan["title"] if live else "`QuantEcon/lectures#12`, tidy kalman (`QuantEcon/lectures#34`)"
+    assert plan["title"] == "QuantEcon/lectures#12, tidy kalman (QuantEcon/lectures#34)"
     assert create.startswith(f"pr create -R QuantEcon/test-lecture-dp --base main --head {branch} --title "
-                             f"{plan['title']} --body-file")
+                             f"{title} --body-file")
     body = json.loads(next(c for c in made if c.startswith("BODY "))[len("BODY "):])
-    assert f"QuantEcon/lectures@{at} (QuantEcon/lectures#34)" in body
+    ref = "QuantEcon/lectures#34" if live else "`QuantEcon/lectures#34`"
+    assert f"QuantEcon/lectures@{at} ({ref})" in body
+    assert "Made by hand, with overrides:\n- release-hold: it writes 12 pages, more than 10\n" in body
     assert "project-monorepo" not in body and not re.search(r"(?<![\w/.-])#\d", body)
 
 
@@ -1090,6 +1132,13 @@ def test_only_a_target_named_live_notifies_the_pool_pull_request(tmp_path, live,
     _, made = notice_step(tmp_path, {"kind": "hold", "why": "x"}, REPOSITORY=target, NOTICE_POOL_PRS=live)
     assert made == (f"run --script tools/relay-check notice dp {target} --commit {SHA}" + (" --pool-pr" if pool_pr else "")
                     + " --kind hold --why x")
+
+
+def test_a_delivery_names_the_overrides_it_was_made_with_in_its_notice(tmp_path):
+    (tmp_path / "overrides.txt").write_text("release-hold: it writes 12 pages\nfold-earlier: folded\n", encoding="utf-8")
+    _, made = notice_step(tmp_path, None, MERGED="a" * 40, URL="u")
+    assert made == (f"{NOTICE} --kind delivered --plan plan.json --merged {'a' * 40} --pull-request u "
+                    "--override release-hold: it writes 12 pages --override fold-earlier: folded")
 
 
 def test_no_target_is_live_yet():

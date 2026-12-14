@@ -31,7 +31,9 @@ name: relay
 #            is no longer on main and no run can count from it, a delivery
 #            from the pool at `commit`, from which the next are counted) and
 #            `overwrite-edits` (delivered over edits made in the series since
-#            the last delivery).
+#            the last delivery). Each override a delivery was made with is
+#            named in its pull request and its notice, which is posted even
+#            when no lecture text changed.
 #
 # WHAT IS OWED: `tools/relay-check queue` reads the target's last delivery
 # (the newest commit on its main that carries the trailer, has one parent,
@@ -59,7 +61,9 @@ name: relay
 #            target, so an earlier delivery that failed or was cancelled
 #            comes first (it waits, green, for the next run), and a commit
 #            delivered already is skipped.
-#   deliver  checks the commit is on main; runs `tools/relay deliver`, which
+#   deliver  checks the commit is on main's first-parent line (a squash or a
+#            merge that landed there, never a commit of a branch merged into
+#            it, whose state main never held); runs `tools/relay deliver`, which
 #            transforms the pool at the commit (`--at`, so the tools are
 #            main's and the pool the commit's), lints the tree (a refusal
 #            writes nothing), overlays it on the checkout (writing its files,
@@ -346,8 +350,11 @@ jobs:
             echo "::error::QuantEcon/lectures has no commit $COMMIT"
             exit 1
           fi
-          if ! git merge-base --is-ancestor "$COMMIT" HEAD; then
-            echo "::error::$COMMIT is not on main (at $GITHUB_SHA): only a merged pool state is delivered"
+          # On main's first-parent line: a squash or a merge commit that landed on main, never a commit of a branch
+          # merged into it, whose state main never held. (grep reads to the end, so no early close of the pipe
+          # fails the pipeline under pipefail.)
+          if ! git rev-list --first-parent HEAD | grep -x "$COMMIT" > /dev/null; then
+            echo "::error::$COMMIT is not on main's first-parent line (at $GITHUB_SHA): only a merged pool state that landed on main is delivered, so dispatch the merge that brought it"
             exit 1
           fi
 
@@ -489,6 +496,19 @@ jobs:
             fi
             echo "::notice::the volume hold would hold it ($hold), and the dispatch releases it"
           fi
+          # Each override a person's dispatch used, one a line, named in the pull request and the notice (a delivery
+          # made by an override is noticed even when it changes no lecture text).
+          {
+            if [ -f ready.json ]; then
+              case "$(jq -r .kind ready.json)" in
+                fold|rewritten) echo "fold-earlier: $(jq -r .why ready.json)" ;;
+              esac
+              if [ "$(jq -r '.edited != null' ready.json)" = true ]; then
+                echo "overwrite-edits: delivered over the series' edits to $(jq -r '.edited.files | join(", ")' ready.json)"
+              fi
+            fi
+            if [ -n "$hold" ]; then echo "release-hold: $hold"; fi
+          } | tr -d '\r' > overrides.txt
           echo "Staged $(echo "$staged" | wc -l | tr -d ' ') paths, the ones the delivery names."
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
@@ -547,8 +567,26 @@ jobs:
             echo "branch=$branch"
           } >> "$GITHUB_OUTPUT"
           git -C target push -q origin "$branch"
+          # A target not named live (the test double) names the pool pull request as code in its pull request's
+          # title and body, which GitHub does not link, so a test delivery adds no mention there. The commit's
+          # title and trailer still name it in full: they are what lands on the series' main, which the watch and
+          # the editions' sync read.
+          live=""
+          for t in $NOTICE_POOL_PRS; do
+            if [ "$t" = "$REPOSITORY" ]; then live=yes; fi
+          done
+          ref=${pr:+QuantEcon/lectures#$pr}
+          if [ -z "$live" ]; then
+            title=$(sed -E 's|QuantEcon/lectures#[0-9]+|`&`|g' <<< "$title")
+            ref=${ref:+\`$ref\`}
+          fi
           {
-            echo "The relay's delivery of the site \`$SITE\` from QuantEcon/lectures@$COMMIT${pr:+ (QuantEcon/lectures#$pr)}: the series' \`lectures/\` tree as the pool holds it at that commit, overlaid on \`main\` at $MADE_ON. $written files written and $deleted deleted (only files the last record, \`.relay/delivered.json\`, lists), in one commit recorded under the monorepo commit's author."
+            echo "The relay's delivery of the site \`$SITE\` from QuantEcon/lectures@$COMMIT${ref:+ ($ref)}: the series' \`lectures/\` tree as the pool holds it at that commit, overlaid on \`main\` at $MADE_ON. $written files written and $deleted deleted (only files the last record, \`.relay/delivered.json\`, lists), in one commit recorded under the monorepo commit's author."
+            if [ -s overrides.txt ]; then
+              echo
+              echo "Made by hand, with overrides:"
+              sed 's/^/- /' overrides.txt
+            fi
             echo
             echo "Made by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, which merges it by rebase while \`main\` is still $MADE_ON."
           } > pr-body.md
@@ -804,6 +842,10 @@ jobs:
             set -- --kind "$kind" --why "the slot failed ($kind): its log says where"
           elif [ -n "$MERGED" ]; then
             set -- --kind delivered --plan plan.json --merged "$MERGED" --pull-request "$URL"
+            # Each override the dispatch used is named, and noticed even when no lecture text changed.
+            if [ -f overrides.txt ]; then
+              while IFS= read -r line; do set -- "$@" --override "$line"; done < overrides.txt
+            fi
           else
             echo "No notice: nothing was delivered, and nothing refused"
             exit 0
