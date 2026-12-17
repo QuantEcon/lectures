@@ -69,6 +69,10 @@ rulings:
     set: {year: '1985'}
     because: 'owner''s ruling of 2026-11-02 (QuantEcon/project-monorepo#10): the full title, with the year kept at 1985 (1987 is the paperback); re-sealed 2026-11-23, when intermediate''s copy took the result (QuantEcon/lecture-python.myst#1140)'
     seal: {intro: ac0c02587b4d71db, intermediate: 26992dc65b708457, advanced: ac0c02587b4d71db, jax: ac0c02587b4d71db}
+  jacobs1975difficulty:
+    take: intermediate
+    because: 'rule: one copy has more fields (#10): intermediate''s adds the issue number and the pages (Economic Inquiry 13(3), 337-360, as in the publisher''s record, Crossref 10.1111/j.1465-7295.1975.tb00253.x), with the title''s capitals and the fuller given names; advanced''s `month` is not imported, as the manual has no month; ruled 2026-12-17, when info_projection, the one lecture that cites it, moved to intermediate (QuantEcon/lecture-python.myst#1161, QuantEcon/lecture-python-advanced.myst#433)'
+    seal: {intermediate: a86e9058d0f4fd92, advanced: 6212c21ae196f5ab}
   kemeny1956generalization:
     take: advanced
     drop: [publisher]
@@ -79,6 +83,10 @@ rulings:
     set: {publisher: MIT Press}
     because: 'rule: the same fact written two ways (#10): the fuller given names, and "MIT Press" over "The MIT Press"; re-sealed 2026-11-22, when advanced''s copy took the result (QuantEcon/lecture-python-advanced.myst#420)'
     seal: {intro: 48fe30fec593fbab, intermediate: 48fe30fec593fbab, advanced: c63920f7bd8c7767, jax: 48fe30fec593fbab}
+  LucasNeutrality1972:
+    take: advanced
+    because: 'rule: one copy is broken (#10): intermediate''s author "Lucas, Robert E., Jr." reads as the given name "Jr." with "Robert E." as the suffix, the error #10 records for this name, as BibTeX''s form is "Last, Jr, First"; advanced''s "Lucas, Jr., Robert E." is well formed, and the copies agree on every other field (Journal of Economic Theory 4(2), 103-124, as in the publisher''s record, Crossref 10.1016/0022-0531(72)90142-1); ruled 2026-12-17, when advanced''s new grossman_stiglitz cited it beside intermediate''s lucas_prescott_search (QuantEcon/lecture-python-advanced.myst#433)'
+    seal: {intermediate: a178b312efa25697, advanced: e01c968119e046a7}
   MarcetMarshall1992:
     take: intermediate
     set: {institution: Universitat Pompeu Fabra, type: Economics Working Paper}
@@ -101,11 +109,23 @@ rulings:
     drop: [url]
     because: 'rule: one copy has more fields (#10): advanced''s adds the DOI; its RePEc url is left out because the DOI exists (rule 9); re-sealed 2026-11-22, when advanced''s copy took the result (QuantEcon/lecture-python-advanced.myst#420)'
     seal: {intro: 61014964c2276bc7, intermediate: 61014964c2276bc7, advanced: 3d36111d3f983750, jax: 61014964c2276bc7}
+  sargent1973rational:
+    take: intermediate
+    because: 'rule: one copy has more fields (#10): intermediate''s adds the volume and the number (International Economic Review 14(2), 328-350, as in the publisher''s record, Crossref 10.2307/2525924), with the journal''s own capitals and the fuller given names; advanced''s "publisher = JSTOR" is left out, as an article does not print it and the manual says to remove it; ruled 2026-12-17, when info_projection moved to intermediate beside advanced''s cagan_rational_expectations (QuantEcon/lecture-python.myst#1161)'
+    seal: {intermediate: 494fe9b1179eb2de, advanced: 0cffed99457f621e}
+  sargent1976econometric:
+    take: intermediate
+    because: 'the copy of the series that cites it (info_projection, intermediate since QuantEcon/lecture-python.myst#1161), until the owner rules: each copy is right in part; intermediate''s has the fuller given names (Thomas J.) and no publisher, which an article does not print; advanced''s title ends ": A note", as RePEc''s record of the article has it and Crossref''s (10.1016/0304-3932(76)90046-5) does not; ruled 2026-12-17'
+    seal: {intermediate: 2233e62f7f3b219e, advanced: dc80ac07220e8966}
   sargent1989least:
     take: intro
     set: {editor: William Barnett and John Geweke and Karl Shell}
     because: 'style fix (#10, decision D3): the editors were separated by commas and a stray comma before "and", so BibTeX read one malformed name; the same three names, joined by "and" (rule 3); re-sealed 2026-11-22, when intro''s copy took the result (QuantEcon/lecture-python-intro#875)'
     seal: {intro: 1bcb74219e915562}
+  sargent2025macroeconomics:
+    take: intermediate
+    because: 'rule: cosmetic differences (#10): intermediate''s title braces {Lucas}, so the name keeps its capital in every series (advanced''s writes "lucas"), with the fuller given names; advanced''s publisher, "The University of Chicago Press Chicago, IL", is left out, as an article does not print it (Journal of Political Economy 133(11), 3390-3417, as in the publisher''s record, Crossref 10.1086/737999); ruled 2026-12-17, when info_projection, the one lecture that cites it, moved to intermediate (QuantEcon/lecture-python.myst#1161)'
+    seal: {intermediate: 0f6e07813f6e1ab5, advanced: b71f194db3fbf049}
   Spear_Srivastava_87:
     take: advanced
     drop: [url]
