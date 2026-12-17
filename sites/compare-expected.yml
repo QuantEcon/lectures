@@ -68,7 +68,25 @@
     A site's own pages live in sites/<key>/, and the build copies them into
     lectures/, where git has no history for them, so the theme shows no
     page-history link on them where the series' builds do; the lectures'
-    pages keep theirs. Whether the theme can follow a file's history across
-    such a move is QuantEcon/quantecon-book-theme#488 (the owner, 2026-12-03).
+    pages keep theirs. Once a series has cut over (its `cutover:` mark in
+    sync/manifest.yml), tools/stage-site maps each of them to its file in
+    sites/<key>/ (the theme's history_path_map, QuantEcon/project-monorepo#84),
+    so its history link names sites/<key>/<page>.md, not the series'
+    lectures/<page>.md, beside the series' earlier-history link (below).
   checks: [source-link]
   pages: [intro.html, status.html, troubleshooting.html, zreferences.html, about.html, about_jax.html]
+
+- reason: >-
+    A cut-over series' pages show their history from two repositories
+    (quantecon-book-theme 0.23.1; tools/stage-site sets the options for a
+    series marked `cutover:` in sync/manifest.yml; QuantEcon/project-monorepo#84):
+    this repository's commits from the cutover on, then the series'
+    repository's up to its frozen pin, with a link to each one's history of
+    the page. The series' own build has the first link alone, so the
+    second, to the series' repository at the pin (`earlier:` in the
+    source-link check), is new. Only that link is expected, and only at a
+    lecture's path in the series' repository: the page's own history link is
+    still compared as before, so one that drops or changes its path still
+    blocks.
+  checks: [source-link]
+  lines: '^earlier: lectures/[^/]+\.md$'

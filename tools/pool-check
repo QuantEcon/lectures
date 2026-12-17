@@ -118,6 +118,22 @@ since a site's staging reads them and nothing else does:
   over in ``sync/manifest.yml``, and ``path`` is relative to the series'
   ``lectures/`` and stays in it.
 
+A cut-over series' page-history snapshot is checked, since its site's builds
+read it and only warn when it is wrong:
+
+* ``history-snapshot`` — each series marked ``cutover:`` in
+  ``sync/manifest.yml`` has ``sync/history/<key>.json``
+  (``tools/promote --switch`` writes it; QuantEcon/project-monorepo#84), a
+  page-history snapshot (JSON, ``version: 1``, with a page in it, each entry
+  of the shape the theme's generator writes and its renderer reads: a full
+  SHA ``hash``, ``author`` and ``subject`` text, a whole-number
+  ``timestamp``) whose ``pin`` is the mark's pin and whose
+  ``repository_url`` is the manifest's repository
+  (``https://github.com/<repo>``). One at another pin would drop the commits
+  between the two from both of a page's histories, unseen, and an entry of
+  another shape stops the site's build. The check is tools/stage-site's,
+  which the build and the switch use too.
+
 The environment the sites are to build in, ``_base/update/environment.yml``,
 is checked against the lectures, so a package a lecture installs is never
 left to the newest release a build happens to find:
@@ -532,6 +548,23 @@ def check_old_paths(ledger_path: Path, series_keys, marks):
                 why = "repeats an earlier item"
             if why:
                 problems.append(("old-paths", f"{where}: `old_paths` item {n} {why}"))
+    return problems
+
+
+def check_history_snapshots(promote, marks):
+    """``history-snapshot``: each cut-over series' snapshot not at its mark's
+    pin, of its repository, or with an entry the theme cannot show
+    (tools/stage-site's ``snapshot_problem``, through promote), as ``(tag,
+    message)``."""
+    series = promote.manifest_series()
+    problems = []
+    for key, mark in marks.items():
+        path = promote.history_path(key)
+        why = promote.snapshot_problem(path, mark["pin"], (series.get(key) or {}).get("repo"))
+        if why:
+            problems.append(("history-snapshot", f"{path.relative_to(promote.REPO_ROOT).as_posix()} {why}: {key} is "
+                             f"cut over, and its site's pages list its own commits from this file; "
+                             f"`tools/promote --switch {key}` writes it"))
     return problems
 
 
@@ -1347,6 +1380,7 @@ def main(argv=None):
         held = holders_by_lecture(promote.LEDGER_PATH, marks, SITES_DIR)
         problems += check_doc_targets(POOL_DIR, lectures, promote.SITE_PAGES, series_keys, held, marks)
         problems += check_old_paths(promote.LEDGER_PATH, series_keys, marks)
+        problems += check_history_snapshots(promote, marks)
         sites, site_problems = check_sites(SITES_DIR, POOL_DIR, lectures, series_keys, consumers)
         problems += site_problems
         problems += check_ref_targets(SITES_DIR, POOL_DIR)
