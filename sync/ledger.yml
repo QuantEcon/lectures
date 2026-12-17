@@ -164,6 +164,16 @@ lectures/ak_aiyagari.md:
   rewrites:
   - from: _admonition/gpu.md
     to: _static/_shared/_admonition/gpu.md
+lectures/algebraic_equilibria.md:
+  canonical: advanced
+  sources:
+  - series: advanced
+    path: algebraic_equilibria.md
+    digest: fb9830cdc3132c352269d780dd62bd22e4e215c3c39f3d77d6f3bb899538f65c
+  promoted_at:
+    advanced: c600bd2369c8160b4e224a23b1f043153d4e6e52
+  assets: []
+  rewrites: []
 lectures/amss.md:
   canonical: advanced
   sources:
@@ -1130,6 +1140,16 @@ lectures/greek_square.md:
     intro: 7646400fc9f224e223aca03ff49ad5749d21497d
   assets: []
   rewrites: []
+lectures/grossman_stiglitz.md:
+  canonical: advanced
+  sources:
+  - series: advanced
+    path: grossman_stiglitz.md
+    digest: 62395faff24ebe0e60ae01dd479b12ca4d12f6fd79a5f65fcbf3bfc92256b03c
+  promoted_at:
+    advanced: c600bd2369c8160b4e224a23b1f043153d4e6e52
+  assets: []
+  rewrites: []
 lectures/growth_in_dles.md:
   canonical: advanced
   sources:
@@ -1408,13 +1428,13 @@ lectures/inflation_history.md:
   assets: []
   rewrites: []
 lectures/info_projection.md:
-  canonical: advanced
+  canonical: intermediate
   sources:
-  - series: advanced
+  - series: intermediate
     path: info_projection.md
-    digest: 0cc231bcfb35bcd7460e2b594e04696db8394d6236245b855abc39b686320b83
+    digest: c3435a2f2903c1262e4f3395acb12e1d724959a660e1d8b8375615b084c92b6c
   promoted_at:
-    advanced: 7b914d9a2b801da690ac685cc37d6818a133b08e
+    intermediate: ffae91ead111e2b6d59c9e9be3637f1be4c30243
   assets: []
   rewrites: []
 lectures/information_market_equilibrium.md:
@@ -2577,6 +2597,16 @@ lectures/newtons_method.md:
   rewrites:
   - from: _admonition/gpu.md
     to: _static/_shared/_admonition/gpu.md
+lectures/noisy_rational_expectations.md:
+  canonical: advanced
+  sources:
+  - series: advanced
+    path: noisy_rational_expectations.md
+    digest: 791ea709df1215fe7419fe8f0dd067d3f8211f521758b9ee2c527f7bfd2556db
+  promoted_at:
+    advanced: c600bd2369c8160b4e224a23b1f043153d4e6e52
+  assets: []
+  rewrites: []
 lectures/numba.md:
   canonical: programming
   sources:
@@ -2914,7 +2944,7 @@ lectures/pandas_panel.md:
     digest: d5b78e21062cf1a3a89c99a6df8915a350c26eb7b4210aedc4f781e1efa825da
   promoted_at:
     programming: 4750fb9dcd28a8ac149e62386eeb372c9407a196
-    intermediate: 5480b56c3296a0e4b40e18b2a7d3fa14139115f0
+    intermediate: ffae91ead111e2b6d59c9e9be3637f1be4c30243
   assets:
   - _static/pandas_panel/venn_diag.png
   rewrites:
@@ -3562,6 +3592,16 @@ lectures/simple_linear_regression.md:
     digest: 1d477c465767cf5e19d226cd34e35c5b27e743b976e32f82d7b57d8bb07fc59c
   promoted_at:
     intro: 7646400fc9f224e223aca03ff49ad5749d21497d
+  assets: []
+  rewrites: []
+lectures/single_judge.md:
+  canonical: advanced
+  sources:
+  - series: advanced
+    path: single_judge.md
+    digest: 931552faa8721f7f1b216a3bf0c1a27b5c8c0cc0cc0db22d90abf49534f48809
+  promoted_at:
+    advanced: c600bd2369c8160b4e224a23b1f043153d4e6e52
   assets: []
   rewrites: []
 lectures/sir_model.md:
