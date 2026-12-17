@@ -115,7 +115,7 @@ rulings:
     seal: {intermediate: 494fe9b1179eb2de, advanced: 0cffed99457f621e}
   sargent1976econometric:
     take: intermediate
-    because: 'the copy of the series that cites it (info_projection, intermediate since QuantEcon/lecture-python.myst#1161), until the owner rules: each copy is right in part; intermediate''s has the fuller given names (Thomas J.) and no publisher, which an article does not print; advanced''s title ends ": A note", as RePEc''s record of the article has it and Crossref''s (10.1016/0304-3932(76)90046-5) does not; ruled 2026-12-17'
+    because: 'owner''s ruling of 2026-12-17 (QuantEcon/lectures#199): intermediate''s copy as it is, the copy of the series that cites it (info_projection, intermediate since QuantEcon/lecture-python.myst#1161); its title has no ": A note", as Crossref''s record of the article (10.1016/0304-3932(76)90046-5) has it, where RePEc''s record and advanced''s copy end the title with ": A note"; it also has the fuller given names (Thomas J.) and no publisher, which an article does not print'
     seal: {intermediate: 2233e62f7f3b219e, advanced: dc80ac07220e8966}
   sargent1989least:
     take: intro
