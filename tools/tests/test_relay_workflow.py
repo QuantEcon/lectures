@@ -852,7 +852,10 @@ def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(mak
     request's title and body, so GitHub records no mention of it there;
     the overrides a dispatch used are named in the body."""
     repo, series, target, at, made_on = staged_delivery(make_repo, tmp_path, fake_uv_script)
-    (repo.root / "overrides.txt").write_text("release-hold: it writes 12 pages, more than 10\n", encoding="utf-8")
+    # A fold's why quotes a pool commit's subject, which must link and close nothing in the series' repository.
+    (repo.root / "overrides.txt").write_text("release-hold: it writes 12 pages, more than 10\n"
+                                             "fold-earlier: 0b27fb4 (Fixes #12: kalman (#91) by @ada) comes first\n",
+                                             encoding="utf-8")
     # Hooks an earlier step could have left in the clone: none may run while the token is in the step.
     leaked = tmp_path / "leaked"
     for hook in ("pre-commit", "commit-msg", "pre-push"):
@@ -891,7 +894,9 @@ def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(mak
     ref = "QuantEcon/lectures#34" if live else "`QuantEcon/lectures#34`"
     assert f"QuantEcon/lectures@{at} ({ref})" in body
     assert "Made by hand, with overrides:\n- release-hold: it writes 12 pages, more than 10\n" in body
+    assert "- fold-earlier: 0b27fb4 (Fixes #\u206012: kalman (#\u206091) by @\u2060ada) comes first\n" in body
     assert "project-monorepo" not in body and not re.search(r"(?<![\w/.-])#\d", body)
+    assert not re.search(r"(?<![\w/.-])@\w", body)
 
 
 def test_a_failed_push_still_names_the_branch_for_the_cleanup(make_repo, tmp_path, fake_uv_script):

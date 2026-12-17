@@ -381,6 +381,24 @@ def test_a_last_delivery_from_a_merged_branch_is_no_rewrite_of_main(relay):
     res = relay.run("ready", "dp", TARGET, "--target-dir", str(relay.target), "--commit", a, "--by-hand", "--fold")
 
     assert res.returncode == 2 and "is on main and not before" in res.stderr and "rewritten" not in res.stderr
+    # The way out it names: the merge that brought the delivered commit onto main, with fold-earlier.
+    assert f"the merge that brought {side[:7]} onto main" in res.stderr
+    merge = git(relay.root, "rev-parse", "HEAD").strip()
+    out = relay.ready(merge, "--by-hand", "--fold")
+    assert (out["decision"], out["kind"]) == ("deliver", "fold"), out
+
+
+def test_a_checkout_behind_the_last_delivery_reads_it_as_delivered(relay):
+    """A re-run of an older run's plan job checks out that run's commit,
+    behind the last delivery's pool commit: through is delivered, and main
+    was not rewritten (no red run steering a person to fold-earlier)."""
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    b = relay.merge("lqcontrol (#92)", relay.edit_lecture("lqcontrol", "More."))
+    relay.deliver(b)
+    git(relay.root, "checkout", "-q", "--detach", a)
+
+    assert relay.queue()["state"] == "delivered"
 
 
 def test_a_dispatchs_overrides_do_nothing_without_by_hand(relay):

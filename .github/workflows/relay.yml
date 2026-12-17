@@ -585,7 +585,11 @@ jobs:
             if [ -s overrides.txt ]; then
               echo
               echo "Made by hand, with overrides:"
-              sed 's/^/- /' overrides.txt
+              # Each line as tools/relay-check's cell() writes it: an override's why can quote a pool commit's
+              # subject ("Fixes #12 (#91)", say), which here, in the series' own repository, would link or close
+              # its issues; a word joiner after each @ and # (and inside each ://) leaves nothing GitHub reads.
+              jq -Rr '[splits("\\s+") | select(. != "")] | join(" ") | gsub("\\|"; "\\|") | gsub("<"; "&lt;")
+                | gsub("(?<c>[@#])(?=\\S)"; "\(.c)\u2060") | gsub("://"; ":\u2060//") | "- " + .' overrides.txt
             fi
             echo
             echo "Made by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, which merges it by rebase while \`main\` is still $MADE_ON."

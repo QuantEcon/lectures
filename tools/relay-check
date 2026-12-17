@@ -1227,7 +1227,9 @@ def queue(site, target, target_dir: Path, through, since=None, first=False, hold
     if d is None and since is None:
         result["state"] = "none"
         return result
-    if d is not None and left_main(d["pool"]):
+    # A checkout behind the last delivery (a re-run of an older run, whose HEAD is that run's commit): through
+    # comes before the delivered pool commit, so it is delivered, and main was not rewritten.
+    if d is not None and left_main(d["pool"]) and not (known(d["pool"]) and is_ancestor(through, d["pool"])):
         raise CheckError(rewritten(d["pool"], through))
     after = pool_sha(d["pool"] if d else since)
     if d is not None:
@@ -1302,7 +1304,11 @@ def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, ove
         raise CheckError(rewritten(pool, commit))
     if not rewrite and not is_ancestor(pool, commit):
         raise CheckError(f"the last delivery's pool commit {pool[:7]} is on main and not before {commit[:7]}, "
-                         "which is on main's first-parent line after it: the pool's history cannot be read")
+                         "which is on main's first-parent line after it: the pool's history cannot be read (the "
+                         "last delivery was made from a commit off main's first-parent line); to go on, dispatch "
+                         f"by hand, with fold-earlier, the merge that brought {pool[:7]} onto main (or a later commit "
+                         "on main's first-parent line): it delivers the pool at that commit, after the check before "
+                         "it, and the queue counts from there")
     out["edited"] = edited_since(target_dir, d["sha"])
     if out["edited"] and not (by_hand and overwrite):
         return decide("refuse", "edited", edited_text(target, d, out["edited"]))
