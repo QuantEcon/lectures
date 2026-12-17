@@ -144,14 +144,19 @@ closing keywords removed, with a colon after them too, or ending a
 hyphenated word before a reference, and each bare ``#N`` written
 ``QuantEcon/lectures#N``); its message, the title, a blank line and the
 trailer ``Relayed-from: QuantEcon/lectures@<sha> (QuantEcon/lectures#N)``;
-and its author, the monorepo commit's, with its date. It makes no commit:
+and its author, the monorepo commit's, with its date; and ``volume``, the
+pages it writes and deletes and whether it changes lecture text (a
+``lectures/**/*.md`` or ``_toc.yml``, the paths the editions' sync acts on),
+with ``hold``: with ``--hold-over N``, why the volume hold holds it (it
+deletes a page, or writes more than N), which the workflow refuses unless a
+person releases it; the delivery is still written. It makes no commit:
 the workflow does, and opens the pull request.
 
 Usage
 -----
     tools/relay transform SITE --out DIR [--at COMMIT] [--base DIR [--base-at REV]]
     tools/relay diff SITE [--at COMMIT] [--base DIR [--base-at REV]] [--against DIR [--at COMMIT --delivered REV]] [--strict] [--json FILE]
-    tools/relay deliver SITE --into DIR --at COMMIT [--base-at REV] [--plan FILE]
+    tools/relay deliver SITE --into DIR --at COMMIT [--base-at REV] [--plan FILE] [--hold-over N]
 
 ``--at COMMIT`` reads the pool, the sites and the ledger at a commit of
 this repository instead of the working tree. ``--base-at REV`` reads the
@@ -926,6 +931,30 @@ MERGE_PR_RE = re.compile(r"^Merge pull request #(\d+) ")
 # address, which the page fetches when it runs): a markdown link, a quoted string in code.
 PATTERN_KINDS = ("link", "code-str", "url")
 LINT_RULES = ("missing", "prefix", "contents", "shared", "cite")
+# A page of the series: a lecture or one of the site's own, at the top of lectures/.
+PAGE_RE = re.compile(r"lectures/[^/]+\.md")
+
+
+def volume(written, deleted, hold_over=None) -> dict:
+    """How much of the series a delivery changes, and whether it is held
+    (the volume hold of QuantEcon/project-monorepo#81): ``pages`` written
+    and ``deleted_pages``, each a page at the top of ``lectures/``;
+    ``text`` when it writes or deletes any ``lectures/**/*.md`` or
+    ``lectures/_toc.yml``, the paths the editions' translation sync acts on
+    (a figure-only delivery changes no text); and ``hold``, why it is held,
+    or None: with ``hold_over`` N, a delivery that deletes a page, or
+    writes more than N, is held."""
+    pages = [p for p in written if PAGE_RE.fullmatch(p)]
+    gone = [p for p in deleted if PAGE_RE.fullmatch(p)]
+    text = any(p.startswith("lectures/") and (p.endswith(".md") or p == "lectures/_toc.yml")
+               for p in list(written) + list(deleted))
+    reasons = []
+    if hold_over is not None:
+        if gone:
+            reasons.append(f"it deletes {len(gone)} page{'s' if len(gone) != 1 else ''} ({', '.join(gone)})")
+        if len(pages) > hold_over:
+            reasons.append(f"it writes {len(pages)} pages, more than {hold_over}")
+    return {"pages": pages, "deleted_pages": gone, "text": text, "hold": "; ".join(reasons) or None}
 
 
 def neutralise(title: str) -> str:
@@ -1390,6 +1419,9 @@ def build_parser():
     v.add_argument("--base-at", metavar="REV", help="read the base from --into's history at REV, the commit the "
                    "delivery is made on, not its working tree")
     v.add_argument("--plan", type=Path, help="write what was done, and the commit to make, as JSON")
+    v.add_argument("--hold-over", type=int, metavar="N", help="the volume hold: the plan's `hold` says why a "
+                   "delivery that deletes a page, or writes more than N, is held (it is still written: the "
+                   "workflow refuses it)")
     return p
 
 
@@ -1413,7 +1445,8 @@ def deliver(args, tmp: Path) -> int:
     plan = {"site": args.site, "pool_commit": sha_, "made_on": base_commit, **message, "author": meta["author"],
             "editions": checked,
             "lint": [{"rule": r, "path": f"lectures/{p}", "detail": d} for r, p, d in problems],
-            "changed": False, "written": [], "deleted": [], "record": False, "unchanged": 0, "paths": []}
+            "changed": False, "written": [], "deleted": [], "record": False, "unchanged": 0, "paths": [],
+            "volume": volume([], []), "hold": None}
     print(f"relay deliver {args.site}: the pool at {sha_[:7]} into {args.into}"
           + (f", made on {base_commit[:7]}" if base_commit else ""))
     print("prefixes checked against the delivered _config.yml" + ("" if not checked else ", and the live _config.yml of "
@@ -1428,6 +1461,8 @@ def deliver(args, tmp: Path) -> int:
         plan["changed"] = bool(plan["written"] or plan["deleted"] or plan["record"])
         # The exact set of paths the commit holds, which the workflow stages, ignored or not, and checks.
         plan["paths"] = sorted(plan["written"] + plan["deleted"] + ([RECORD] if plan["record"] else []))
+        plan["volume"] = volume(plan["written"], plan["deleted"], args.hold_over)
+        plan["hold"] = plan["volume"].pop("hold")
         for heading, rows in (("Written", plan["written"]), ("Deleted (the last record lists them)", plan["deleted"])):
             if rows:
                 print(f"\n{heading}:")
@@ -1438,6 +1473,8 @@ def deliver(args, tmp: Path) -> int:
             + ("; the record written" if plan["record"] else "") if plan["changed"]
             else f"nothing to deliver: the series already holds the tree ({plan['unchanged']} files)"))
         print(f"title: {plan['title']}\nauthor: {meta['author']['name']} <{meta['author']['email']}>")
+        if plan["hold"]:
+            print(f"held by the volume hold: {plan['hold']}")
     if args.plan:
         args.plan.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     return 1 if problems else 0

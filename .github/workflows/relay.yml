@@ -10,79 +10,151 @@ name: relay
 # The design is QuantEcon/project-monorepo#81's (sections 3 and 4, and the
 # technical defaults A9 to A12, accepted on 6 December 2026).
 #
-# WHAT A RUN DOES, for the site, target and commit it is given:
-#   target   refuses a run off main, a commit that is not a full SHA, and a
-#            site and target that are not a pair in TARGETS, before anything
-#            else runs (no token is minted for a refused run).
-#   deliver  checks the commit is on main; clones the target at its main,
-#            M; runs `tools/relay deliver`, which transforms the pool at the
-#            commit (`--at`, so the tools are main's and the pool the
-#            commit's), lints the tree (a refusal writes nothing and fails
-#            the run), overlays it on the checkout (writing its files, and
-#            deleting only the files the last record, .relay/delivered.json,
-#            lists and the tree lacks) and writes the new record. It stages
-#            exactly the paths the tool names (`paths` in its plan), with
-#            `git add -f`, so a file the target's .gitignore matches is
-#            committed too, and refuses the delivery unless what is staged is
-#            those paths and nothing else in the checkout changed. A delivery
-#            that changes nothing ends there, green, with no token minted and
-#            no pull request (E5). Otherwise it mints the App's token for the
-#            target alone, commits as the monorepo commit's author (committer
-#            the App), pushes a branch and opens the pull request, with the
-#            neutralised title (closing keywords removed, `#N` written
-#            QuantEcon/lectures#N: A11) and no labels, and merges it by
-#            rebase only while the target's main is still M (A12): if main
-#            moved, it closes the pull request and fails, and a new dispatch
-#            makes the delivery again on the new main. After the merge call
-#            it reads the pull request again, with retries, and takes its
-#            merge commit only once GitHub says it is merged; it closes a
-#            pull request only when GitHub says it is not. Then
-#            `tools/relay diff --delivered M --strict` checks a fresh
-#            checkout from GitHub of the merged commit (or, for nothing
+# TWO WAYS A RUN STARTS:
+#   a push to main (a merged pool pull request, or any other commit that
+#            lands there): every target in TARGETS gets the deliveries it is
+#            owed, through the pushed commit, one per pool commit, oldest
+#            first, each by its own slot of the matrix below. The trigger is
+#            `push`, not `pull_request: closed`: a pull_request run's ref is
+#            refs/pull/N/merge, so the lectures-app environment (main alone)
+#            would refuse it its secrets, and a run of the pull request's own
+#            workflow file is never given them. A push run runs main's code
+#            alone, and sees every commit that lands on main, a direct push
+#            included; the pool pull request is read from the commit's
+#            subject, as the trailer reads it.
+#   a dispatch, by a person, from main: delivers exactly `commit` to the
+#            pair it names. The first delivery to a target is made this way
+#            (E1), and so is each override: `release-hold` (the volume hold),
+#            `fold-earlier` (the undelivered commits before `commit` folded
+#            into its delivery, past one the lint refused; and, when main
+#            was rewritten since the last delivery, so that its pool commit
+#            is no longer on main and no run can count from it, a delivery
+#            from the pool at `commit`, from which the next are counted) and
+#            `overwrite-edits` (delivered over edits made in the series since
+#            the last delivery). Each override a delivery was made with is
+#            named in its pull request and its notice, which is posted even
+#            when no lecture text changed.
+#
+# WHAT IS OWED: `tools/relay-check queue` reads the target's last delivery
+# (the newest commit on its main that carries the trailer, has one parent,
+# names the App as committer, is the merge commit of a pull request the App
+# merged, as GitHub records it, and whose tree holds the record,
+# .relay/delivered.json, of the site: a probe with the trailer and no record
+# is none), lists the pool commits on main after the one its trailer names
+# that reach the site (tools/affected-sites) and each that changes the
+# ledger, sync/ledger.yml (on no site for tools/affected-sites, since no
+# build reads it, but tools/relay reads it to make the delivered text and
+# asset paths), and makes each delivery in turn in a scratch worktree of the
+# target, as a slot makes it, dropping each that changes nothing (a nightly
+# pin reaches dp's build and changes nothing the relay delivers; a ledger
+# change may touch another site's lectures alone). A target with no delivery
+# yet is owed nothing until its first, by hand; a site with no `cutover:`
+# mark in sync/manifest.yml is never delivered to, so a live series listed
+# before its switch gets nothing.
+#
+# WHAT A SLOT DOES, for the site, target and commit it is given (one pool
+# commit; slots run one at a time, in order):
+#   ready    `tools/relay-check ready`, read live from the target's main, M:
+#            the check before each delivery (the owner's decision of
+#            10 December 2026: if anything under the series' lectures/ or
+#            .relay/ differs from the last delivery, by content, nothing is
+#            delivered and the slot refuses: a change undone since is none),
+#            and its place in the queue: a slot from a push delivers its
+#            commit only as the oldest undelivered commit that changes the
+#            target, so an earlier delivery that failed or was cancelled
+#            comes first (it waits, green, for the next run), and a commit
+#            delivered already is skipped.
+#   deliver  checks the commit is on main's first-parent line (a squash or a
+#            merge that landed there, never a commit of a branch merged into
+#            it, whose state main never held); runs `tools/relay deliver`, which
+#            transforms the pool at the commit (`--at`, so the tools are
+#            main's and the pool the commit's), lints the tree (a refusal
+#            writes nothing), overlays it on the checkout (writing its files,
+#            and deleting only the files the last record lists and the tree
+#            lacks) and writes the new record. It stages exactly the paths
+#            the tool names (`paths` in its plan), with `git add -f`, so a
+#            file the target's .gitignore matches is committed too, and
+#            refuses the delivery unless what is staged is those paths and
+#            nothing else in the checkout changed. A delivery that changes
+#            nothing ends there, green, with no token minted and no pull
+#            request (E5). The volume hold: a delivery that deletes a page,
+#            or writes more than HOLD_OVER pages, is refused unless a person
+#            dispatched it with `release-hold`. Otherwise it mints the App's
+#            token for the target alone, commits as the monorepo commit's
+#            author (committer the App), pushes a branch and opens the pull
+#            request, with the neutralised title (closing keywords removed,
+#            `#N` written QuantEcon/lectures#N: A11) and no labels, and
+#            merges it by rebase only while the target's main is still M
+#            (A12): if main moved, it closes the pull request and refuses,
+#            and the next run makes the delivery again on the new main.
+#            After the merge call it reads the pull request again, with
+#            retries, and takes its merge commit only once GitHub says it is
+#            merged; it closes a pull request only when GitHub says it is
+#            not. Then `tools/relay diff --delivered M --strict` checks a
+#            fresh checkout from GitHub of the merged commit (or, for nothing
 #            delivered, of M), never the working tree the delivery wrote,
 #            against the relay of the pool at the commit, and fails the run
 #            on any difference. The run's summary gives each step's outcome.
+#   notice   `tools/relay-check notice`: a delivery that changes lecture text
+#            (a delivered lectures/**/*.md or _toc.yml, which the editions'
+#            sync acts on; a figure-only delivery posts none), and each
+#            refusal, with why and how to deliver it, go to the target's
+#            notice issue in this repository (opened by its first notice)
+#            and, for a target NOTICE_POOL_PRS names (a live series; none
+#            yet), to the merged pool pull request: opt-in, so a target not
+#            named, the test double among them, never comments on a pool pull
+#            request, and names it as code, which GitHub does not link. A
+#            notice posted already for the same target, commit and kind (a
+#            comment by the workflow holding its marker) is not posted again.
+#
+# A REFUSAL IS A RESULT, NOT A FAILURE, ON A PUSH: the check before each
+# delivery, the lint, the volume hold and a moved main each refuse by design.
+# On a push run the slot says so (a warning, the summary and the notice)
+# and stays green, since all-checks counts every push run on main, and a
+# designed refusal says nothing about the pushed commit; the morning check
+# (relay-check.yml's pending job) fails while a delivery is owed. On a
+# dispatch a refusal fails the run, for the person who asked. Anything else
+# that stops a slot (a tool's error, a pull request GitHub cannot merge, the
+# check after the merge) fails it, on either.
 #
 # WHERE IT DELIVERS: TARGETS below, a fixed list of site=owner/name pairs
 # (A10). It starts with the test double alone, dp=QuantEcon/test-lecture-dp,
 # for the end-to-end test (#81's design, section 7, E1 to E11). A live series
 # joins the list only by a change to this file, once the owner has set its
 # repository up for deliveries (its ruleset and the App's bypass: A12, and
-# the design's B2 to B7).
-#
-# THE TRIGGER is a person, by dispatch, from main. The design runs every
-# step on the test double first, so the trigger on a merged pool pull request
-# is left out until those steps pass. When it comes it needs: the merge
-# commit as `commit`, the sites the pull request reaches (tools/affected-sites)
-# with a target each, the volume hold, the notices back to the pull request,
-# the dispatch watch, and redelivery from the trailer. Its shape:
-#
-#   pull_request:
-#     types: [closed]
-#     branches: [main]
-#
-# with the jobs run only for a merged pull request.
+# the design's B2 to B7); it is delivered to only once its site has a
+# `cutover:` mark, and from its first delivery, made by hand.
 #
 # THE TOKEN is minted from the App's two secrets, which are in the
 # lectures-app environment (admitting main alone; the deliver job declares
 # it), for the one target repository, with contents and pull-requests write
 # (A10), only once there is something to deliver, and after every step that
-# runs this repository's code but the check after the merge. It reaches git
-# through the step's environment, never a file or the command line. The
-# clone and the fetches of the target are anonymous (each target is public).
+# runs this repository's code but the check after the merge and the notice.
+# It reaches git through the step's environment, never a file or the command
+# line. The clones and the fetches of the target are anonymous (each target
+# is public).
 #
-# PERMISSIONS: none at the top. The target job has none; the deliver job
-# reads this repository. Every input reaches a script through `env:`, never
-# written into its text.
+# PERMISSIONS: none at the top. The plan job reads this repository, and
+# GITHUB_TOKEN reads the target's public pull requests and commits through
+# the API (the proof of the last delivery). The deliver job reads this
+# repository and writes its issues and pull requests' comments (issues and
+# pull-requests: write, for the notices alone: the target's notice issue,
+# and a comment on the merged pool pull request);
+# GITHUB_TOKEN reaches only the steps that read the API or post a notice,
+# never one that holds the App's token. Every input reaches a script through
+# `env:`, never written into its text.
 #
-# CONCURRENCY: one group per target, never cancelled, and every waiting run
-# kept in order (`queue: max`: up to 100 pending runs, first in, first out),
-# so deliveries to one repository are made one at a time, in the order they
-# were dispatched.
+# CONCURRENCY: one group for every run, never cancelled, and every waiting
+# run kept in order (`queue: max`: up to 100 pending runs, first in, first
+# out), so no two runs deliver at once and the runs go in the order they
+# started; within a run the slots go one at a time (`max-parallel: 1`), and
+# a slot that runs out of order only waits.
 
-run-name: relay ${{ inputs.site }} to ${{ inputs.target }} at ${{ inputs.commit }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('relay {0} to {1} at {2}', inputs.site, inputs.target, inputs.commit) || format('relay after {0}', github.sha) }}
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       site:
@@ -98,11 +170,26 @@ on:
         description: 'The QuantEcon/lectures commit delivered: a full SHA on main'
         required: true
         type: string
+      release-hold:
+        description: 'Deliver it though the volume hold holds it (it deletes a page, or writes more than HOLD_OVER)'
+        required: false
+        type: boolean
+        default: false
+      fold-earlier:
+        description: 'Fold the undelivered commits before it into its delivery (past one the lint refused, or after main was rewritten)'
+        required: false
+        type: boolean
+        default: false
+      overwrite-edits:
+        description: "Deliver it over edits made in the series' lectures/ since the last delivery"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
-  group: relay-${{ inputs.target }}
+  group: relay
   cancel-in-progress: false
   queue: max
 
@@ -114,20 +201,26 @@ defaults:
 env:
   # site=owner/name: where each site may be delivered (A10).
   TARGETS: dp=QuantEcon/test-lecture-dp
+  # The volume hold: a delivery that deletes a page, or writes more than this many, waits for a person.
+  HOLD_OVER: '10'
+  # Live targets, whose notices go to the merged pool pull request as well as their notice issue. Opt-in: every
+  # other target, the test double among them, notifies its issue alone.
+  NOTICE_POOL_PRS: ''
 
 jobs:
-  target:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
+    timeout-minutes: 20
+    permissions:
+      contents: read
     outputs:
-      repository: ${{ steps.target.outputs.repository }}
-      owner: ${{ steps.target.outputs.owner }}
-      name: ${{ steps.target.outputs.name }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
     steps:
       - name: Refuse a run off main, a commit that is no full SHA, and a target TARGETS does not pair with the site
         id: target
         env:
+          EVENT: ${{ github.event_name }}
           SITE: ${{ inputs.site }}
           TARGET: ${{ inputs.target }}
           COMMIT: ${{ inputs.commit }}
@@ -135,6 +228,11 @@ jobs:
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::relay runs from main alone, and this run is on $GITHUB_REF"
             exit 1
+          fi
+          if [ "$EVENT" != workflow_dispatch ]; then
+            echo "A push to main: every target in TARGETS ($TARGETS) gets what it is owed."
+            echo "pairs=$TARGETS" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::commit must be a full 40-character SHA of QuantEcon/lectures"
@@ -152,21 +250,93 @@ jobs:
             echo "::error::$SITE=$TARGET is not in TARGETS ($TARGETS): nothing is delivered there"
             exit 1
           fi
-          echo "Delivering $SITE to $TARGET from QuantEcon/lectures@$COMMIT"
+          echo "Delivering $SITE to $TARGET from QuantEcon/lectures@$COMMIT, by hand"
+          echo "pairs=$SITE=$TARGET" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The whole history: the queue is read from it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Plan the deliveries, one slot per pool commit, oldest first
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PAIRS: ${{ steps.target.outputs.pairs }}
+          COMMIT: ${{ inputs.commit }}
+          RELEASE: ${{ inputs.release-hold }}
+          FOLD: ${{ inputs.fold-earlier }}
+          OVERWRITE: ${{ inputs.overwrite-edits }}
+        run: |
+          # A dispatch is one slot, exactly the commit it names; a push is each target's queue, as
+          # tools/relay-check reads it. A target whose queue cannot be read gets no slot, and fails the plan
+          # once the others are planned.
+          slots='[]'
+          failed=""
+          n=0
+          slot='{site: $site, target: $target, owner: ($target | split("/")[0]), name: ($target | split("/")[1])}'
+          for pair in $PAIRS; do
+            site=${pair%%=*}
+            target=${pair#*=}
+            if [ "$EVENT" = workflow_dispatch ]; then
+              slots=$(jq -c --arg site "$site" --arg target "$target" --arg commit "$COMMIT" --arg release "$RELEASE" \
+                --arg fold "$FOLD" --arg overwrite "$OVERWRITE" \
+                ". + [$slot + {commit: \$commit, by_hand: \"true\", release: \$release, fold: \$fold, overwrite: \$overwrite}]" \
+                <<< "$slots")
+              continue
+            fi
+            n=$((n + 1))
+            if ! git clone --quiet --filter=blob:none --single-branch --branch main --no-tags \
+                "https://github.com/$target.git" "target-$n"; then
+              echo "::error::could not clone $target: nothing is planned for it"
+              failed=yes
+              continue
+            fi
+            if ! uv run --script tools/relay-check queue "$site" "$target" --target-dir "target-$n" \
+                --through "$GITHUB_SHA" --hold-over "$HOLD_OVER" --json "queue-$n.json"; then
+              echo "::error::what $target is owed could not be read: nothing is planned for it"
+              failed=yes
+              continue
+            fi
+            slots=$(jq -c --arg site "$site" --arg target "$target" --slurpfile q "queue-$n.json" \
+              ". + [\$q[0].slots[] | $slot + {commit: ., by_hand: \"false\", release: \"false\", fold: \"false\", overwrite: \"false\"}]" \
+              <<< "$slots")
+          done
+          count=$(jq length <<< "$slots")
+          echo "Planned $count deliveries:"
+          jq -r '.[] | "  \(.site) to \(.target) at \(.commit)"' <<< "$slots"
           {
-            echo "repository=$TARGET"
-            echo "owner=${TARGET%%/*}"
-            echo "name=${TARGET#*/}"
+            echo "matrix={\"include\":$slots}"
+            echo "count=$count"
           } >> "$GITHUB_OUTPUT"
+          [ -z "$failed" ]
 
   deliver:
-    needs: target
+    needs: plan
+    # The slots the plan made, even when it failed for one target: the others' deliveries are still made.
+    if: ${{ !cancelled() && needs.plan.outputs.count != '' && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # The App's secrets are in this environment, which admits main alone.
     environment: lectures-app
     permissions:
       contents: read
+      # The notices: the target's notice issue here, and a comment on the merged pool pull request (a comment on
+      # a pull request needs pull-requests: write as well as issues: write).
+      issues: write
+      pull-requests: write
+    strategy:
+      # One delivery at a time, in the plan's order; a slot that fails does not cancel the next, which waits
+      # (green) if it comes after it in the same target's queue.
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      max-parallel: 1
+      fail-fast: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -177,14 +347,17 @@ jobs:
 
       - name: Refuse a commit that is not on main
         env:
-          COMMIT: ${{ inputs.commit }}
+          COMMIT: ${{ matrix.commit }}
         run: |
           if ! git cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
             echo "::error::QuantEcon/lectures has no commit $COMMIT"
             exit 1
           fi
-          if ! git merge-base --is-ancestor "$COMMIT" HEAD; then
-            echo "::error::$COMMIT is not on main (at $GITHUB_SHA): only a merged pool state is delivered"
+          # On main's first-parent line: a squash or a merge commit that landed on main, never a commit of a branch
+          # merged into it, whose state main never held. (grep reads to the end, so no early close of the pipe
+          # fails the pipeline under pipefail.)
+          if ! git rev-list --first-parent HEAD | grep -x "$COMMIT" > /dev/null; then
+            echo "::error::$COMMIT is not on main's first-parent line (at $GITHUB_SHA): only a merged pool state that landed on main is delivered, so dispatch the merge that brought it"
             exit 1
           fi
 
@@ -194,27 +367,81 @@ jobs:
       - name: Clone the target at its main
         id: clone
         env:
-          REPOSITORY: ${{ needs.target.outputs.repository }}
+          REPOSITORY: ${{ matrix.target }}
         run: |
-          git clone --quiet --depth 1 --branch main --no-tags "https://github.com/$REPOSITORY.git" target
+          # Its history too (without the files' contents), for the last delivery and the check before this one.
+          git clone --quiet --filter=blob:none --single-branch --branch main --no-tags "https://github.com/$REPOSITORY.git" target
           made_on=$(git -C target rev-parse HEAD)
           echo "The delivery is made on $REPOSITORY's main at $made_on"
           echo "made_on=$made_on" >> "$GITHUB_OUTPUT"
 
+      - name: Check the target before the delivery, and the commit's place in its queue
+        id: ready
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE: ${{ matrix.site }}
+          REPOSITORY: ${{ matrix.target }}
+          COMMIT: ${{ matrix.commit }}
+          BY_HAND: ${{ matrix.by_hand }}
+          FOLD: ${{ matrix.fold }}
+          OVERWRITE: ${{ matrix.overwrite }}
+        run: |
+          # A designed refusal: recorded for the notice; a push's slot stays green, a dispatch's fails.
+          refuse() {
+            jq -n --arg kind "$1" --arg why "$2" '{kind: $kind, why: $why}' > refusal.json
+            echo "refused=$1" >> "$GITHUB_OUTPUT"
+            said=$(tr '\r\n' '  ' <<< "$2")
+            if [ "$BY_HAND" = true ]; then echo "::error::not delivered ($1): $said"; exit 1; fi
+            echo "::warning::not delivered ($1): $said; its notice says how to deliver it"
+            exit 0
+          }
+          args=()
+          if [ "$BY_HAND" = true ]; then
+            args+=(--by-hand)
+            if [ "$FOLD" = true ]; then args+=(--fold); fi
+            if [ "$OVERWRITE" = true ]; then args+=(--overwrite-edits); fi
+          fi
+          uv run --script tools/relay-check ready "$SITE" "$REPOSITORY" --target-dir target --commit "$COMMIT" \
+            --hold-over "$HOLD_OVER" --json ready.json "${args[@]}"
+          decision=$(jq -r .decision ready.json)
+          kind=$(jq -r .kind ready.json)
+          why=$(jq -r .why ready.json)
+          case "$decision" in
+            deliver) echo "go=true" >> "$GITHUB_OUTPUT" ;;
+            skip)
+              echo "Nothing delivered by this slot ($kind): $(tr '\r\n' '  ' <<< "$why")"
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              ;;
+            refuse) refuse "$kind" "$why" ;;
+            *) echo "::error::tools/relay-check ready decided nothing"; exit 1 ;;
+          esac
+
       - name: Transform, lint and overlay the site's tree
         id: deliver
+        if: steps.ready.outputs.go == 'true'
         env:
-          SITE: ${{ inputs.site }}
-          COMMIT: ${{ inputs.commit }}
+          SITE: ${{ matrix.site }}
+          COMMIT: ${{ matrix.commit }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
+          BY_HAND: ${{ matrix.by_hand }}
+          RELEASE: ${{ matrix.release }}
         run: |
+          # A designed refusal: recorded for the notice; a push's slot stays green, a dispatch's fails.
+          refuse() {
+            jq -n --arg kind "$1" --arg why "$2" '{kind: $kind, why: $why}' > refusal.json
+            echo "refused=$1" >> "$GITHUB_OUTPUT"
+            said=$(tr '\r\n' '  ' <<< "$2")
+            if [ "$BY_HAND" = true ]; then echo "::error::not delivered ($1): $said"; exit 1; fi
+            echo "::warning::not delivered ($1): $said; its notice says how to deliver it"
+            exit 0
+          }
           set +e
-          uv run --script tools/relay deliver "$SITE" --into target --at "$COMMIT" --base-at "$MADE_ON" --plan plan.json
+          uv run --script tools/relay deliver "$SITE" --into target --at "$COMMIT" --base-at "$MADE_ON" \
+            --hold-over "$HOLD_OVER" --plan plan.json
           rc=$?
           set -e
           if [ "$rc" = 1 ]; then
-            echo "::error::the lint refused the delivery, so nothing is delivered: its refusals are above"
-            exit 1
+            refuse lint "the lint refused the delivery, so nothing is delivered: $(jq -r '[.lint[] | "[\(.rule)] \(.path)"] | join(", ")' plan.json)"
           elif [ "$rc" != 0 ]; then
             echo "::error::tools/relay deliver stopped (exit $rc): its error is above"
             exit 1
@@ -261,10 +488,32 @@ jobs:
           if [ -z "$staged" ]; then
             echo "Nothing to deliver: the target's main already holds the tree, so no pull request is opened."
             echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Staged $(echo "$staged" | wc -l | tr -d ' ') paths, the ones the delivery names."
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          # The volume hold, before any token: a delivery that deletes a page, or writes more than HOLD_OVER, is
+          # made only by a person's dispatch that releases it.
+          hold=$(jq -r '.hold // empty' plan.json)
+          if [ -n "$hold" ]; then
+            if [ "$RELEASE" != true ]; then
+              refuse hold "the volume hold holds it: $hold"
+            fi
+            echo "::notice::the volume hold would hold it ($hold), and the dispatch releases it"
+          fi
+          # Each override a person's dispatch used, one a line, named in the pull request and the notice (a delivery
+          # made by an override is noticed even when it changes no lecture text).
+          {
+            if [ -f ready.json ]; then
+              case "$(jq -r .kind ready.json)" in
+                fold|rewritten) echo "fold-earlier: $(jq -r .why ready.json)" ;;
+              esac
+              if [ "$(jq -r '.edited != null' ready.json)" = true ]; then
+                echo "overwrite-edits: delivered over the series' edits to $(jq -r '.edited.files | join(", ")' ready.json)"
+              fi
+            fi
+            if [ -n "$hold" ]; then echo "release-hold: $hold"; fi
+          } | tr -d '\r' > overrides.txt
+          echo "Staged $(echo "$staged" | wc -l | tr -d ' ') paths, the ones the delivery names."
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Mint the App's token for the target
         id: app
@@ -273,8 +522,8 @@ jobs:
         with:
           app-id: ${{ secrets.LECTURES_APP_ID }}
           private-key: ${{ secrets.LECTURES_APP_PRIVATE_KEY }}
-          owner: ${{ needs.target.outputs.owner }}
-          repositories: ${{ needs.target.outputs.name }}
+          owner: ${{ matrix.owner }}
+          repositories: ${{ matrix.name }}
           permission-contents: write
           permission-pull-requests: write
 
@@ -284,9 +533,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          REPOSITORY: ${{ needs.target.outputs.repository }}
-          SITE: ${{ inputs.site }}
-          COMMIT: ${{ inputs.commit }}
+          REPOSITORY: ${{ matrix.target }}
+          SITE: ${{ matrix.site }}
+          COMMIT: ${{ matrix.commit }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
           # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
           # (and any gh starts), through the environment.
@@ -321,8 +570,30 @@ jobs:
             echo "branch=$branch"
           } >> "$GITHUB_OUTPUT"
           git -C target push -q origin "$branch"
+          # A target not named live (the test double) names the pool pull request as code in its pull request's
+          # title and body, which GitHub does not link, so a test delivery adds no mention there. The commit's
+          # title and trailer still name it in full: they are what lands on the series' main, which the watch and
+          # the editions' sync read.
+          live=""
+          for t in $NOTICE_POOL_PRS; do
+            if [ "$t" = "$REPOSITORY" ]; then live=yes; fi
+          done
+          ref=${pr:+QuantEcon/lectures#$pr}
+          if [ -z "$live" ]; then
+            title=$(sed -E 's|QuantEcon/lectures#[0-9]+|`&`|g' <<< "$title")
+            ref=${ref:+\`$ref\`}
+          fi
           {
-            echo "The relay's delivery of the site \`$SITE\` from QuantEcon/lectures@$COMMIT${pr:+ (QuantEcon/lectures#$pr)}: the series' \`lectures/\` tree as the pool holds it at that commit, overlaid on \`main\` at $MADE_ON. $written files written and $deleted deleted (only files the last record, \`.relay/delivered.json\`, lists), in one commit recorded under the monorepo commit's author."
+            echo "The relay's delivery of the site \`$SITE\` from QuantEcon/lectures@$COMMIT${ref:+ ($ref)}: the series' \`lectures/\` tree as the pool holds it at that commit, overlaid on \`main\` at $MADE_ON. $written files written and $deleted deleted (only files the last record, \`.relay/delivered.json\`, lists), in one commit recorded under the monorepo commit's author."
+            if [ -s overrides.txt ]; then
+              echo
+              echo "Made by hand, with overrides:"
+              # Each line as tools/relay-check's cell() writes it: an override's why can quote a pool commit's
+              # subject ("Fixes #12 (#91)", say), which here, in the series' own repository, would link or close
+              # its issues; a word joiner after each @ and # (and inside each ://) leaves nothing GitHub reads.
+              jq -Rr '[splits("\\s+") | select(. != "")] | join(" ") | gsub("\\|"; "\\|") | gsub("<"; "&lt;")
+                | gsub("(?<c>[@#])(?=\\S)"; "\(.c)\u2060") | gsub("://"; ":\u2060//") | "- " + .' overrides.txt
+            fi
             echo
             echo "Made by $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, which merges it by rebase while \`main\` is still $MADE_ON."
           } > pr-body.md
@@ -338,17 +609,27 @@ jobs:
         if: steps.deliver.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          REPOSITORY: ${{ needs.target.outputs.repository }}
+          REPOSITORY: ${{ matrix.target }}
           NUMBER: ${{ steps.pr.outputs.number }}
           HEAD_SHA: ${{ steps.pr.outputs.head }}
           BRANCH: ${{ steps.pr.outputs.branch }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
+          BY_HAND: ${{ matrix.by_hand }}
           # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
           # (and any gh starts), through the environment.
           GIT_CONFIG_COUNT: '1'
           GIT_CONFIG_KEY_0: core.hooksPath
           GIT_CONFIG_VALUE_0: /dev/null
         run: |
+          # A designed refusal: recorded for the notice; a push's slot stays green, a dispatch's fails.
+          refuse() {
+            jq -n --arg kind "$1" --arg why "$2" '{kind: $kind, why: $why}' > refusal.json
+            echo "refused=$1" >> "$GITHUB_OUTPUT"
+            said=$(tr '\r\n' '  ' <<< "$2")
+            if [ "$BY_HAND" = true ]; then echo "::error::not delivered ($1): $said"; exit 1; fi
+            echo "::warning::not delivered ($1): $said; its notice says how to deliver it"
+            exit 0
+          }
           state=""
           for _ in $(seq 1 24); do
             state=$(gh pr view "$NUMBER" -R "$REPOSITORY" --json mergeable --jq .mergeable)
@@ -361,8 +642,7 @@ jobs:
           fi
           main=$(gh api "repos/$REPOSITORY/git/ref/heads/main" --jq .object.sha)
           if [ "$main" != "$MADE_ON" ]; then
-            echo "::error::$REPOSITORY's main moved from $MADE_ON to $main after the delivery was made, so it is not merged (A12): dispatch the delivery again, and it is made on the new main"
-            exit 1
+            refuse moved "$REPOSITORY's main moved from $MADE_ON to $main after the delivery was made, so it is not merged (A12): the next run, or a dispatch, makes it again on the new main"
           fi
           set +e
           gh pr merge "$NUMBER" -R "$REPOSITORY" --rebase --match-head-commit "$HEAD_SHA"
@@ -396,7 +676,7 @@ jobs:
         if: always() && steps.pr.outputs.branch != '' && steps.merge.outputs.merged == ''
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          REPOSITORY: ${{ needs.target.outputs.repository }}
+          REPOSITORY: ${{ matrix.target }}
           NUMBER: ${{ steps.pr.outputs.number }}
           BRANCH: ${{ steps.pr.outputs.branch }}
           # No hook in the clone runs while the token is in this step: core.hooksPath for every git command
@@ -445,9 +725,9 @@ jobs:
         # Also after a merge step that failed once it had merged (A12's race).
         if: "!cancelled() && (steps.deliver.outputs.changed == 'false' || steps.merge.outputs.merged != '')"
         env:
-          SITE: ${{ inputs.site }}
-          COMMIT: ${{ inputs.commit }}
-          REPOSITORY: ${{ needs.target.outputs.repository }}
+          SITE: ${{ matrix.site }}
+          COMMIT: ${{ matrix.commit }}
+          REPOSITORY: ${{ matrix.target }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
           MERGED: ${{ steps.merge.outputs.merged }}
         run: |
@@ -466,9 +746,9 @@ jobs:
       - name: Write the summary
         if: always()
         env:
-          SITE: ${{ inputs.site }}
-          COMMIT: ${{ inputs.commit }}
-          REPOSITORY: ${{ needs.target.outputs.repository }}
+          SITE: ${{ matrix.site }}
+          COMMIT: ${{ matrix.commit }}
+          REPOSITORY: ${{ matrix.target }}
           MADE_ON: ${{ steps.clone.outputs.made_on }}
           DELIVER: ${{ steps.deliver.outcome }}
           CHANGED: ${{ steps.deliver.outputs.changed }}
@@ -478,12 +758,23 @@ jobs:
           MERGE: ${{ steps.merge.outcome }}
           CLOSE: ${{ steps.close.outputs.outcome }}
           CHECK: ${{ steps.check.outcome }}
+          BY_HAND: ${{ matrix.by_hand }}
+          RELEASE: ${{ matrix.release }}
         run: |
           {
             echo "### Relay: \`$SITE\` to $REPOSITORY"
             echo
-            echo "- Pool commit: QuantEcon/lectures@$COMMIT"
+            echo "- Pool commit: QuantEcon/lectures@$COMMIT" $([ "$BY_HAND" = true ] && echo "(dispatched by hand)")
             echo "- Made on: ${MADE_ON:-not reached}"
+            if [ -f ready.json ]; then
+              echo "- Before the delivery: $(jq -r '.decision + " (" + .kind + "): " + .why' ready.json | tr '\r\n' '  ')"
+            fi
+            if [ -f refusal.json ]; then
+              echo "- Not delivered ($(jq -r .kind refusal.json)): $(jq -r .why refusal.json | tr '\r\n' '  ')"
+            fi
+            if [ -f plan.json ] && [ "$(jq -r '.hold // empty' plan.json)" != "" ]; then
+              echo "- The volume hold: $(jq -r .hold plan.json)" $([ "$RELEASE" = true ] && echo "(released by the dispatch)")
+            fi
             if [ -f plan.json ]; then
               echo "- Title: $(jq -r .title plan.json)"
               echo "- Author: $(jq -r '.author.name + " <" + .author.email + ">"' plan.json)"
@@ -523,3 +814,50 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Post the notice
+        # After a delivery that changes lecture text, and after a refusal or a failure; never after a cancel.
+        if: ${{ !cancelled() && steps.clone.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE: ${{ matrix.site }}
+          REPOSITORY: ${{ matrix.target }}
+          COMMIT: ${{ matrix.commit }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+          URL: ${{ steps.pr.outputs.url }}
+          CHECK: ${{ steps.check.outcome }}
+          STATUS: ${{ job.status }}
+        run: |
+          # A live target, named in NOTICE_POOL_PRS, notifies the pool pull request too; any other, its issue alone.
+          live=()
+          for t in $NOTICE_POOL_PRS; do
+            if [ "$t" = "$REPOSITORY" ]; then live=(--pool-pr); fi
+          done
+          notice=(uv run --script tools/relay-check notice "$SITE" "$REPOSITORY" --commit "$COMMIT" "${live[@]}")
+          if [ -f refusal.json ]; then
+            kind=$(jq -r .kind refusal.json)
+            case "$kind" in
+              edited|hold|lint|moved) ;;
+              # A dispatch refused for what it asked (a commit delivered already, or one with earlier commits
+              # before it): its run says why, to the person who asked.
+              *) echo "No notice: a dispatch refused ($kind)"; exit 0 ;;
+            esac
+            set -- --kind "$kind" --why "$(jq -r .why refusal.json)"
+          elif [ "$STATUS" = failure ]; then
+            kind=failed
+            if [ "$CHECK" = failure ]; then kind=check; fi
+            set -- --kind "$kind" --why "the slot failed ($kind): its log says where"
+          elif [ -n "$MERGED" ]; then
+            set -- --kind delivered --plan plan.json --merged "$MERGED" --pull-request "$URL"
+            # Each override the dispatch used is named, and noticed even when no lecture text changed.
+            if [ -f overrides.txt ]; then
+              while IFS= read -r line; do set -- "$@" --override "$line"; done < overrides.txt
+            fi
+          else
+            echo "No notice: nothing was delivered, and nothing refused"
+            exit 0
+          fi
+          # A notice that cannot be posted does not undo a delivery: it is a warning, and the run's summary stands.
+          if ! "${notice[@]}" "$@"; then
+            echo "::warning::the notice could not be posted: its error is above"
+          fi
