@@ -8,15 +8,17 @@ scripts are run as they stand in the file, with stand-ins for gh and uv: the
 refusal of a target the list does not pair with the site and of a commit not
 on main; the delivery, end to end on a scratch series, staging exactly the
 paths it names (a file the target ignores too) and nothing the second time;
-the commit as the monorepo commit's author; the merge only onto the commit
-the delivery was made on, read back from GitHub; the cleanup of what it did
-not merge; and the check, on a fresh checkout of the merged commit."""
+the commit as the monorepo commit's author; the merge, with the App's bypass
+of the target's ruleset and only onto the commit the delivery was made on,
+read back from GitHub; the cleanup of what it did not merge; and the check,
+on a fresh checkout of the merged commit."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -399,8 +401,46 @@ def merge(tmp_path, by_hand="false", **scenario):
 def test_it_merges_by_rebase_while_main_is_still_the_commit_it_was_made_on(tmp_path):
     res, outputs, made = merge(tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert f"pr merge 7 -R QuantEcon/test-lecture-dp --rebase --match-head-commit {'f' * 40}" in made
+    assert f"pr merge 7 -R QuantEcon/test-lecture-dp --rebase --admin --match-head-commit {'f' * 40}" in made
     assert outputs == {"merged": "a" * 40} and "sleep" not in made
+
+
+def merge_command():
+    """The merge step's ``gh pr merge`` line, as shell words, and the step."""
+    s = step("deliver", "Merge by rebase")
+    [line] = [ln for ln in s["run"].splitlines() if ln.strip().startswith("gh pr merge ")]
+    return shlex.split(line), s
+
+
+def test_the_merge_asks_for_the_apps_bypass_by_rebase_and_only_of_the_pushed_head():
+    """The target's ruleset freezes main for all but its bypass actors (the
+    App and the admins, through a pull request), and gh refuses a merge the
+    base branch policy blocks unless asked to bypass it: the first end-to-end
+    test's delivery, QuantEcon/test-lecture-dp#17, read MERGEABLE and was
+    still not merged ("the base branch policy prohibits the merge"). So the
+    merge asks for the bypass, still by rebase, only of the commit the step
+    pushed, and never as auto-merge or with another method."""
+    words, _ = merge_command()
+    assert words[:6] == ["gh", "pr", "merge", "$NUMBER", "-R", "$REPOSITORY"]
+    assert "--admin" in words and "--rebase" in words
+    assert words[words.index("--match-head-commit") + 1] == "$HEAD_SHA"
+    assert not {"--auto", "--squash", "-s", "--merge", "-m", "--delete-branch", "-d"} & set(words)
+
+
+def test_the_bypass_is_asked_for_once_on_the_apps_own_delivery_pull_request():
+    """The admin flag is in relay.yml exactly once: on the merge of the pull
+    request the step before opened with the App's token, for the target
+    alone, with --rebase and --match-head-commit "$HEAD_SHA" on the same
+    call. A second use anywhere (another call, a comment, an input) fails."""
+    text = (WORKFLOWS / "relay.yml").read_text(encoding="utf-8")
+    assert text.count("--admin") == 1, [ln.strip() for ln in text.splitlines() if "--admin" in ln]
+    words, s = merge_command()
+    assert "--admin" in words and "--rebase" in words
+    assert words[words.index("--match-head-commit") + 1] == "$HEAD_SHA"
+    assert s["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
+    assert s["env"]["NUMBER"] == "${{ steps.pr.outputs.number }}"
+    assert s["env"]["HEAD_SHA"] == "${{ steps.pr.outputs.head }}"
+    assert s["env"]["REPOSITORY"] == "${{ matrix.target }}"
 
 
 @pytest.mark.parametrize("by_hand, returncode", [("false", 0), ("true", 1)])
