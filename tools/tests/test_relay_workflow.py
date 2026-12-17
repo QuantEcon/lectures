@@ -428,12 +428,16 @@ def test_the_merge_asks_for_the_apps_bypass_by_rebase_and_only_of_the_pushed_hea
 
 
 def test_the_bypass_is_asked_for_once_on_the_apps_own_delivery_pull_request():
-    """The admin flag is in relay.yml exactly once: on the merge of the pull
-    request the step before opened with the App's token, for the target
-    alone, with --rebase and --match-head-commit "$HEAD_SHA" on the same
-    call. A second use anywhere (another call, a comment, an input) fails."""
-    text = (WORKFLOWS / "relay.yml").read_text(encoding="utf-8")
-    assert text.count("--admin") == 1, [ln.strip() for ln in text.splitlines() if "--admin" in ln]
+    """The admin flag is in the repository's workflows exactly once, in
+    relay.yml: on the merge of the pull request the step before opened with
+    the App's token, for the target alone, with --rebase and
+    --match-head-commit "$HEAD_SHA" on the same call. A second use anywhere
+    (another call, a comment, an input, or another workflow, several of
+    which mint the App's token too) fails."""
+    files = sorted(p for p in WORKFLOWS.iterdir() if p.is_file())
+    assert WORKFLOWS / "relay.yml" in files
+    uses = [(p.name, ln.strip()) for p in files for ln in p.read_text(encoding="utf-8").splitlines() if "--admin" in ln]
+    assert [(name, ln.count("--admin")) for name, ln in uses] == [("relay.yml", 1)], uses
     words, s = merge_command()
     assert "--admin" in words and "--rebase" in words
     assert words[words.index("--match-head-commit") + 1] == "$HEAD_SHA"
