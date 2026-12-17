@@ -82,6 +82,23 @@ if no switched lecture's text changed since the switch, or with
 page-history boundary's series side (``tools/sync --boundary``). Dates are
 UTC.
 
+The switch also writes the series' page-history snapshot,
+``sync/history/<key>.json`` (QuantEcon/project-monorepo#84): each of its
+lectures' commits in its own repository up to the mark's pin, which
+``tools/stage-site`` gives the theme (``history_snapshot``) for every build of
+the site from then on. The mirror holds one commit, so the switch clones the
+series' repository in full (bare, into a temporary folder it removes) and
+runs quantecon-book-theme's own generator, ``python -m
+quantecon_book_theme.history_snapshot snapshot``, at the version
+``_base/update/environment.yml`` pins, with ``uv run``. So a switch needs the
+network. The switch's own checks run first, so a switch it refuses reads
+nothing; it reads the series' history before it writes anything, and a
+failure writes nothing; the snapshot is written after the mark. A switch run
+again keeps a snapshot that is the mark's (its ``pin`` the mark's pin, its
+``repository_url`` the manifest's repository), and writes afresh one that is
+not there or is not the mark's. ``--no-history`` leaves it out, for a run
+offline, and says that ``tools/pool-check`` fails until it is written.
+
 Lectures and files the pool owns. A lecture whose entry says ``canonical:
 pool`` (its series cut over, recorded with ``switched_at``; or written in
 the pool since, with ``added_at``) is the pool's own: people edit it by pull
@@ -214,7 +231,11 @@ Flags
                        files only they use, to the pool (``canonical:
                        pool``), refused unless the pool holds its copies
                        at its pin. Idempotent; a pin that moved after the
-                       switch is recorded as ``accepted``.
+                       switch is recorded as ``accepted``. Writes the
+                       series' page-history snapshot, sync/history/<key>.json,
+                       unless the one there is at the mark's pin (network:
+                       above).
+    --no-history       with --switch: do not write the page-history snapshot.
     --accept-pin       with --switch, on a re-run after a source series'
                        pin moved: accept the pin although a switched
                        lecture changed since the switch (the change was
@@ -239,20 +260,25 @@ Flags
 
 This script NEVER commits anything and NEVER touches ``mirror/`` — it only
 reads the mirror and writes the pool plus ``sync/ledger.yml`` (and, under
-``--switch``, ``sync/manifest.yml``'s mark and ``sync/toc.yml``).
+``--switch``, ``sync/manifest.yml``'s mark, ``sync/toc.yml`` and
+``sync/history/<key>.json``).
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hashlib
+import io
+import json
 import os
 import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -284,6 +310,10 @@ POOL_DIR = REPO_ROOT / "lectures"
 SITES_DIR = REPO_ROOT / "sites"
 # The _shared index tools/assets-report generates: no lecture's asset.
 SHARED_INDEX = "_static/_shared/README.md"
+# The page-history snapshots the switch writes, one per cut-over series, and
+# the list whose quantecon-book-theme pin names the generator's version.
+HISTORY_DIR = SYNC_DIR / "history"
+ENVIRONMENT_LIST_PATH = REPO_ROOT / "_base" / "update" / "environment.yml"
 
 # Series classes (``class:`` on a manifest stanza). The default is canonical-
 # eligible; a consumer republishes other series' lectures, so it is never
@@ -1947,6 +1977,116 @@ def mistyped_mark(series, mark, pin, held, removes, restore) -> str:
     )
 
 
+# --------------------------------------------------------------------------- #
+# The page-history snapshot (QuantEcon/project-monorepo#84)                    #
+# --------------------------------------------------------------------------- #
+THEME_PACKAGE = "quantecon-book-theme"
+HISTORY_GENERATOR = "quantecon_book_theme.history_snapshot"
+# The pages a snapshot covers: the series' lectures.
+HISTORY_PATHS = "lectures/*.md"
+THEME_PIN_RE = re.compile(r"^\s*-\s*quantecon-book-theme==(?P<version>[^\s#]+)\s*(#.*)?$", re.M)
+
+
+def history_path(series) -> Path:
+    return HISTORY_DIR / f"{series}.json"
+
+
+_STAGE_SITE = []
+
+
+def stage_site_tool():
+    """tools/stage-site, imported once. The build reads the snapshot, so its
+    tool holds the one check of it (``snapshot_problem``), which the switch
+    and tools/pool-check use too, so the three never differ."""
+    if not _STAGE_SITE:
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+
+        loader = SourceFileLoader("qe_stage_site", str(SCRIPT_PATH.parent / "stage-site"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        _STAGE_SITE.append(module)
+    return _STAGE_SITE[0]
+
+
+def snapshot_data_problem(data, pin, repo):
+    """Why ``data`` is not the series' page-history snapshot at ``pin``, or
+    None: tools/stage-site's ``snapshot_data_problem``."""
+    return stage_site_tool().snapshot_data_problem(data, pin, repo)
+
+
+def snapshot_problem(path: Path, pin, repo):
+    """Why the file at ``path`` is not the series' page-history snapshot at
+    ``pin``, or None: tools/stage-site's ``snapshot_problem``."""
+    return stage_site_tool().snapshot_problem(path, pin, repo)
+
+
+def theme_requirement() -> str:
+    """``quantecon-book-theme==X``, the version the sites build with
+    (``_base/update/environment.yml``), whose generator writes the snapshot
+    its build reads."""
+    text = ENVIRONMENT_LIST_PATH.read_text(encoding="utf-8") if ENVIRONMENT_LIST_PATH.is_file() else ""
+    found = THEME_PIN_RE.search(text)
+    if not found:
+        raise PromoteError(
+            f"{ENVIRONMENT_LIST_PATH.relative_to(REPO_ROOT).as_posix()} pins no `{THEME_PACKAGE}==<version>`, the "
+            "theme whose generator writes the snapshot"
+        )
+    return f"{THEME_PACKAGE}=={found.group('version')}"
+
+
+def run_quiet(args, what, cwd=None):
+    """Run ``args``; a PromoteError naming ``what`` and the command's last
+    word on failure."""
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, cwd=cwd,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    except OSError as exc:
+        raise PromoteError(f"{what}: `{args[0]}` could not run ({exc})") from None
+    if proc.returncode != 0:
+        said = [line for line in (proc.stderr or proc.stdout).strip().splitlines() if line.strip()]
+        raise PromoteError(f"{what}: `{' '.join(args[:3])} …` failed: " + (said[-1].strip() if said else f"exit {proc.returncode}"))
+    return proc.stdout
+
+
+def read_history_snapshot(series, repo, pin) -> bytes:
+    """The page-history snapshot of the series' repository ``repo``
+    (``owner/name``) at ``pin``: the theme's generator, run on a full clone
+    (the generator refuses a shallow one), made in a temporary folder that is
+    removed after. A PromoteError says what failed."""
+    requirement = theme_requirement()
+    url = f"https://github.com/{repo}"
+    with tempfile.TemporaryDirectory(prefix=f"promote-history-{series}-") as tmp:
+        clone, out = Path(tmp) / f"{series}.git", Path(tmp) / f"{series}.json"
+        run_quiet(["git", "clone", "--bare", "--quiet", f"{url}.git", str(clone)], f"cloning {repo}")
+
+        def has_pin():
+            return subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{pin}^{{commit}}"],
+                                  capture_output=True).returncode == 0
+
+        if not has_pin():
+            # A pin no branch holds any longer is fetched by its SHA.
+            run_quiet(["git", "-C", str(clone), "fetch", "--quiet", "origin", pin], f"fetching {pin[:12]} from {repo}")
+        if not has_pin():
+            raise PromoteError(f"{repo} has no commit {pin}")
+        run_quiet(["uv", "run", "--quiet", "--no-project", "--with", requirement, "python", "-m", HISTORY_GENERATOR,
+                   "snapshot", "--repo", str(clone), "--pin", pin, "--repository-url", url, "--paths", HISTORY_PATHS,
+                   "--out", str(out)], f"the snapshot generator ({requirement})", cwd=tmp)
+        data = out.read_bytes() if out.is_file() else b""
+    problem = snapshot_data_problem(data, pin, repo)
+    if problem:
+        raise PromoteError(f"what the snapshot generator ({requirement}) wrote for {repo} at {pin[:12]} {problem}")
+    return data
+
+
+def history_note(series, path, data, repo, pin) -> str:
+    doc = json.loads(data)
+    pages, commits = len(doc["paths"]), len({e.get("hash") for v in doc["paths"].values() for e in v})
+    return (f"{series}: page history: {path.relative_to(REPO_ROOT).as_posix()} written, the history of "
+            f"{plural(pages, 'page')} in {repo} up to {pin[:12]} ({plural(commits, 'commit')}), for tools/stage-site")
+
+
 def switch(series, marks, state, ledger_lectures, ledger_assets, toc_state, dry_run) -> int:
     """``--switch SERIES`` for a consumer series: the mark, the rows, the
     pins and the toc watch, and no lecture. Returns the exit status.
@@ -3509,6 +3649,78 @@ def switch_source_again(series, mark, pin, ledger_lectures, today, dry_run, acce
 # --------------------------------------------------------------------------- #
 # CLI                                                                          #
 # --------------------------------------------------------------------------- #
+def switch_with_history(args, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
+                        order, considered, consumers) -> int:
+    """``--switch``, and the series' page-history snapshot with it: at the
+    mark's pin (the series' pin, for a first switch), of the manifest's
+    repository. A snapshot there that is not that one (left from an earlier
+    run at another pin, say) is written afresh. The switch's own checks run
+    first, writing nothing, so a switch it refuses reads nothing; then the
+    snapshot is read, before anything is written, so a failure writes
+    nothing; then the switch runs, and the snapshot is written once it has
+    succeeded. A re-run completes a switch interrupted before the snapshot."""
+    series = args.switch
+    pin = (marks[series]["pin"] if series in marks else ((state.get(series) or {}).get("sha") or "")).strip()
+    repo = (manifest_series().get(series) or {}).get("repo")
+    path = history_path(series)
+    shown = path.relative_to(REPO_ROOT).as_posix()
+
+    def run(dry_run, records=(marks, state, ledger_lectures, ledger_assets, toc_state)):
+        marks_, state_, lectures_, assets_, toc_ = records
+        if series in consumers:
+            return switch(series, marks_, state_, lectures_, assets_, toc_, dry_run)
+        return switch_source(
+            series, marks_, state_, lectures_, assets_, toc_, canonical_map,
+            order, considered, consumers, dry_run, args.accept_pin,
+        )
+
+    def done(status, note):
+        if status == 0 and note:
+            print(note)
+        return status
+
+    if args.no_history or not pin:
+        status = run(args.dry_run)
+        if status == 0 and not (path.exists() and snapshot_problem(path, pin, repo) is None):
+            sys.stderr.write(
+                f"note: {series}'s page-history snapshot, {shown}, is not written "
+                f"({'--no-history' if args.no_history else 'no pin'}): tools/pool-check fails until it is the "
+                f"mark's; run `tools/promote --switch {series}` again without --no-history\n")
+        return status
+    problem = snapshot_problem(path, pin, repo) if path.exists() else None
+    if path.exists() and problem is None:
+        return done(run(args.dry_run), f"{series}: page history: {shown} is there, at the mark's pin {pin[:12]} of "
+                                       f"{repo}, and is kept")
+    afresh = f" (in place of the one there, which {problem})" if problem else ""
+    if args.dry_run:
+        return done(run(True), f"{series}: page history: would write {shown} from a full clone of {repo} at "
+                               f"{pin[:12]}{afresh} (dry run: nothing cloned or written)")
+    # The switch's own checks, quietly: what it prints is its real run's.
+    said_out, said_err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(said_out), contextlib.redirect_stderr(said_err):
+        status = run(True, copy.deepcopy((marks, state, ledger_lectures, ledger_assets, toc_state)))
+    if status != 0:
+        sys.stdout.write(said_out.getvalue())
+        sys.stderr.write(said_err.getvalue())
+        return status
+    try:
+        if not isinstance(repo, str) or not repo:
+            raise PromoteError(f"sync/manifest.yml gives {series} no `repo`")
+        snapshot = read_history_snapshot(series, repo, pin)
+    except PromoteError as exc:
+        sys.stderr.write(
+            f"error: {series}'s page-history snapshot could not be read, so nothing was written: {exc}.\n"
+            f"       The switch clones {repo} in full and runs {HISTORY_GENERATOR} with `uv run`, so it needs "
+            f"the network. Run it again, or with --no-history to switch without the snapshot (tools/pool-check "
+            f"then fails until a later `tools/promote --switch {series}` writes it).\n"
+        )
+        return 1
+    status = run(False)
+    if status == 0:
+        atomic_write(path, snapshot)
+    return done(status, history_note(series, path, snapshot, repo, pin) + afresh)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="tools/promote",
@@ -3552,6 +3764,14 @@ def build_parser():
         "toc watch removed. A consumer's switch changes no lecture; a series "
         "that owns lectures hands them, and the files only they use, to the "
         "pool (`canonical: pool`), once the pool holds its copies at its pin.",
+    )
+    parser.add_argument(
+        "--no-history",
+        action="store_true",
+        help="with --switch: do not write the series' page-history snapshot, "
+        "sync/history/<key>.json, which the switch otherwise writes from a "
+        "full clone of the series' repository unless the one there is at the "
+        "mark's pin (network). tools/pool-check fails until it is written.",
     )
     parser.add_argument(
         "--accept-pin",
@@ -3619,6 +3839,8 @@ def main(argv=None):
         )
     if args.accept_pin and not args.switch:
         parser.error("--accept-pin goes with --switch SERIES")
+    if args.no_history and not args.switch:
+        parser.error("--no-history goes with --switch SERIES")
     if args.switch:
         if args.switch not in order:
             parser.error(f"unknown series '{args.switch}' (valid: {', '.join(order)})")
@@ -3752,13 +3974,9 @@ def main(argv=None):
         sys.stderr.write("       Nothing was written.\n")
         return 1
 
-    if args.switch in consumers:
-        return switch(args.switch, marks, state, ledger_lectures, ledger_assets, toc_state, args.dry_run)
     if args.switch:
-        return switch_source(
-            args.switch, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
-            order, considered, consumers, args.dry_run, args.accept_pin,
-        )
+        return switch_with_history(args, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
+                                   order, considered, consumers)
     if args.accept_copy:
         return accept_copies(
             args.accept_copy[0], args.accept_copy[1:], ledger_lectures, ledger_assets, state, args.dry_run,

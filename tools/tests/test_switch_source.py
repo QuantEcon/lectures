@@ -1880,7 +1880,7 @@ def test_a_switch_interrupted_before_its_mark(make_repo, capsys):
 
     promote.atomic_write = atomic_write
     with pytest.raises(Interrupted):
-        promote.main(["--switch", "programming"])
+        promote.main(["--switch", "programming", "--no-history"])
     capsys.readouterr()
 
     assert written == ["sync/ledger.yml", "sync/toc.yml"]  # the mark last

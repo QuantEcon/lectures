@@ -1,0 +1,1831 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["pyyaml", "myst-parser==3.0.1", "linkify-it-py"]
+# ///
+"""tools/relay-check — the relay's scheduled checks, and its delivery's queue and notices.
+
+``.github/workflows/relay-check.yml`` runs ``diff``, ``watch`` and ``pending``
+every day, after the drift-check; ``.github/workflows/relay.yml`` runs
+``queue``, ``ready`` and ``notice``. None writes to the pool, ``sync/``, the
+mirror or a series' repository. With ``--issues`` each check keeps one issue per series in this
+repository; without it, each only reports.
+
+``tools/relay-check diff`` is the relay's daily shadow check
+(QuantEcon/project-monorepo#81, its first acceptance criterion; the design's
+section 2). For each series that owns lectures and has not cut over (no
+``class: consumer`` and no ``cutover:`` mark in ``sync/manifest.yml``), it
+runs ``tools/relay diff SERIES --strict``, the relay of the pool against the
+series' ``lectures/`` at its pin, ``mirror/<key>/`` (so ``tools/sync`` those
+series first: ``tools/relay-check series`` prints them). Every difference
+counts, explained or not: before a series' cutover the relay of the pool
+must equal the series byte for byte, so that its first delivery changes
+nothing. An explained difference (``pool-lag`` when the series moved and
+the drift-check's refresh has not merged yet) is still one, and says why.
+
+``tools/relay-check watch`` is the watch after a cutover (the cutover
+checklist's E1; QuantEcon/project-monorepo#82). For each series with a
+``cutover:`` mark whose window holds the day (UTC; from the mark's date
+through 14 days after it for a series that owns lectures, 7 for a consumer,
+both ends included; ``--through`` moves the end), it lists the commits on
+the series' default branch after the mark's ``pin`` that touch
+``lectures/``, and flags each one that is not the relay's own delivery. It
+reads from the mark's own ``pin``, never from a later ``accepted`` one
+(#82, agreed by the owner on 2026-12-05), so it covers what a re-run of the
+switch does not compare. A commit is the relay's delivery, and left out,
+only when it carries the trailer ``Relayed-from: QuantEcon/lectures@<sha>``,
+has one parent and names the App, ``quantecon-lectures[bot]``, as its
+committer (in git, and so on GitHub, which reads the account from the
+committer's email: a consistency check, not a proof, since the email is
+unsigned and anyone can write it), and when GitHub records it as the merge
+commit of a pull request into the default branch that the App merged. That
+last test is the proof: no one but the App can merge as the App, and a
+rebase merge of the relay's one-commit pull request makes that commit its
+merge commit, so a commit that rode on a delivery's pull request beside it
+is not one. Every other commit is flagged, a trailer typed by hand
+included. The series is cloned without its files' contents
+(``--filter=blob:none``), or read from a local checkout (``--checkout``).
+
+A series stays watched after its window while its watch issue lists a
+commit not ticked as ported (the issues are read with ``--issues`` or
+``--print-issues``), so a run never turns green on a commit no one ported.
+A commit the issue lists that is no longer on the default branch (a force
+push kept the pin and dropped it) stays in the issue, marked so, and while
+it is not ticked the run fails as an error: the series' history changed.
+Each issue is read again just before it is updated, so a tick made while
+the run scanned the series is kept, and counts.
+
+ISSUES. ``--issues`` keeps one issue per series and check, found by a
+marker, ``<!-- relay-check: CHECK:SERIES -->``, the body's last line and
+the only one read. The diff's (label ``relay``) is opened while the series'
+diff is not empty, its body updated each night, and closed when the diff is
+empty or the series is no longer compared (it cut over). The watch's (label
+``cutover-watch``) lists each flagged commit as a task: a person ports the
+commit to the pool by pull request, records it in a comment and ticks it. A
+ticked commit stays ticked and no longer fails the run; a new one reopens
+the issue if it was closed. The tool never closes a watch issue.
+``--print-issues`` prints what ``--issues`` would post, writing nothing.
+
+THE RELAY'S DELIVERY (``.github/workflows/relay.yml``). ``queue`` says
+what a target (a repository in relay.yml's TARGETS, cloned at its main) is
+owed: its last delivery, the newest commit on its main that carries the
+trailer, has one parent, names the App as committer, is the merge commit of
+a pull request the App merged (the watch's proof) and whose tree holds the
+record of the site (``.relay/delivered.json``), so a probe that carried the
+trailer and wrote no record is none; whether anything under its
+``lectures/`` or ``.relay/`` differs from that delivery (by content, so an
+edit undone since is none); and each pool commit on main since the one its
+trailer names that reaches the site (tools/affected-sites) or changes the
+ledger (whose rewrites the relay reads), delivered in
+turn with ``tools/relay deliver`` on a scratch worktree, as relay.yml makes
+each, so a commit that changes nothing is dropped and the simulation stops
+at the first the lint refuses or the volume hold holds. ``ready`` decides,
+from the target read live, whether a run delivers one commit now: the check
+before each delivery (the owner's decision of 10 December 2026: refused if
+the series was edited since its last delivery), and its place in the queue
+(only the oldest undelivered commit that changes the target is delivered,
+unless a person's dispatch folds the earlier ones in). ``notice`` posts a
+delivery that changes lecture text, or a refusal with how to deliver it, to
+the target's ``relay-notice`` issue here (opened by the first) and, unless
+with ``--pool-pr`` (a live target), to the merged pool pull request, once for each target,
+commit and kind. ``pending`` is the morning check: for each target whose
+site has cut over, the deliveries it is owed (from its last delivery, or
+before its first from the commit that marked the site's cutover), late once
+on main for ``--grace`` hours; a late one, or a target whose deliveries an
+edit stopped, fails it and keeps one ``relay-pending`` issue per target
+open, closed once none is, or once the target is no longer checked (its
+site's ``cutover:`` mark removed, or the target gone from TARGETS).
+
+Usage
+-----
+    tools/relay-check series
+    tools/relay-check diff [SERIES ...] [--json FILE] [--summary FILE] [--issues | --print-issues] [--repo R]
+    tools/relay-check watch [SERIES ...] [--today YYYY-MM-DD] [--through "S=YYYY-MM-DD ..."]
+                            [--checkout S=DIR ...] [--json FILE] [--summary FILE] [--issues | --print-issues] [--repo R]
+    tools/relay-check queue SITE TARGET --target-dir DIR [--through C] [--since C] [--first] [--hold-over N] [--json FILE]
+    tools/relay-check ready SITE TARGET --target-dir DIR --commit C [--by-hand [--fold] [--overwrite-edits]]
+                            [--hold-over N] [--json FILE]
+    tools/relay-check notice SITE TARGET --commit C --kind KIND [--why TEXT] [--plan FILE] [--merged SHA]
+                             [--pull-request URL] [--pool-pr] [--print] [--repo R]
+    tools/relay-check pending [--grace HOURS] [--now ISO] [--checkout TARGET=DIR ...] [--json FILE] [--summary FILE]
+                              [--issues | --print-issues] [--repo R]
+
+``diff`` with no SERIES checks every series it should; a series named must
+be one of them. ``watch`` with no SERIES watches every marked series inside
+its window; a series named is watched whatever the day, and must be marked.
+
+Exit status: 0 nothing found (``queue``, ``ready`` and ``notice``: done,
+whatever they found, which their JSON says); 1 a difference (``diff``), a
+flagged commit not ticked as ported (``watch``), or a late delivery or an
+edited target (``pending``); 2 an error in any series (a mirror
+that lags its pin, a relay that stopped, a pin that is not on the series'
+default branch, a git or GitHub read that failed), after the others are
+checked and reported.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+MANIFEST = ROOT / "sync" / "manifest.yml"
+# The ledger, as a path in a pool commit: tools/relay reads its rewrites and asset digests to make what it
+# delivers, and tools/affected-sites places it on no site, so the queue takes a commit that changes it.
+LEDGER_PATH = "sync/ledger.yml"
+
+APP_LOGIN = "quantecon-lectures[bot]"
+APP_EMAIL_RE = re.compile(r"\d+\+quantecon-lectures\[bot\]@users\.noreply\.github\.com")
+# tools/relay's trailer: the pool commit, then its pull request if it has one.
+TRAILER_RE = re.compile(r"QuantEcon/lectures@[0-9a-f]{40}(?: \(QuantEcon/lectures#\d+\))?")
+# How long the watch runs after a cutover, in days after the mark's date (#82: two weeks for a series that
+# owns lectures; the owner set dp's, a consumer's, to one week).
+WATCH_DAYS = {"owner": 14, "consumer": 7}
+# tools/relay's classes that are no difference: a series file the tree does not hold, which no delivery touches.
+LEFT_AS_IS = ("unlisted", "unused")
+DIFF_ROWS_CAP = 100
+
+DIFF_LABEL = "relay"
+WATCH_LABEL = "cutover-watch"
+MARKER_RE = re.compile(r"<!-- relay-check: ((?:diff|watch|notice|pending):[A-Za-z0-9_./-]+) -->")
+GONE_NOTE = "**No longer on"
+
+
+class CheckError(Exception):
+    """A series cannot be checked: reported, then the others go on (exit 2)."""
+
+
+def load_tool(name: str, module: str):
+    loader = importlib.machinery.SourceFileLoader(module, str(TOOLS / name))
+    spec = importlib.util.spec_from_loader(module, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_url():
+    server, repo, run_id = (os.environ.get(k) for k in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"))
+    return f"{server}/{repo}/actions/runs/{run_id}" if server and repo and run_id else None
+
+
+WORD_JOINER = "\u2060"
+
+
+def cell(text) -> str:
+    """Text a table cell or a list item shows: one line, no column break, no
+    ``<`` that could start a comment (a marker) or a tag, and nothing GitHub
+    reads as a mention, a reference or an address (a word joiner after each
+    ``@`` and ``#`` and inside each ``://``), so a name or subject from a
+    series pings no one and links no issue."""
+    text = " ".join(str(text).split()).replace("|", "\\|").replace("<", "&lt;")
+    text = re.sub(r"([@#])(?=\S)", "\\1" + WORD_JOINER, text)
+    return text.replace("://", ":" + WORD_JOINER + "//")
+
+
+def inert(text, table=False) -> str:
+    """Text from a series (a commit's subject, author or files, a path) as
+    inline code, on one line, so nothing in it is a mention, a reference, a
+    link, a comment or markup. In a table a ``|`` is escaped, which GitHub
+    undoes inside a cell's code."""
+    text = " ".join(str(text).split())
+    if not text:
+        return "—"
+    if table:
+        text = text.replace("|", "\\|")
+    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
+# --------------------------------------------------------------------------- #
+# The series                                                                  #
+# --------------------------------------------------------------------------- #
+def manifest():
+    """``{key: {repo, branch, consumer, mark}}`` in manifest order. The marks
+    and classes are read as tools/promote reads them, so a malformed mark or
+    an unknown class is an error here too."""
+    promote = load_tool("promote", "qe_relay_check_promote")
+    try:
+        order, consumers = promote.load_manifest()
+        marks = promote.load_marks()
+    except SystemExit as exc:
+        raise CheckError(str(exc)) from None
+    data = yaml.safe_load(MANIFEST.read_text(encoding="utf-8")) or {}
+    default_branch = (data.get("defaults") or {}).get("branch", "main")
+    out = {}
+    for key in order:
+        cfg = (data.get("series") or {}).get(key) or {}
+        out[key] = {"repo": cfg.get("repo"), "branch": cfg.get("branch", default_branch),
+                    "consumer": key in consumers, "mark": marks.get(key)}
+    return out
+
+
+def diff_series(series: dict):
+    """The series the daily diff checks: those that own lectures and have not cut over."""
+    return [k for k, s in series.items() if not s["consumer"] and not s["mark"]]
+
+
+# --------------------------------------------------------------------------- #
+# GitHub                                                                      #
+# --------------------------------------------------------------------------- #
+def gh(args, input_text=None) -> str:
+    if shutil.which("gh") is None:
+        raise CheckError("the GitHub CLI (`gh`) is not on PATH")
+    proc = subprocess.run(["gh", *args], input=input_text, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise CheckError(f"gh {' '.join(args[:3])}… failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def gh_api(path: str):
+    return json.loads(gh(["api", "-H", "Accept: application/vnd.github+json", path]) or "null")
+
+
+def marker_of(body):
+    lines = str(body or "").rstrip().splitlines()
+    found = MARKER_RE.fullmatch(lines[-1].strip()) if lines else None
+    return found.group(1) if found else None
+
+
+def standing(repo: str, label: str, state: str):
+    """``{key: [issue, ...]}``, oldest first, for the issues with ``label``
+    whose last line is a marker."""
+    items = json.loads(gh(["issue", "list", "--repo", repo, "--label", label, "--state", state, "--limit", "500",
+                           "--json", "number,title,body,state"]) or "[]")
+    found = {}
+    for it in sorted(items, key=lambda i: i["number"]):
+        key = marker_of(it.get("body"))
+        if key:
+            found.setdefault(key, []).append(it)
+    return found
+
+
+def ensure_label(repo, label, colour, description):
+    gh(["label", "create", label, "--repo", repo, "--force", "--color", colour, "--description", description])
+
+
+# --------------------------------------------------------------------------- #
+# The daily diff                                                              #
+# --------------------------------------------------------------------------- #
+def run_relay(key: str, out: Path) -> int:
+    """``tools/relay diff KEY --strict --json OUT``, its output in the log."""
+    sys.stdout.flush()
+    return subprocess.run([sys.executable, str(TOOLS / "relay"), "diff", key, "--strict", "--json", str(out)]).returncode
+
+
+def check_diff(key: str, tmp: Path) -> dict:
+    out = tmp / f"{key}.json"
+    print(f"::group::tools/relay diff {key} --strict", flush=True)
+    try:
+        rc = run_relay(key, out)
+    finally:
+        print("::endgroup::", flush=True)
+    report = None
+    if out.is_file():
+        try:
+            report = json.loads(out.read_text(encoding="utf-8"))
+        except ValueError:
+            report = None
+    result = {"series": key, "rc": rc, "error": None, "report": report, "differences": []}
+    if rc not in (0, 1) or report is None:
+        result["error"] = (f"tools/relay diff {key} stopped (exit {rc}): its error is in the log"
+                           if rc not in (0, 1) else f"tools/relay diff {key} wrote no report (exit {rc})")
+        return result
+    result["differences"] = [d for d in report.get("differences") or [] if d.get("class") not in LEFT_AS_IS]
+    if rc == 1 and not result["differences"]:
+        result["error"] = f"tools/relay diff {key} exited 1 with no difference in its report"
+    if rc == 0 and result["differences"]:
+        result["error"] = f"tools/relay diff {key} exited 0 with differences in its report"
+    return result
+
+
+def diff_line(r: dict) -> str:
+    if r["error"]:
+        return f"error: {r['error']}"
+    if not r["differences"]:
+        return "empty"
+    rep = r["report"]
+    return (f"{len(r['differences'])} difference{'s' if len(r['differences']) != 1 else ''} "
+            f"({rep.get('unexplained', 0)} unexplained, {rep.get('explained', 0)} explained)")
+
+
+def class_counts(differences) -> str:
+    counts = {}
+    for d in differences:
+        counts[d["class"]] = counts.get(d["class"], 0) + 1
+    return ", ".join(f"{c} {n}" for c, n in sorted(counts.items()))
+
+
+def differences_table(differences) -> list:
+    rows = ["| Class | Path | Detail |", "| --- | --- | --- |"]
+    for d in differences[:DIFF_ROWS_CAP]:
+        rows.append(f"| {cell(d['class'])} | {inert(d['path'], table=True)} | {cell(d.get('detail', ''))} |")
+    if len(differences) > DIFF_ROWS_CAP:
+        rows.append(f"| … | {len(differences) - DIFF_ROWS_CAP} more | `tools/relay diff` lists them all |")
+    return rows
+
+
+def diff_summary(results, series, skipped) -> str:
+    pool = next((r["report"]["pool"] for r in results if r.get("report") and r["report"].get("pool")), None)
+    lines = ["### The relay's daily check", ""]
+    lines.append("The relay of the pool" + (f" at `{pool[:7]}`" if pool else "")
+                 + " against each series that owns lectures and has not cut over, at its pin (`tools/relay diff "
+                   "SERIES --strict`). Before a series' cutover it must be empty: any difference, explained or "
+                   "not, holds the cutover (QuantEcon/project-monorepo#81).")
+    lines.append("")
+    if results:
+        lines += ["| Series | Pin | Files in the tree | Equal | Result |", "| --- | --- | --- | --- | --- |"]
+        for r in results:
+            rep = r.get("report") or {}
+            pin = rep.get("series_pin") or ""
+            lines.append(f"| {r['series']} | {f'`{pin[:7]}`' if pin else '—'} | {rep.get('files', '—')} | "
+                         f"{rep.get('equal', '—')} | {cell(diff_line(r))} |")
+        lines.append("")
+    else:
+        lines += ["No series to check: every series that owns lectures has cut over.", ""]
+    if skipped:
+        lines += ["Not checked: " + "; ".join(f"{k} ({why})" for k, why in skipped.items()) + ".", ""]
+    for r in results:
+        if r["differences"] and not r["error"]:
+            lines += [f"#### {r['series']}: {class_counts(r['differences'])}", ""] + differences_table(r["differences"]) + [""]
+    return "\n".join(lines) + "\n"
+
+
+def diff_title(key: str) -> str:
+    return f"relay({key}): the relay of the pool differs from the series"
+
+
+def diff_body(r: dict, series: dict) -> str:
+    key, rep = r["series"], r["report"]
+    pool, pin = (rep.get("pool") or "")[:7], (rep.get("series_pin") or "")[:7]
+    url = run_url()
+    parts = [
+        f"**The relay of the pool differs from {key}'s `lectures/` at its pin: {cell(diff_line(r))}.**",
+        "",
+        f"`tools/relay diff {key} --strict`, the pool at `{pool}` against {series[key]['repo']} at `{pin}`: "
+        f"{rep.get('files')} files in the tree, {rep.get('equal')} equal to the series'.",
+        "",
+        *differences_table(r["differences"]),
+        "",
+        "Before the series' cutover the relay of the pool must equal the series byte for byte, so that its first "
+        "delivery changes nothing (QuantEcon/project-monorepo#81, the relay in daily shadow with an empty diff; "
+        "the cutover checklist's A1). An explained difference still counts: `pool-lag` clears when the "
+        "drift-check's refresh pull request merges. Locally: `tools/sync "
+        f"{key}`, then `tools/relay diff {key} --strict`.",
+        "",
+        f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".",
+        "",
+        "_Opened by `tools/relay-check diff` after the daily drift-check; it updates this body while the diff is "
+        "not empty and closes the issue when it is empty. It writes nothing to the series._",
+        "",
+        f"<!-- relay-check: diff:{key} -->",
+    ]
+    return "\n".join(parts)
+
+
+def sync_diff_issues(results, series, repo: str, compared):
+    """Open or update the issue of each series whose diff is not empty, close
+    the issue of one whose diff is empty or that is no longer compared, and
+    leave the issue of one that could not be checked as it is."""
+    ensure_label(repo, DIFF_LABEL, "B60205", "Opened by tools/relay-check: the relay of the pool differs from a series")
+    existing = standing(repo, DIFF_LABEL, "open")
+    url = run_url()
+    run = f" ([run]({url}))" if url else ""
+    done = []
+    for r in results:
+        key = f"diff:{r['series']}"
+        found = existing.pop(key, [])
+        if r["error"]:
+            continue
+        keep, extra = (found[0], found[1:]) if found else (None, [])
+        for it in extra:
+            gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment",
+                f"Duplicate: this diff is tracked in #{keep['number']}{run}."])
+        if r["differences"]:
+            body = diff_body(r, series)
+            if keep:
+                gh(["issue", "edit", str(keep["number"]), "--repo", repo, "--title", diff_title(r["series"]),
+                    "--body-file", "-"], input_text=body)
+                done.append(f"updated #{keep['number']} ({r['series']})")
+            else:
+                out = gh(["issue", "create", "--repo", repo, "--title", diff_title(r["series"]), "--label", DIFF_LABEL,
+                          "--body-file", "-"], input_text=body)
+                done.append(f"opened {out.strip()} ({r['series']})")
+        elif keep:
+            gh(["issue", "close", str(keep["number"]), "--repo", repo, "--comment",
+                f"Resolved: the relay of the pool equals {r['series']}'s `lectures/` at its pin{run}."])
+            done.append(f"closed #{keep['number']} ({r['series']})")
+    for key, found in existing.items():
+        name = key.split(":", 1)[1]
+        if name in compared:
+            continue
+        mark = (series.get(name) or {}).get("mark")
+        why = (f"{name} cut over on {mark['date']}, so its diff is no longer checked (after a cutover the check is "
+               "the one after each delivery)" if mark else f"{name} is no longer a series this check compares")
+        for it in found:
+            gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment", f"No longer compared: {why}{run}."])
+            done.append(f"closed #{it['number']} ({name}, no longer compared)")
+    print("issues: " + ("; ".join(done) if done else "nothing to change"))
+
+
+def cmd_diff(args) -> int:
+    series = manifest()
+    wanted = diff_series(series)
+    keys = args.series or wanted
+    for k in keys:
+        if k not in wanted:
+            why = ("not a series in sync/manifest.yml" if k not in series else
+                   "a consumer" if series[k]["consumer"] else "cut over")
+            raise CheckError(f"{k} is {why}: the daily diff checks only a series that owns lectures and has not "
+                             "cut over")
+    skipped = {k: ("a consumer" + (f", cut over on {s['mark']['date']}" if s["mark"] else "")) if s["consumer"]
+               else f"cut over on {s['mark']['date']}" for k, s in series.items() if k not in wanted}
+    with tempfile.TemporaryDirectory(prefix="relay-check-") as tmp:
+        results = [check_diff(k, Path(tmp)) for k in keys]
+    text = diff_summary(results, series, skipped)
+    print("\n" + text)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as fh:
+            fh.write(text)
+    if args.json:
+        Path(args.json).write_text(json.dumps({"check": "diff", "results": results}, indent=2) + "\n", encoding="utf-8")
+    if args.print_issues:
+        for r in results:
+            if r["differences"] and not r["error"]:
+                print(f"--issues would keep this open, labelled `{DIFF_LABEL}`:\n### {diff_title(r['series'])}\n"
+                      f"{diff_body(r, series)}\n")
+    if args.issues:
+        sync_diff_issues(results, series, args.repo or os.environ.get("GITHUB_REPOSITORY"), set(wanted))
+    if any(r["error"] for r in results):
+        return 2
+    return 1 if any(r["differences"] for r in results) else 0
+
+
+# --------------------------------------------------------------------------- #
+# The watch after a cutover                                                   #
+# --------------------------------------------------------------------------- #
+def git(cwd: Path, *args) -> str:
+    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        said = proc.stderr.strip().splitlines()
+        raise CheckError(f"`git {' '.join(args[:4])}` failed: " + (said[-1] if said else f"exit {proc.returncode}"))
+    return proc.stdout
+
+
+def window(s: dict, through: dict, key: str):
+    """The watch's first and last day (UTC, both included)."""
+    start = date.fromisoformat(s["mark"]["date"])
+    end = through.get(key) or start + timedelta(days=WATCH_DAYS["consumer" if s["consumer"] else "owner"])
+    return start, end
+
+
+def checkout(key: str, s: dict, tmp: Path, local: dict) -> Path:
+    if key in local:
+        return local[key]
+    if not s.get("repo") or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", s["repo"]):
+        raise CheckError(f"{key}'s repository in sync/manifest.yml is not owner/name")
+    dest = tmp / key
+    proc = subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", "--no-checkout", "--single-branch",
+                           "--branch", s["branch"], f"https://github.com/{s['repo']}.git", str(dest)],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise CheckError(f"could not clone {s['repo']}: {proc.stderr.strip()}")
+    return dest
+
+
+FIELDS = ("sha", "parents", "author", "author_email", "date", "committer", "committer_email", "subject", "trailers")
+LOG_FORMAT = ("%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%s%x1f"
+              "%(trailers:key=Relayed-from,valueonly,separator=%x1d)")
+
+
+def commits_after(repo_dir: Path, pin: str):
+    """``(head, commits)``: the commits on HEAD after ``pin`` that touch
+    ``lectures``, newest first, each with the files under it that it changed
+    (against its first parent)."""
+    try:
+        git(repo_dir, "cat-file", "-e", f"{pin}^{{commit}}")
+    except CheckError:
+        raise CheckError(f"the cutover pin {pin[:12]} is not in the series' history: it is not on the default "
+                         "branch, so its history was rewritten") from None
+    head = git(repo_dir, "rev-parse", "HEAD").strip()
+    if subprocess.run(["git", "-C", str(repo_dir), "merge-base", "--is-ancestor", pin, head]).returncode != 0:
+        raise CheckError(f"the cutover pin {pin[:12]} is not an ancestor of the default branch ({head[:12]}): "
+                         "its history was rewritten")
+    commits = log_commits(repo_dir, "--full-history", f"{pin}..{head}", "--", "lectures")
+    for c in commits:
+        if c["parents"]:
+            files = git(repo_dir, "diff", "-z", "--name-only", "--no-renames", c["parents"][0], c["sha"], "--",
+                        "lectures")
+        else:
+            files = git(repo_dir, "ls-tree", "-z", "-r", "--name-only", c["sha"], "--", "lectures")
+        c["files"] = [f for f in files.split("\0") if f]
+    return head, commits
+
+
+def log_commits(repo_dir: Path, *rev):
+    """The commits ``git log REV...`` lists, newest first, each a dict of
+    ``FIELDS`` (``parents`` and ``trailers`` as lists)."""
+    out = git(repo_dir, "log", f"--format={LOG_FORMAT}", *rev)
+    commits = []
+    for record in out.split("\x1e")[1:]:
+        c = dict(zip(FIELDS, record.rstrip("\n").split("\x1f")))
+        c["parents"] = c["parents"].split()
+        c["trailers"] = [t.strip() for t in c["trailers"].split("\x1d") if t.strip()]
+        commits.append(c)
+    return commits
+
+
+def not_a_delivery(c: dict, repo: str, branch: str, api=None):
+    """``None`` when the commit is the relay's delivery, else why it is not.
+    What git holds is read first; GitHub is asked only about a commit that
+    passes it. The committer, in git and on GitHub, is only a consistency
+    check (GitHub reads the account from the unsigned committer email); the
+    proof is that the commit is the merge commit of a pull request into
+    ``branch`` that the App merged."""
+    return git_reason(c) or not_merged_by_the_app(c, repo, branch, api)
+
+
+def git_reason(c: dict):
+    """``not_a_delivery``'s test of what git holds: ``None`` when the commit
+    carries the trailer, has one parent and names the App as its committer,
+    else why not."""
+    if not any(TRAILER_RE.fullmatch(t) for t in c["trailers"]):
+        return "no `Relayed-from: QuantEcon/lectures@…` trailer"
+    if len(c["parents"]) != 1:
+        return f"it carries the trailer, but has {len(c['parents'])} parents: the relay's commit has one"
+    if c["committer"] != APP_LOGIN or not APP_EMAIL_RE.fullmatch(c["committer_email"]):
+        return f"it carries the trailer, but git records {c['committer']} ({c['committer_email']}) as its committer"
+    return None
+
+
+def not_merged_by_the_app(c: dict, repo: str, branch: str, api=None):
+    """``not_a_delivery``'s test of what GitHub records, for a commit that
+    passes what git holds: ``None`` when it is the merge commit of a pull
+    request into ``branch`` that the App merged, else why not."""
+    api = api or gh_api
+    try:
+        found = api(f"repos/{repo}/commits/{c['sha']}") or {}
+    except CheckError as exc:
+        if "(HTTP 404)" in str(exc) or "(HTTP 422)" in str(exc):
+            return f"it carries the trailer, but GitHub has no such commit in {repo}"
+        raise
+    login = (found.get("committer") or {}).get("login")
+    if login != APP_LOGIN:
+        return f"it carries the trailer, but GitHub names {login or 'no account'} as its committer"
+    pulls = [p for p in api(f"repos/{repo}/commits/{c['sha']}/pulls") or []
+             if p.get("merged_at") and (p.get("base") or {}).get("ref") == branch
+             and ((p.get("base") or {}).get("repo") or {}).get("full_name", repo).lower() == repo.lower()]
+    if not pulls:
+        return f"it carries the trailer, but came by no merged pull request into {branch}"
+    reasons = []
+    for p in pulls:
+        pr = api(f"repos/{repo}/pulls/{p['number']}") or {}
+        merger = (pr.get("merged_by") or {}).get("login")
+        merge_sha = pr.get("merge_commit_sha") or ""
+        if merger == APP_LOGIN and merge_sha == c["sha"]:
+            return None
+        if merger != APP_LOGIN:
+            reasons.append(f"pull request {p['number']} was merged by {merger or 'no account'}, not the App")
+        else:
+            reasons.append(f"it is not the merge commit of pull request {p['number']}, which the App merged "
+                           f"(that is {merge_sha[:7] or 'none'}): it rode on the delivery's pull request")
+    return "it carries the trailer, but " + "; ".join(reasons)
+
+
+def watch_one(key: str, s: dict, tmp: Path, local: dict, api=None) -> dict:
+    pin = s["mark"]["pin"]
+    repo_dir = checkout(key, s, tmp, local)
+    head, commits = commits_after(repo_dir, pin)
+    flagged, delivered = [], []
+    for c in commits:
+        why = not_a_delivery(c, s["repo"], s["branch"], api)
+        if why is None:
+            delivered.append(c)
+        else:
+            c["why"] = why
+            flagged.append(c)
+    return {"head": head, "commits": len(commits), "delivered": delivered, "flagged": flagged}
+
+
+def commit_url(repo: str, sha: str) -> str:
+    return f"https://github.com/{repo}/commit/{sha}"
+
+
+def commit_item(r: dict, c: dict) -> str:
+    files = c["files"][:10] + ([f"and {len(c['files']) - 10} more"] if len(c["files"]) > 10 else [])
+    return (f"[`{c['sha'][:7]}`]({commit_url(r['repo'], c['sha'])}) {c['date'][:10]}, {inert(c['author'])}: "
+            f"{inert(c['subject'])} (committed by {inert(c['committer'])}); {inert(', '.join(files))}. "
+            f"Not the relay's: {cell(c['why'])}.")
+
+
+def watch_title(key: str) -> str:
+    return f"watch({key}): commits in lectures/ after the cutover"
+
+
+def watch_body(r: dict, ticked: set) -> str:
+    url = run_url()
+    open_ = [c for c in r["flagged"] if c["sha"] not in ticked]
+    gone = r.get("missing") or []
+    parts = [
+        f"**{len(r['flagged'])} commit{'s' if len(r['flagged']) != 1 else ''} on {r['repo']}'s `{r['branch']}` "
+        f"touched `lectures/` after its cutover pin, `{r['pin'][:7]}`, and {'are' if len(r['flagged']) != 1 else 'is'} "
+        f"not the relay's: {len(open_)} not yet ticked as ported.**"
+        + (f" {len(gone)} commit{'s' if len(gone) != 1 else ''} listed here {'are' if len(gone) != 1 else 'is'} no "
+           f"longer on `{r['branch']}`: the series' history was rewritten, and the run fails while one is not "
+           "ticked." if gone else ""),
+        "",
+        f"{r['series']} cut over on {r['date']} (its `cutover:` mark in `sync/manifest.yml`); the watch "
+        + (f"ran through {r['through']} (UTC), and is kept on while this issue lists a commit not ticked as ported."
+           if r.get("kept") else f"runs through {r['through']} (UTC).")
+        + " Nothing carries a series' commits into the pool after its switch, so each commit "
+        "below is ported to the pool by pull request (the cutover checklist's E1). Once it is, record the pull "
+        "request in a comment and tick the commit here: a ticked commit no longer fails the nightly run.",
+        "",
+        *[f"- [{'x' if c['sha'] in ticked else ' '}] {commit_item(r, c)}" for c in r["flagged"]],
+        *[f"- [{'x' if m['sha'] in ticked else ' '}] {m['text']}" for m in gone],
+        "",
+        f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".",
+        "",
+        "_Opened by `tools/relay-check watch`; it updates this body each night of the watch and keeps every tick. "
+        "It never closes this issue, and reopens it for a commit not yet listed. It writes nothing to the series._",
+        "",
+        f"<!-- relay-check: watch:{r['series']} -->",
+    ]
+    return "\n".join(parts)
+
+
+def tasks_in(body, repo: str) -> dict:
+    """``{sha: (ticked, text)}``, in order, for each task in an issue body: a
+    list item whose checkbox is followed by the link to one of the series'
+    own commits, as the watch writes it (``commit_item``). Any other line,
+    a note linking a commit in another repository included, is no task. The
+    first task for a commit decides."""
+    pattern = re.compile(r"^\s*[-*] \[([ xX])\] (\[`[0-9a-f]{7,40}`\]\(https://github\.com/" + re.escape(repo)
+                         + r"/commit/([0-9a-f]{40})\).*)$")
+    out = {}
+    for line in str(body or "").splitlines():
+        m = pattern.match(line)
+        if m and m.group(3) not in out:
+            out[m.group(3)] = (m.group(1) != " ", m.group(2))
+    return out
+
+
+def task_states(issues, repo: str) -> dict:
+    """``{sha: (ticked, text)}`` for every commit a series' watch issues hold
+    a task for, each decided by the open issue first, then the oldest."""
+    out = {}
+    for it in sorted(issues, key=lambda i: (i["state"].lower() != "open", i["number"])):
+        for sha, state in tasks_in(it.get("body"), repo).items():
+            out.setdefault(sha, state)
+    return out
+
+
+def ticks_of(issues, repo: str) -> set:
+    return {sha for sha, (ticked, _) in task_states(issues, repo).items() if ticked}
+
+
+def unticked_of(issues, repo: str) -> set:
+    """The commits a series' watch issues list and no one has ticked."""
+    return {sha for sha, (ticked, _) in task_states(issues, repo).items() if not ticked}
+
+
+def listed_missing(found, scanned: set, branch: str, repo: str):
+    """The commits a series' watch issues list that the scan no longer finds
+    on the default branch, each with its task's text (the open issue's
+    first), marked as gone."""
+    out = []
+    for sha, (_, text) in task_states(found, repo).items():
+        if sha not in scanned:
+            if GONE_NOTE not in text:
+                text += f" {GONE_NOTE} `{branch}`: the series' history was rewritten.**"
+            out.append({"sha": sha, "text": text})
+    return out
+
+
+def tasks_of(r: dict) -> set:
+    """The commits a series' watch issue holds a task for."""
+    return {c["sha"] for c in r["flagged"]} | {m["sha"] for m in r.get("missing") or []}
+
+
+def write_watch_issues(results, repo: str, existing: dict, ticks: dict):
+    """Open, update or reopen the issue of each series with a flagged commit,
+    keeping its ticks. The issue is read again just before its update, and
+    that read decides the state of each commit it lists, ticked or not, so
+    a tick or an untick made while the run scanned the series is kept;
+    the ticks read before the scan (``ticks``) decide only for a commit it
+    does not list. ``ticks`` is updated to match, so the run's result counts
+    what the issue holds. A series with no task gets no issue, and an issue
+    of its is left as it is."""
+    flagged = [r for r in results if not r.get("error") and tasks_of(r)]
+    if not flagged:
+        print("issues: nothing flagged, nothing to change")
+        return
+    ensure_label(repo, WATCH_LABEL, "D93F0B", "Opened by tools/relay-check: a commit in a cut-over series' "
+                                              "lectures/ to port to the pool")
+    done = []
+    for r in flagged:
+        found = existing.get(f"watch:{r['series']}") or []
+        keep = next((it for it in found if it["state"].lower() == "open"), found[0] if found else None)
+        ticked = ticks.get(r["series"], set())
+        if keep is not None:
+            fresh = json.loads(gh(["issue", "view", str(keep["number"]), "--repo", repo, "--json", "body,state"])
+                               or "{}")
+            keep = {**keep, "body": fresh.get("body", keep.get("body")), "state": fresh.get("state", keep["state"])}
+            now = tasks_in(keep["body"], r["repo"])
+            ticked = ({sha for sha in ticked if sha not in now}
+                      | {sha for sha, (is_ticked, _) in now.items() if is_ticked}) & tasks_of(r)
+            ticks[r["series"]] = ticked
+        body = watch_body(r, ticked)
+        if keep is None:
+            out = gh(["issue", "create", "--repo", repo, "--title", watch_title(r["series"]), "--label", WATCH_LABEL,
+                      "--body-file", "-"], input_text=body)
+            done.append(f"opened {out.strip()} ({r['series']})")
+            continue
+        listed = set(tasks_in(keep.get("body"), r["repo"]))
+        if keep["state"].lower() != "open":
+            if tasks_of(r) <= ticked and listed >= tasks_of(r):
+                done.append(f"left #{keep['number']} closed ({r['series']}: every commit ticked)")
+                continue
+            gh(["issue", "reopen", str(keep["number"]), "--repo", repo])
+            done.append(f"reopened #{keep['number']} ({r['series']})")
+        gh(["issue", "edit", str(keep["number"]), "--repo", repo, "--title", watch_title(r["series"]),
+            "--body-file", "-"], input_text=body)
+        done.append(f"updated #{keep['number']} ({r['series']})")
+    print("issues: " + "; ".join(done))
+
+
+def watch_summary(results, skipped, ticks, kept=None) -> str:
+    lines = ["### The watch after a cutover", ""]
+    lines.append("For each series inside its watch, the commits on its default branch after its cutover pin that "
+                 "touch `lectures/`, other than the relay's own deliveries (the cutover checklist's E1).")
+    lines.append("")
+    if results:
+        lines += ["| Series | Cut over | Watched through (UTC) | Pin | Head | Commits in `lectures/` | Relay deliveries | "
+                  "Flagged | Result |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for r in results:
+            if r.get("error"):
+                lines.append(f"| {r['series']} | {r['date']} | {r['through']} | `{r['pin'][:7]}` | — | — | — | — | "
+                             f"error: {cell(r['error'])} |")
+                continue
+            open_ = [c for c in r["flagged"] if c["sha"] not in ticks.get(r["series"], set())]
+            result = ("clean" if not r["flagged"] else
+                      f"{len(open_)} to port" + (f", {len(r['flagged']) - len(open_)} ticked as ported"
+                                                 if len(open_) != len(r["flagged"]) else ""))
+            if r.get("history"):
+                result += f"; error: {cell(r['history'])}"
+            lines.append(f"| {r['series']} | {r['date']} | {r['through']} | `{r['pin'][:7]}` | `{r['head'][:7]}` | "
+                         f"{r['commits']} | {len(r['delivered'])} | {len(r['flagged'])} | {result} |")
+        lines.append("")
+    else:
+        lines += ["No series is inside its watch.", ""]
+    if kept:
+        lines += ["Kept on past its window: " + "; ".join(f"{k} ({why})" for k, why in kept.items()) + ".", ""]
+    if skipped:
+        lines += ["Not watched: " + "; ".join(f"{k} ({why})" for k, why in skipped.items()) + ".", ""]
+    for r in results:
+        if r.get("error") or not tasks_of(r):
+            continue
+        lines += [f"#### {r['series']}: commits not from the relay", ""]
+        for c in r["flagged"]:
+            mark = "x" if c["sha"] in ticks.get(r["series"], set()) else " "
+            lines.append(f"- [{mark}] {commit_item(r, c)}")
+        for m in r.get("missing") or []:
+            lines.append(f"- [{'x' if m['sha'] in ticks.get(r['series'], set()) else ' '}] {m['text']}")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def parse_pairs(text: str, what: str, value):
+    out = {}
+    for pair in (text or "").split():
+        key, sep, raw = pair.partition("=")
+        if not sep or not key or not raw:
+            raise CheckError(f"{what}: {pair!r} is not KEY=VALUE")
+        try:
+            out[key] = value(raw)
+        except ValueError:
+            raise CheckError(f"{what}: {pair!r} has no valid value") from None
+    return out
+
+
+def cmd_watch(args, api=None) -> int:
+    series = manifest()
+    today = date.fromisoformat(args.today) if args.today else datetime.now(timezone.utc).date()
+    through = parse_pairs(" ".join(args.through or []), "--through", date.fromisoformat)
+    local = {}
+    for value in args.checkout or []:  # each at its first `=`: a path may hold spaces
+        key, sep, path = value.partition("=")
+        if not sep or not key or not path:
+            raise CheckError(f"--checkout: {value!r} is not SERIES=DIR")
+        local[key] = Path(path).resolve()
+    for k in list(args.series) + list(through) + list(local):
+        if k not in series:
+            raise CheckError(f"{k} is not a series in sync/manifest.yml")
+        if not series[k]["mark"]:
+            raise CheckError(f"{k} has no `cutover:` mark in sync/manifest.yml, so it has no watch")
+    repo = args.repo or os.environ.get("GITHUB_REPOSITORY")
+    existing, issues_failed = None, False
+    if args.issues or (args.print_issues and repo):
+        try:
+            existing = standing(repo, WATCH_LABEL, "all")
+        except CheckError as exc:
+            issues_failed = True
+            print(f"relay-check watch: error: the watch issues could not be read: {exc}", file=sys.stderr)
+    keys, skipped, kept = [], {}, {}
+    for k, s in series.items():
+        if not s["mark"]:
+            continue
+        start, end = window(s, through, k)
+        open_ = unticked_of((existing or {}).get(f"watch:{k}") or [], s["repo"])
+        if args.series:
+            if k in args.series:
+                keys.append(k)
+        elif start <= today <= end:
+            keys.append(k)
+        elif today > end and open_:
+            keys.append(k)
+            numbers = ", ".join(f"#{it['number']}" for it in existing[f"watch:{k}"])
+            kept[k] = (f"its watch ended on {end}, and {numbers} lists {len(open_)} commit"
+                       f"{'s' if len(open_) != 1 else ''} not ticked as ported")
+        else:
+            skipped[k] = (f"its watch ended on {end}" if today > end else f"its watch starts on {start}")
+    results = []
+    with tempfile.TemporaryDirectory(prefix="relay-check-") as tmp:
+        for k in keys:
+            s = series[k]
+            start, end = window(s, through, k)
+            r = {"series": k, "repo": s["repo"], "branch": s["branch"], "date": s["mark"]["date"],
+                 "through": end.isoformat(), "pin": s["mark"]["pin"], "kept": k in kept, "missing": [],
+                 "history": None, "error": None}
+            try:
+                r.update(watch_one(k, s, Path(tmp), local, api))
+            except CheckError as exc:
+                r["error"] = str(exc)
+                print(f"relay-check watch {k}: error: {exc}", file=sys.stderr)
+            results.append(r)
+    ticks = {}
+    for r in results:
+        if existing is not None and not r.get("error"):
+            found = existing.get(f"watch:{r['series']}") or []
+            r["missing"] = listed_missing(found, {c["sha"] for c in r["flagged"] + r["delivered"]}, r["branch"],
+                                          r["repo"])
+            ticks[r["series"]] = ticks_of(found, r["repo"]) & tasks_of(r)
+    if args.print_issues:
+        for r in results:
+            if not r.get("error") and tasks_of(r):
+                print(f"--issues would keep this open, labelled `{WATCH_LABEL}`:\n### {watch_title(r['series'])}\n"
+                      f"{watch_body(r, ticks.get(r['series'], set()))}\n")
+    if args.issues and existing is not None:
+        try:
+            write_watch_issues(results, repo, existing, ticks)
+        except CheckError as exc:  # the summary is still written
+            issues_failed = True
+            print(f"relay-check watch: error: the issues could not be kept: {exc}", file=sys.stderr)
+    for r in results:
+        gone = [m["sha"] for m in r["missing"] if m["sha"] not in ticks.get(r["series"], set())]
+        if gone:
+            r["history"] = (f"{len(gone)} commit{'s' if len(gone) != 1 else ''} the issue lists, not ticked as "
+                            f"ported, {'are' if len(gone) != 1 else 'is'} no longer on {r['branch']}: its history "
+                            f"was rewritten ({', '.join(sha[:7] for sha in gone)})")
+            print(f"relay-check watch {r['series']}: error: {r['history']}", file=sys.stderr)
+    text = watch_summary(results, skipped, ticks, kept)
+    print("\n" + text)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as fh:
+            fh.write(text)
+    if args.json:
+        Path(args.json).write_text(json.dumps({"check": "watch", "today": today.isoformat(), "results": results,
+                                               "ticked": {k: sorted(v) for k, v in ticks.items()}}, indent=2) + "\n",
+                                   encoding="utf-8")
+    if issues_failed or any(r.get("error") or r.get("history") for r in results):
+        return 2
+    return 1 if any(c["sha"] not in ticks.get(r["series"], set()) for r in results for c in r["flagged"]) else 0
+
+
+# --------------------------------------------------------------------------- #
+# The delivery queue and the check before each delivery (relay.yml)           #
+# --------------------------------------------------------------------------- #
+RELAY_WORKFLOW = ROOT / ".github" / "workflows" / "relay.yml"
+RECORD = ".relay/delivered.json"
+POOL_SHA_RE = re.compile(r"QuantEcon/lectures@([0-9a-f]{40})")
+TARGET_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# How far back the last delivery is looked for, in commits that carry the trailer.
+TRAILER_LOOKBACK = 50
+# GitHub records a merged pull request against its merge commit a little after the merge: the newest delivery,
+# when git says it is one and GitHub does not yet, is read again this many times, the wait doubling from
+# LAG_SECONDS (the environment's RELAY_CHECK_LAG_SECONDS, for the tests), before it is passed over.
+LAG_TRIES = 5
+LAG_SECONDS = 5.0
+# The most deliveries one run plans: the rest wait for the next run, in order.
+MAX_SLOTS = 20
+
+
+def relay_env() -> dict:
+    """relay.yml's ``env:``: TARGETS, the site=owner/name pairs it delivers
+    to, and HOLD_OVER, the volume hold's limit, read where the relay reads
+    them, so a target added there is checked here with no other change."""
+    data = yaml.safe_load(RELAY_WORKFLOW.read_text(encoding="utf-8")) or {}
+    return data.get("env") or {}
+
+
+def targets() -> list:
+    """``[(site, target)]`` from relay.yml's TARGETS, in its order."""
+    pairs = []
+    for pair in str(relay_env().get("TARGETS") or "").split():
+        site, sep, target = pair.partition("=")
+        if not sep or not site or not TARGET_RE.fullmatch(target):
+            raise CheckError(f"relay.yml's TARGETS holds {pair!r}, not site=owner/name")
+        pairs.append((site, target))
+    return pairs
+
+
+def hold_over():
+    value = str(relay_env().get("HOLD_OVER") or "").strip()
+    if not value.isdigit():
+        raise CheckError(f"relay.yml's HOLD_OVER is {value!r}, not a number of pages")
+    return int(value)
+
+
+def record_site(repo_dir: Path, sha: str):
+    """The site the record at ``sha`` (``.relay/delivered.json``) is of, or
+    None when the commit's tree holds no record of the relay's."""
+    proc = subprocess.run(["git", "-C", str(repo_dir), "show", f"{sha}:{RECORD}"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    return data.get("site") if isinstance(data, dict) else None
+
+
+def last_delivery(repo_dir: Path, repo: str, site: str, branch: str = "main", api=None):
+    """``(delivery, passed_over)``: the newest commit on the series' HEAD, on
+    its first-parent line, that is the relay's delivery of ``site``, as
+    ``{sha, pool, subject, date}`` (``pool``: the pool commit its trailer
+    names), or None; and each newer commit carrying the trailer that is not
+    one, with why. A delivery carries the trailer, has one parent, names the
+    App as its committer and is the merge commit of a pull request the App
+    merged (``not_a_delivery``, the watch's test), and its tree holds the
+    record of ``site``, which every delivery writes (A9): so a probe that
+    carried the trailer and wrote no record is not one."""
+    passed_over, seen, waited = [], 0, False
+    for c in log_commits(repo_dir, "--first-parent", "HEAD"):
+        if not c["trailers"]:
+            continue
+        seen += 1
+        if seen > TRAILER_LOOKBACK:
+            break
+        if record_site(repo_dir, c["sha"]) != site:
+            why = f"its tree holds no {RECORD} of {site}, which every delivery of {site} writes"
+        else:
+            why = not_a_delivery(c, repo, branch, api)
+            if why is not None and not waited and git_reason(c) is None:
+                # Git says it is a delivery and GitHub does not, yet: the newest such commit (a delivery merged
+                # moments ago, which GitHub has not yet recorded against its pull request) is read again, so the
+                # next slot does not count from the delivery before it and refuse the relay's own commit as an
+                # edit. Only once: an older commit's record is long settled.
+                waited = True
+                wait = float(os.environ.get("RELAY_CHECK_LAG_SECONDS", LAG_SECONDS))
+                for _ in range(LAG_TRIES - 1):
+                    time.sleep(wait)
+                    wait *= 2
+                    why = not_merged_by_the_app(c, repo, branch, api)
+                    if why is None:
+                        break
+        pool = next((POOL_SHA_RE.match(t).group(1) for t in c["trailers"] if TRAILER_RE.fullmatch(t)), None)
+        if why is None and pool:
+            return {"sha": c["sha"], "pool": pool, "subject": c["subject"], "date": c["date"]}, passed_over
+        passed_over.append({"sha": c["sha"], "subject": c["subject"], "why": why or "its trailer names no pool commit"})
+    return None, passed_over
+
+
+def edited_since(repo_dir: Path, sha: str):
+    """What changed under ``lectures/`` or ``.relay/`` between the last
+    delivery ``sha`` and the series' HEAD, or None: ``{files, commits}``.
+    By content: a change undone since (a revert) is no change."""
+    files = [f for f in git(repo_dir, "diff", "--name-only", "--no-renames", "-z", sha, "HEAD", "--", "lectures",
+                            ".relay").split("\0") if f]
+    if not files:
+        return None
+    commits = [{"sha": c["sha"], "subject": c["subject"], "author": c["author"], "committer": c["committer"]}
+               for c in log_commits(repo_dir, "--full-history", f"{sha}..HEAD", "--", "lectures", ".relay")]
+    return {"files": files, "commits": commits}
+
+
+def pool_sha(rev: str) -> str:
+    proc = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise CheckError(f"QuantEcon/lectures has no commit {rev}")
+    return proc.stdout.strip()
+
+
+def known(rev: str) -> bool:
+    return subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{rev}^{{commit}}"],
+                          capture_output=True).returncode == 0
+
+
+def left_main(pool: str) -> bool:
+    """Whether the last delivery's pool commit has left main (main was
+    rewritten since it was delivered): it is no commit here, or no ancestor
+    of main's HEAD. Only then is a delivery counted from anywhere else."""
+    return not known(pool) or not is_ancestor(pool, "HEAD")
+
+
+def on_main_line(commit: str) -> bool:
+    """Whether a pool commit is on main's first-parent line: a squash or a
+    merge commit that landed on main, not a commit of a branch merged into
+    it, whose state main never held (so delivering it would undo what main
+    holds and later deliveries would put back)."""
+    return commit in git(ROOT, "rev-list", "--first-parent", "HEAD").split()
+
+
+def rewritten(pool: str, commit: str) -> str:
+    """Why the queue cannot be read when main was rewritten (a force push)
+    since the last delivery, and how a person goes on."""
+    return (f"the last delivery's pool commit {pool[:7]} is no longer on main: main was rewritten since it was "
+            "delivered, so what is owed cannot be counted from it. To go on, dispatch relay.yml by hand with a commit "
+            f"on main (such as {commit[:7]}) and fold-earlier: it is delivered from the pool at that commit, after "
+            "the check before each delivery, and the next deliveries are counted from it")
+
+
+def is_ancestor(a: str, b: str) -> bool:
+    return subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", a, b],
+                          capture_output=True).returncode == 0
+
+
+_RELAY = []
+
+
+def relay_tool():
+    if not _RELAY:
+        _RELAY.append(load_tool("relay", "qe_relay_check_relay"))
+    return _RELAY[0]
+
+
+def pool_info(sha: str) -> dict:
+    """A pool commit: its subject, author, the time it reached main (its
+    committer date), and the pull request its subject names."""
+    sha_, subject, author, date = git(ROOT, "log", "-1", "--format=%H%x00%s%x00%an%x00%cI", sha, "--").rstrip(
+        "\n").split("\x00")
+    return {"sha": sha_, "subject": subject, "author": author, "date": date,
+            "pr": relay_tool().pull_request_of(subject)}
+
+
+def reaching(site: str, after: str, through: str) -> list:
+    """The pool commits on main's first-parent line after ``after`` through
+    ``through``, oldest first, that reach ``site``, as tools/affected-sites
+    places each one's changed paths (against its first parent, read there
+    too), and each that changes the ledger, which tools/affected-sites
+    places on no site (no build reads it) but tools/relay reads to make the
+    delivered text and asset paths. A commit that reaches it may still
+    change nothing the relay delivers (a nightly pin reaches dp's build, a
+    ledger change may touch another site's lectures alone): ``simulate``
+    drops it."""
+    out = []
+    for c in git(ROOT, "rev-list", "--first-parent", "--reverse", f"{after}..{through}").split():
+        parents = git(ROOT, "rev-list", "--parents", "-n", "1", c).split()[1:]
+        if not parents:
+            continue
+        paths = git(ROOT, "diff", "--no-renames", "--name-only", "-z", parents[0], c)
+        if LEDGER_PATH in paths.split("\0"):
+            out.append(c)
+            continue
+        proc = subprocess.run([sys.executable, str(TOOLS / "affected-sites"), "-z", "--base", parents[0], site],
+                              input=paths, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise CheckError(f"tools/affected-sites stopped on {c[:7]}: {proc.stderr.strip()}")
+        if site in proc.stdout.split():
+            out.append(c)
+    return out
+
+
+def simulate(site: str, target_dir: Path, commits, hold_over=None, first=False):
+    """``(entries, no_op)``: the deliveries of ``commits`` to the series at
+    ``target_dir`` (its HEAD), oldest first, each made on the one before as
+    relay.yml makes it (``tools/relay deliver``, then a commit of the paths
+    it names), in a scratch worktree: the target's own checkout is not
+    touched. A commit that changes nothing is ``no_op``; each other is an
+    entry, ``deliver``, ``held`` (the volume hold), ``refused`` (the lint)
+    or ``error``. It stops after the first that is not ``deliver``, since no
+    later commit is delivered before it, and with ``first`` after the first
+    entry."""
+    entries, no_op = [], []
+    with tempfile.TemporaryDirectory(prefix="relay-queue-") as tmp:
+        tmp = Path(tmp)
+        scratch = tmp / "scratch"
+        git(target_dir, "worktree", "add", "-q", "--detach", str(scratch), "HEAD")
+        try:
+            for c in commits:
+                head = git(scratch, "rev-parse", "HEAD").strip()
+                plan_path = tmp / "plan.json"
+                plan_path.unlink(missing_ok=True)
+                cmd = [sys.executable, str(TOOLS / "relay"), "deliver", site, "--into", str(scratch), "--at", c,
+                       "--base-at", head, "--plan", str(plan_path)]
+                if hold_over is not None:
+                    cmd += ["--hold-over", str(hold_over)]
+                proc = subprocess.run(cmd, capture_output=True, text=True)
+                info = pool_info(c)
+                plan = json.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else None
+                if proc.returncode == 1 and plan is not None:
+                    entries.append({**info, "outcome": "refused", "lint": plan.get("lint") or []})
+                    break
+                if proc.returncode != 0 or plan is None:
+                    said = (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+                    entries.append({**info, "outcome": "error", "detail": said})
+                    break
+                if not plan["changed"]:
+                    no_op.append(c)
+                    continue
+                vol = plan.get("volume") or {}
+                entries.append({**info, "outcome": "held" if plan.get("hold") else "deliver", "hold": plan.get("hold"),
+                                "written": len(plan["written"]), "deleted": len(plan["deleted"]),
+                                "pages": vol.get("pages", []), "deleted_pages": vol.get("deleted_pages", []),
+                                "text": bool(vol.get("text"))})
+                if plan.get("hold") or first:
+                    break
+                commit_simulated(scratch, plan, tmp)
+        finally:
+            subprocess.run(["git", "-C", str(target_dir), "worktree", "remove", "--force", str(scratch)],
+                           capture_output=True)
+            subprocess.run(["git", "-C", str(target_dir), "worktree", "prune"], capture_output=True)
+    return entries, no_op
+
+
+def commit_simulated(scratch: Path, plan: dict, tmp: Path):
+    """Commit a simulated delivery as relay.yml commits a real one: exactly
+    the paths it names, with its message and author."""
+    names = tmp / "paths.nul"
+    names.write_bytes(b"".join(p.encode("utf-8") + b"\0" for p in plan["paths"]))
+    git(scratch, "--literal-pathspecs", "add", "-A", "-f", f"--pathspec-from-file={names}", "--pathspec-file-nul")
+    message = tmp / "message.txt"
+    message.write_text(plan["message"], encoding="utf-8")
+    env = {**os.environ, "GIT_AUTHOR_NAME": plan["author"]["name"], "GIT_AUTHOR_EMAIL": plan["author"]["email"],
+           "GIT_AUTHOR_DATE": plan["author"]["date"], "GIT_COMMITTER_NAME": "relay simulation",
+           "GIT_COMMITTER_EMAIL": "relay-simulation@invalid"}
+    proc = subprocess.run(["git", "-C", str(scratch), "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                           "commit", "-q", "--cleanup=verbatim", "-F", str(message)], env=env, capture_output=True,
+                          text=True)
+    if proc.returncode != 0:
+        raise CheckError(f"the simulated delivery could not be committed: {proc.stderr.strip()}")
+
+
+def series_of(site: str) -> dict:
+    s = manifest().get(site)
+    if s is None:
+        raise CheckError(f"{site} is not a series in sync/manifest.yml")
+    return s
+
+
+def switch_commit(site: str) -> str:
+    """The pool commit that added ``site``'s ``cutover:`` mark: until the
+    first delivery, the morning check counts from it."""
+    for c in git(ROOT, "log", "--first-parent", "--reverse", "--format=%H", "--", "sync/manifest.yml").split():
+        text = subprocess.run(["git", "-C", str(ROOT), "show", f"{c}:sync/manifest.yml"], capture_output=True,
+                              text=True).stdout
+        try:
+            stanza = ((yaml.safe_load(text) or {}).get("series") or {}).get(site) or {}
+        except yaml.YAMLError:
+            continue
+        if isinstance(stanza, dict) and stanza.get("cutover"):
+            return c
+    raise CheckError(f"no commit on main adds {site}'s `cutover:` mark to sync/manifest.yml")
+
+
+def queue(site, target, target_dir: Path, through, since=None, first=False, hold=None, api=None, found=None) -> dict:
+    """What the relay owes ``target``: its last delivery, what changed in its
+    ``lectures/`` since (``edited``), and the deliveries still to make
+    through the pool commit ``through``, oldest first (``queue``, from
+    ``simulate``), with the pool commits that reach the site and change
+    nothing (``no_op``). ``state``: ``unmarked`` (the site has no
+    ``cutover:`` mark: nothing is delivered before a series' switch),
+    ``none`` (no delivery yet, and no ``since`` to count from), ``delivered``
+    (through is delivered), ``edited`` or ``ok``. ``slots``: the commits a
+    run delivers, one each, in order: the queue, at most MAX_SLOTS; when the
+    series was edited, one slot, whose delivery the check before it refuses
+    with its notice: the queue's head, or the oldest candidate when the
+    simulation against the edited HEAD drops them all as no-ops (the edit
+    matches what the pool delivers next). ``since``: the pool commit to
+    count from when there is no delivery yet (the morning check passes the
+    switch's parent). ``found``: ``last_delivery``'s answer when the caller
+    has it, so GitHub is not read, and waited for, twice."""
+    through = pool_sha(through)
+    result = {"site": site, "target": target, "made_on": git(target_dir, "rev-parse", "HEAD").strip(),
+              "through": through, "state": None, "last_delivery": None, "passed_over": [], "edited": None,
+              "candidates": [], "no_op": [], "queue": [], "slots": []}
+    if not series_of(site)["mark"]:
+        result["state"] = "unmarked"
+        return result
+    d, result["passed_over"] = found if found is not None else last_delivery(target_dir, target, site, api=api)
+    result["last_delivery"] = d
+    if d is None and since is None:
+        result["state"] = "none"
+        return result
+    # A checkout behind the last delivery (a re-run of an older run, whose HEAD is that run's commit): through
+    # comes before the delivered pool commit, so it is delivered, and main was not rewritten.
+    if d is not None and left_main(d["pool"]) and not (known(d["pool"]) and is_ancestor(through, d["pool"])):
+        raise CheckError(rewritten(d["pool"], through))
+    after = pool_sha(d["pool"] if d else since)
+    if d is not None:
+        result["edited"] = edited_since(target_dir, d["sha"])
+    if through == after or is_ancestor(through, after):
+        result["state"] = "delivered"
+        return result
+    if not is_ancestor(after, through):
+        raise CheckError(rewritten(after, through) if d is not None else
+                         f"{after[:7]}, the commit to count from, is not on main before {through[:7]}")
+    result["candidates"] = reaching(site, after, through)
+    result["queue"], result["no_op"] = simulate(site, target_dir, result["candidates"], hold, first)
+    result["state"] = "edited" if result["edited"] else "ok"
+    slots = [e["sha"] for e in result["queue"]]
+    if result["edited"]:
+        # One slot, whose check refuses it as edited and posts the notice: the queue's head, or, when every
+        # candidate changes nothing against the edited HEAD (a person's edit already matches what the pool
+        # delivers next), the oldest candidate, so the push still says deliveries stopped (and, since overwriting
+        # the edits with it delivers nothing, its notice says how to go on instead).
+        result["slots"] = slots[:1] or result["candidates"][:1]
+    else:
+        result["slots"] = slots[:MAX_SLOTS]
+    return result
+
+
+def edited_text(target: str, d: dict, edited: dict) -> str:
+    shown = ", ".join(f"{c['sha'][:7]} ({c['subject']})" for c in edited["commits"][:5])
+    more = f" and {len(edited['commits']) - 5} more" if len(edited["commits"]) > 5 else ""
+    return (f"{target}'s lectures/ changed since the last delivery, {d['sha'][:7]}, in "
+            f"{len(edited['files'])} file{'s' if len(edited['files']) != 1 else ''}, by "
+            + (f"{shown}{more}" if shown else "commits that are not the relay's"))
+
+
+# The end of an edited refusal's why when a dispatch of the commit with `overwrite-edits` delivers nothing (the
+# queue's fallback slot: every pool commit since the last delivery changes nothing against the edited HEAD). Its
+# notice then says how to go on (EDITED_WAY_OUT), not REDELIVER's remedy, which would deliver nothing. edited_text
+# ends with a `)`, "more" or "the relay's", never this, so no series commit's subject can put it there.
+DELIVERS_NOTHING = ("; and delivering this commit changes nothing the series holds now (the edit already matches what "
+                    "the pool delivers, or lies where the relay writes nothing), so `overwrite-edits` on it delivers "
+                    "nothing")
+
+
+def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, overwrite=False, hold=None,
+          api=None) -> dict:
+    """Whether a run delivers ``commit`` to ``target`` now, read live from the
+    target's checkout: ``decision`` ``deliver``, ``skip`` (nothing to do, or
+    a run's later slot waiting for an earlier delivery) or ``refuse``, with
+    ``kind`` and ``why``. A run made by hand (``by_hand``) delivers exactly
+    ``commit``: the first delivery, and the overrides (``fold``: the
+    undelivered commits before it folded into it; ``overwrite``: delivered
+    over edits made in the series since the last delivery). Otherwise
+    ``commit`` is delivered only as the oldest undelivered commit that
+    changes the target (the head of the queue), so a run's deliveries go in
+    merge order and a failed or cancelled one is redelivered first. An
+    ``edited`` refusal's ``why`` ends with DELIVERS_NOTHING when that
+    override would deliver nothing (the queue's fallback slot)."""
+    commit = pool_sha(commit)
+    out = {"site": site, "target": target, "commit": commit, "by_hand": by_hand, "decision": None, "kind": None,
+           "why": None, "last_delivery": None, "passed_over": [], "edited": None, "head": None,
+           "made_on": git(target_dir, "rev-parse", "HEAD").strip()}
+
+    def decide(decision, kind, why):
+        out.update(decision=decision, kind=kind, why=why)
+        return out
+
+    if not series_of(site)["mark"]:
+        return decide("refuse" if by_hand else "skip", "unmarked", f"{site} has no `cutover:` mark in "
+                      "sync/manifest.yml: nothing is delivered for a series before its switch")
+    if not on_main_line(commit):
+        return decide("refuse" if by_hand else "skip", "off-main", f"{commit[:7]} is not on main's first-parent "
+                      "line (a commit of a branch merged into main, say): main never held its state, so only a "
+                      "commit that landed on main is delivered; dispatch the merge that brought it")
+    d, out["passed_over"] = last_delivery(target_dir, target, site, api=api)
+    out["last_delivery"] = d
+    if d is None:
+        if by_hand:
+            return decide("deliver", "first", f"the first delivery to {target}, made by hand")
+        return decide("skip", "none", f"{target} has no delivery yet: the first is made by hand (a dispatch)")
+    pool = d["pool"]
+    on_main = known(pool)
+    if on_main and commit == pool_sha(pool):
+        return decide("skip", "delivered", f"{commit[:7]} is delivered already, as {d['sha'][:7]}")
+    if on_main and is_ancestor(commit, pool):
+        return decide("refuse" if by_hand else "skip", "delivered",
+                      f"{commit[:7]} comes before the last delivery's pool commit, {pool[:7]}, so it is delivered "
+                      "already, within a later delivery; to undo a delivery, revert it in the pool by pull request, "
+                      "and the revert is delivered")
+    rewrite = left_main(pool)
+    if rewrite and not (by_hand and fold):
+        raise CheckError(rewritten(pool, commit))
+    if not rewrite and not is_ancestor(pool, commit):
+        raise CheckError(f"the last delivery's pool commit {pool[:7]} is on main and not before {commit[:7]}, "
+                         "which is on main's first-parent line after it: the pool's history cannot be read (the "
+                         "last delivery was made from a commit off main's first-parent line); to go on, dispatch "
+                         f"by hand, with fold-earlier, the merge that brought {pool[:7]} onto main (or a later commit "
+                         "on main's first-parent line): it delivers the pool at that commit, after the check before "
+                         "it, and the queue counts from there")
+    out["edited"] = edited_since(target_dir, d["sha"])
+    if out["edited"] and not (by_hand and overwrite):
+        why = edited_text(target, d, out["edited"])
+        # What a dispatch of this commit with overwrite-edits delivers, as the code below decides it: when nothing,
+        # the refusal says so, and its notice offers no such dispatch.
+        over = [] if rewrite else reaching(site, pool, commit)
+        if commit not in over:
+            over.append(commit)
+        if not simulate(site, target_dir, over, hold, first=True)[0]:
+            why += DELIVERS_NOTHING
+        return decide("refuse", "edited", why)
+    if rewrite:
+        # main was rewritten since the last delivery: by hand, with fold-earlier, the pool at this commit is
+        # delivered in one, and the next deliveries are counted from it.
+        entries, _ = simulate(site, target_dir, [commit], hold, first=True)
+        out["head"] = entries[0] if entries else None
+        if not entries:
+            return decide("skip", "nothing", f"nothing to deliver: {target} holds the pool at {commit[:7]} already")
+        return decide("deliver", "rewritten", f"main was rewritten since the last delivery (its pool commit "
+                      f"{pool[:7]} is no longer on main): delivered by hand from the pool at {commit[:7]}, as the "
+                      "dispatch asks")
+    candidates = reaching(site, pool, commit)
+    if by_hand and commit not in candidates:
+        candidates.append(commit)
+    entries, _ = simulate(site, target_dir, candidates, hold, first=True)
+    head = entries[0] if entries else None
+    out["head"] = head
+    if head is None:
+        return decide("skip", "nothing", f"nothing to deliver: no pool commit through {commit[:7]} changes "
+                      f"what {target} holds")
+    if head["sha"] == commit:
+        return decide("deliver", "head", f"{commit[:7]} is the oldest undelivered commit that changes {target}")
+    earlier = f"{head['sha'][:7]} ({head['subject']}) comes first and is not delivered"
+    if by_hand and fold:
+        return decide("deliver", "fold", f"{earlier}: folded into this delivery, as the dispatch asks")
+    if by_hand:
+        return decide("refuse", "earlier", f"{earlier}: deliver it first, or dispatch with fold-earlier to fold "
+                      "the undelivered commits before this one into its delivery")
+    return decide("skip", "waits", f"{earlier}, so this delivery waits for it (the next run delivers both, in order)")
+
+
+def target_checkout(target: str, tmp: Path, local: dict) -> Path:
+    if target in local:
+        return local[target]
+    dest = tmp / target.replace("/", "--")
+    proc = subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", "--single-branch", "--branch", "main",
+                           "--no-tags", f"https://github.com/{target}.git", str(dest)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise CheckError(f"could not clone {target}: {proc.stderr.strip()}")
+    return dest
+
+
+def cmd_queue(args, api=None) -> int:
+    result = queue(args.site, args.target, Path(args.target_dir), args.through or "HEAD", since=args.since,
+                   first=args.first, hold=args.hold_over, api=api)
+    text = json.dumps(result, indent=2) + "\n"
+    if args.json:
+        Path(args.json).write_text(text, encoding="utf-8")
+    print(f"relay-check queue {args.site} {args.target}: {result['state']}; "
+          f"{len(result['queue'])} to deliver, slots {', '.join(s[:7] for s in result['slots']) or 'none'}")
+    for e in result["queue"]:
+        print(f"  {e['sha'][:7]} {e['outcome']}: {e['subject']}")
+    return 0
+
+
+def cmd_ready(args, api=None) -> int:
+    out = ready(args.site, args.target, Path(args.target_dir), args.commit, by_hand=args.by_hand, fold=args.fold,
+                overwrite=args.overwrite_edits, hold=args.hold_over, api=api)
+    if args.json:
+        Path(args.json).write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    print(f"relay-check ready {args.site} {args.target} {out['commit'][:7]}: {out['decision']} ({out['kind']}): "
+          f"{out['why']}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# The notices (relay.yml): one issue per target here, and the merged pool     #
+# pull request for a live target                                              #
+# --------------------------------------------------------------------------- #
+NOTICE_LABEL = "relay-notice"
+NOTICE_KINDS = ("delivered", "edited", "hold", "lint", "moved", "check", "failed")
+REDELIVER = {
+    "edited": ("Port the change to the pool by pull request if it is wanted, then put the series' `lectures/` back as "
+               "the last delivery left it (revert the change there by pull request): the next run then delivers in "
+               "order. To deliver over the change instead, dispatch relay.yml with this site, target and commit and "
+               "`overwrite-edits`."),
+    "hold": ("Check the delivery's size in the run's summary. If it is expected, dispatch relay.yml with this site, "
+             "target and commit and `release-hold`; later commits wait for it."),
+    "lint": ("Correct the pool by pull request. This commit comes first, so the correction is not delivered past "
+             "it: once the correction is merged, dispatch relay.yml with the correction's commit and `fold-earlier`, "
+             "which delivers both in one."),
+    "moved": ("The series' main moved while the delivery was made (A12). The next run delivers it again on the new "
+              "main, after the check before each delivery; or dispatch relay.yml with this site, target and commit."),
+    "check": ("The delivery merged, but the series does not hold the relay of the pool at this commit: check it by "
+              "hand (`tools/relay diff --delivered`), and look for a commit that reached the series' main beside it."),
+    "failed": ("The run's log says why. Once the cause is put right, the next run delivers in order from the last "
+               "delivery; or dispatch relay.yml with this site, target and commit."),
+}
+# How to go on when deliveries are stopped by an edit and no pool commit since the last delivery changes what the
+# series holds now: an edited refusal whose why ends with DELIVERS_NOTHING, and the morning check's empty queue.
+EDITED_WAY_OUT = ("Port the change to the pool by pull request if it is wanted, then put the series' `lectures/` back "
+                  "as the last delivery left it (revert the change there by pull request): the next run then delivers "
+                  "in order. To deliver over the change instead, once a later pool commit changes what the series "
+                  "holds, dispatch relay.yml with the site, the target, that commit and `overwrite-edits`.")
+
+
+def notice_marker(target, commit, kind):
+    return f"<!-- relay-notice: {target} {commit} {kind} -->"
+
+
+def notice_body(args, info, plan) -> str:
+    run = run_url()
+    # The pool pull request is linked only where the notice goes to it too: a notice in the target's issue alone
+    # (the test double's) names it as code, which GitHub does not link. That removes the notice's mention of it;
+    # the delivery's commit, whose title and trailer name it in full on the series' main, still mentions it.
+    ref = f"QuantEcon/lectures#{info['pr']}"
+    pool = f"QuantEcon/lectures@{info['sha']}" + (f" ({ref if args.pool_pr else f'`{ref}`'})" if info["pr"] else "")
+    if args.kind == "delivered":
+        vol = (plan or {}).get("volume") or {}
+        pages = vol.get("pages") or []
+        gone = vol.get("deleted_pages") or []
+        lines = [f"**Delivered to {args.target}:** the site `{args.site}` at {pool}, {inert(info['subject'])}, by "
+                 f"{inert(info['author'])}."]
+        made = []
+        if args.pull_request:
+            made.append(f"pull request {args.pull_request}")
+        if args.merged:
+            made.append(f"merged as https://github.com/{args.target}/commit/{args.merged}")
+        if made:
+            lines.append("The relay's " + ", ".join(made) + ".")
+        lines.append(f"{len(pages)} page{'s' if len(pages) != 1 else ''} written"
+                     + (f" ({', '.join(inert(p) for p in pages[:20])}{', …' if len(pages) > 20 else ''})" if pages else "")
+                     + (f", {len(gone)} deleted ({', '.join(inert(p) for p in gone)})" if gone else "")
+                     + ". The series' translation sync acts on this merge.")
+        if args.override:
+            lines += ["", "Made by hand, with overrides:", *[f"- {cell(o)}" for o in args.override]]
+    else:
+        nothing = args.kind == "edited" and (args.why or "").endswith(DELIVERS_NOTHING)
+        lines = [f"**Not delivered to {args.target}** ({args.kind}): the site `{args.site}` at {pool}, "
+                 f"{inert(info['subject'])}.", "", f"Why: {cell(args.why or 'the run failed')}.", "",
+                 f"To go on: {EDITED_WAY_OUT}" if nothing else f"To deliver it: {REDELIVER[args.kind]}"]
+    lines += ["", f"Run: {run}" if run else "Run: by hand", "", notice_marker(args.target, info["sha"], args.kind)]
+    return "\n".join(lines) + "\n"
+
+
+def notice_issue(repo: str, target: str) -> int:
+    """The target's notice issue here, found by its marker; opened if it has
+    none open."""
+    key = f"notice:{target}"
+    found = standing(repo, NOTICE_LABEL, "open").get(key)
+    if found:
+        return found[0]["number"]
+    ensure_label(repo, NOTICE_LABEL, "1D76DB", "Opened by tools/relay-check: the relay's notices for one target")
+    body = (f"The relay's notices for {target}: each delivery that changes lecture text, and each delivery the "
+            f"relay refuses, with how to deliver it (QuantEcon/project-monorepo#81; `.github/workflows/relay.yml`). "
+            "Subscribe to follow them. Opened by `tools/relay-check notice`, which never closes it.\n\n"
+            f"<!-- relay-check: {key} -->")
+    out = gh(["issue", "create", "--repo", repo, "--title", f"relay({target}): notices", "--label", NOTICE_LABEL,
+              "--body-file", "-"], input_text=body)
+    return int(out.strip().rstrip("/").rsplit("/", 1)[-1])
+
+
+# Who posts the notices: the workflow's GITHUB_TOKEN. A marker in anyone else's comment is not a notice posted.
+NOTICE_AUTHOR = "github-actions[bot]"
+
+
+def posted(repo: str, number: int, marker: str) -> bool:
+    """Whether the relay posted this notice there already: a comment by the
+    workflow (``NOTICE_AUTHOR``) holding its marker. Anyone can write the
+    marker in a comment of their own on a public repository, and that
+    holds no notice back."""
+    out = gh(["api", "--paginate", "--jq",
+              f'.[] | select(.user.login == "{NOTICE_AUTHOR}" and (.body | contains("{marker}"))) | .id',
+              f"repos/{repo}/issues/{number}/comments"])
+    return bool(out.strip())
+
+
+def comment(repo: str, number: int, body: str):
+    gh(["api", "--method", "POST", f"repos/{repo}/issues/{number}/comments", "--input", "-"],
+       input_text=json.dumps({"body": body}))
+
+
+def cmd_notice(args) -> int:
+    """Post a notice: to the target's notice issue here, and, with
+    ``--pool-pr`` (a target relay.yml names live), as a comment on the merged
+    pool pull request; any other target, the test double among them, posts to
+    its issue alone. A delivery that changes no lecture text (``volume.text`` in its
+    plan: no ``lectures/**/*.md`` or ``_toc.yml``) posts none, unless it was made
+    with an override (``--override``, each named in the notice). A notice
+    already posted for the same target, commit and kind (a later run that
+    meets the same refusal) is not posted again."""
+    if args.kind not in NOTICE_KINDS:
+        raise CheckError(f"--kind {args.kind!r} is none of {', '.join(NOTICE_KINDS)}")
+    plan = json.loads(Path(args.plan).read_text(encoding="utf-8")) if args.plan and Path(args.plan).is_file() else None
+    if args.kind == "delivered" and not ((plan or {}).get("volume") or {}).get("text") and not args.override:
+        print("relay-check notice: the delivery changes no lecture text and used no override, so no notice is posted")
+        return 0
+    info = pool_info(pool_sha(args.commit))
+    body = notice_body(args, info, plan)
+    if args.print:
+        print(body)
+        return 0
+    repo = args.repo or os.environ.get("GITHUB_REPOSITORY")
+    marker = notice_marker(args.target, info["sha"], args.kind)
+    where = [notice_issue(repo, args.target)]
+    if args.pool_pr and info["pr"]:
+        where.append(info["pr"])
+    done = []
+    for number in where:
+        if posted(repo, number, marker):
+            done.append(f"#{number} has it already")
+            continue
+        comment(repo, number, body)
+        done.append(f"posted to #{number}")
+    print("relay-check notice: " + "; ".join(done))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# The morning check: pool merges not delivered after a grace period           #
+# --------------------------------------------------------------------------- #
+PENDING_LABEL = "relay-pending"
+PENDING_GRACE_HOURS = 6
+
+
+def pending_one(site, target, target_dir, now, grace, hold, api=None) -> dict:
+    found = last_delivery(target_dir, target, site, api=api)
+    d = found[0]
+    since = None
+    if d is None:
+        switch = switch_commit(site)
+        parents = git(ROOT, "rev-list", "--parents", "-n", "1", switch).split()[1:]
+        if not parents:
+            raise CheckError(f"no delivery to {target} yet, and the commit that marked {site}'s cutover, {switch[:7]}, "
+                             "has no parent here to count from (is the checkout shallow?)")
+        since = parents[0]
+    q = queue(site, target, target_dir, "HEAD", since=since, hold=hold, api=api, found=found)
+    due = now - timedelta(hours=grace)
+    late = [e for e in q["queue"] if datetime.fromisoformat(e["date"]).astimezone(timezone.utc) <= due]
+    return {**q, "late": late, "grace_hours": grace}
+
+
+def pending_line(r) -> str:
+    if r.get("error"):
+        return f"error: {r['error']}"
+    parts = []
+    if r["late"]:
+        parts.append(f"{len(r['late'])} not delivered after {r['grace_hours']} hours")
+    if r["edited"]:
+        parts.append("deliveries stopped: lectures/ edited since the last delivery")
+    waiting = len(r["queue"]) - len(r["late"])
+    if waiting:
+        parts.append(f"{waiting} inside the grace period")
+    return "; ".join(parts) or "everything delivered"
+
+
+def pending_body(r) -> str:
+    d = r["last_delivery"]
+    lines = [f"**The relay owes {r['target']} deliveries: {cell(pending_line(r))}.**", "",
+             f"The pool commits on main that reach the site `{r['site']}` and change what {r['target']} holds, "
+             + (f"after its last delivery, [`{d['sha'][:7]}`](https://github.com/{r['target']}/commit/{d['sha']}) "
+                f"(the pool at `{d['pool'][:7]}`)" if d else "since the site's switch (no delivery yet: the first is "
+                "made by hand)")
+             + f", as relay.yml would deliver them, oldest first. Each is late once it has been on main for "
+             f"{r['grace_hours']} hours.", ""]
+    for e in r["queue"]:
+        why = {"held": f"held: {e.get('hold')}", "refused": "refused by the lint", "error": f"error: {e.get('detail')}"}
+        state = why.get(e["outcome"], "to deliver")
+        lines.append(f"- `{e['sha'][:7]}` {e['date'][:16]}, {inert(e['author'])}: {inert(e['subject'])}; "
+                     f"{cell(state)}" + (" (late)" if e in r["late"] else ""))
+    if r["edited"]:
+        lines += ["", f"Deliveries are stopped: {cell(edited_text(r['target'], d, r['edited']))}."]
+    url = run_url()
+    if r["edited"] and not r["queue"]:
+        # Nothing listed to dispatch: no pool commit since the last delivery changes what the edited series holds.
+        lines += ["", f"No pool commit since the last delivery changes what {r['target']} holds now, so there is "
+                  f"none to dispatch: `overwrite-edits` on one delivers nothing. {EDITED_WAY_OUT}"]
+    else:
+        lines += ["", "A run of relay.yml delivers them in order (each merge to main starts one). By hand: dispatch "
+                  "relay.yml with the site, the target and the oldest commit above; its failure notice, in the "
+                  f"target's notice issue, says what holds a delivery back."]
+    lines += ["", f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".", "",
+              "_Opened by `tools/relay-check pending` after the daily drift-check; it updates this body while a "
+              "delivery is late and closes the issue when none is._", "", f"<!-- relay-check: pending:{r['target']} -->"]
+    return "\n".join(lines)
+
+
+def sync_pending_issues(results, repo, skipped=None):
+    """Open or update the issue of each target owed late deliveries or
+    edited, close the issue of one owed none, and of one no longer checked
+    (its site's ``cutover:`` mark removed, as a rollback does, which puts it
+    in ``skipped``; or the target gone from relay.yml's TARGETS), and leave
+    the issue of one that could not be checked as it is."""
+    ensure_label(repo, PENDING_LABEL, "B60205", "Opened by tools/relay-check: the relay owes a target deliveries")
+    existing = standing(repo, PENDING_LABEL, "open")
+    url = run_url()
+    done = []
+    for r in results:
+        key = f"pending:{r['target']}"
+        found = existing.pop(key, [])
+        if r.get("error"):
+            continue
+        keep = found[0] if found else None
+        for it in found[1:]:
+            gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment",
+                f"Duplicate: tracked in #{keep['number']}."])
+        if r["late"] or r["edited"]:
+            body = pending_body(r)
+            title = f"relay({r['target']}): deliveries not made"
+            if keep:
+                gh(["issue", "edit", str(keep["number"]), "--repo", repo, "--title", title, "--body-file", "-"],
+                   input_text=body)
+                done.append(f"updated #{keep['number']} ({r['target']})")
+            else:
+                out = gh(["issue", "create", "--repo", repo, "--title", title, "--label", PENDING_LABEL,
+                          "--body-file", "-"], input_text=body)
+                done.append(f"opened {out.strip()} ({r['target']})")
+        elif keep:
+            gh(["issue", "close", str(keep["number"]), "--repo", repo, "--comment",
+                f"Resolved: every pool commit that changes {r['target']} is delivered, or inside the grace period"
+                + (f" ([run]({url}))" if url else "") + "."])
+            done.append(f"closed #{keep['number']} ({r['target']})")
+    # What is left is the issue of a target the morning check no longer checks (an errored one's was taken above).
+    for key, found in existing.items():
+        if not key.startswith("pending:"):
+            continue
+        target = key.split(":", 1)[1]
+        why = ("its site has no `cutover:` mark in sync/manifest.yml (a rollback removes it)"
+               if target in (skipped or {}) else f"{target} is not in relay.yml's TARGETS")
+        for it in found:
+            gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment",
+                f"No longer checked: {why}, so nothing is delivered to {target} and the morning check does not read "
+                "what the relay owes it" + (f" ([run]({url}))" if url else "") + "."])
+            done.append(f"closed #{it['number']} ({target}, no longer checked)")
+    print("issues: " + ("; ".join(done) if done else "nothing to change"))
+
+
+def cmd_pending(args, api=None) -> int:
+    now = datetime.fromisoformat(args.now).astimezone(timezone.utc) if args.now else datetime.now(timezone.utc)
+    local = {}
+    for value in args.checkout or []:
+        key, sep, path = value.partition("=")
+        if not sep or not key or not path:
+            raise CheckError(f"--checkout: {value!r} is not TARGET=DIR")
+        local[key] = Path(path).resolve()
+    series = manifest()
+    hold = hold_over()
+    results, skipped = [], {}
+    with tempfile.TemporaryDirectory(prefix="relay-check-") as tmp:
+        for site, target in targets():
+            if site not in series or not series[site]["mark"]:
+                skipped[target] = f"{site} has not cut over: nothing is delivered to it yet"
+                continue
+            try:
+                results.append(pending_one(site, target, target_checkout(target, Path(tmp), local), now,
+                                           args.grace, hold, api))
+            except CheckError as exc:
+                results.append({"site": site, "target": target, "error": str(exc)})
+                print(f"relay-check pending {target}: error: {exc}", file=sys.stderr)
+    lines = ["### The relay's morning check", "",
+             f"For each target in relay.yml's TARGETS whose site has cut over, the pool commits that change what it "
+             f"holds and are not delivered, late after {args.grace} hours (QuantEcon/project-monorepo#81).", ""]
+    if results:
+        lines += ["| Target | Site | Last delivery | Result |", "| --- | --- | --- | --- |"]
+        for r in results:
+            d = r.get("last_delivery")
+            last = f"`{d['sha'][:7]}`" if d else "none yet"
+            lines.append(f"| {r['target']} | {r['site']} | {last} | {cell(pending_line(r))} |")
+        lines.append("")
+    if skipped:
+        lines += ["Not checked: " + "; ".join(f"{k} ({why})" for k, why in skipped.items()) + ".", ""]
+    text = "\n".join(lines) + "\n"
+    print(text)
+    if args.summary:
+        with open(args.summary, "a", encoding="utf-8") as fh:
+            fh.write(text)
+    if args.json:
+        Path(args.json).write_text(json.dumps({"check": "pending", "now": now.isoformat(), "results": results},
+                                              indent=2) + "\n", encoding="utf-8")
+    if args.print_issues:
+        for r in results:
+            if not r.get("error") and (r["late"] or r["edited"]):
+                print(f"--issues would keep this open, labelled `{PENDING_LABEL}`:\n{pending_body(r)}\n")
+    if args.issues:
+        sync_pending_issues(results, args.repo or os.environ.get("GITHUB_REPOSITORY"), skipped)
+    if any(r.get("error") for r in results):
+        return 2
+    return 1 if any(r["late"] or r["edited"] for r in results) else 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI                                                                         #
+# --------------------------------------------------------------------------- #
+def build_parser():
+    p = argparse.ArgumentParser(prog="tools/relay-check", description=__doc__.split("\n\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    sub.add_parser("series", help="print the series the daily diff checks, for the tools/sync before it")
+    d = sub.add_parser("diff", help="the relay's daily diff for each series not cut over")
+    w = sub.add_parser("watch", help="the watch for a series inside its window after its cutover")
+    for q in (d, w):
+        q.add_argument("series", nargs="*")
+        q.add_argument("--json", help="write the results as JSON")
+        q.add_argument("--summary", help="append the report to this file (the run's summary)")
+        how = q.add_mutually_exclusive_group()
+        how.add_argument("--issues", action="store_true", help="open, update and close this check's issues")
+        how.add_argument("--print-issues", action="store_true", help="print what --issues would post")
+        q.add_argument("--repo", help="owner/name for --issues (default: $GITHUB_REPOSITORY)")
+    w.add_argument("--today", help="the day the watch is for, YYYY-MM-DD (default: today, UTC)")
+    w.add_argument("--through", action="append",
+                   help="SERIES=YYYY-MM-DD: the last day of a series' watch, in place of its default; a "
+                        "whitespace-separated list, or the option repeated")
+    w.add_argument("--checkout", action="append",
+                   help="SERIES=DIR: read the series from a local checkout's HEAD instead of cloning it (the "
+                        "option repeated for each series; DIR is taken whole, spaces and all)")
+    for name, helptext in (("queue", "what the relay owes a target: its last delivery, edits since, and the "
+                                     "deliveries still to make, simulated"),
+                           ("ready", "whether a run delivers a commit to a target now: the check before each "
+                                     "delivery, and its place in the queue")):
+        r = sub.add_parser(name, help=helptext)
+        r.add_argument("site")
+        r.add_argument("target", help="owner/name, the repository delivered to")
+        r.add_argument("--target-dir", required=True, help="a checkout of the target's main, with its history")
+        r.add_argument("--hold-over", type=int, metavar="N", help="the volume hold's limit (relay.yml's HOLD_OVER)")
+        r.add_argument("--json", help="write the result as JSON")
+        if name == "queue":
+            r.add_argument("--through", help="the pool commit to deliver through (default: HEAD)")
+            r.add_argument("--since", help="with no delivery yet, the pool commit to count from")
+            r.add_argument("--first", action="store_true", help="stop at the first delivery to make")
+        else:
+            r.add_argument("--commit", required=True, help="the pool commit the run would deliver")
+            r.add_argument("--by-hand", action="store_true", help="a run a person dispatched: exactly this commit")
+            r.add_argument("--fold", action="store_true", help="by hand: fold the undelivered commits before it "
+                           "into this delivery")
+            r.add_argument("--overwrite-edits", action="store_true", help="by hand: deliver over edits made in "
+                           "the series since the last delivery")
+    n = sub.add_parser("notice", help="post a relay notice: the target's notice issue, and the merged pool pull "
+                       "request")
+    n.add_argument("site")
+    n.add_argument("target")
+    n.add_argument("--commit", required=True, help="the pool commit delivered, or refused")
+    n.add_argument("--kind", required=True, help="delivered, or why not: " + ", ".join(NOTICE_KINDS[1:]))
+    n.add_argument("--why", help="what refused it")
+    n.add_argument("--plan", help="tools/relay deliver's plan.json")
+    n.add_argument("--pull-request", help="the delivery's pull request in the target")
+    n.add_argument("--merged", help="the delivery's merge commit in the target")
+    n.add_argument("--override", action="append", help="an override a person's dispatch used, named in the notice "
+                   "(repeated for each); a delivery made with one is noticed even when it changes no lecture text")
+    n.add_argument("--pool-pr", action="store_true", help="post to the merged pool pull request as well as the "
+                   "target's notice issue (a live target; by default only the issue, so a target not named live, "
+                   "the test double among them, never comments on a pool pull request)")
+    n.add_argument("--repo", help="owner/name of this repository (default: $GITHUB_REPOSITORY)")
+    n.add_argument("--print", action="store_true", help="print the notice, posting nothing")
+    pe = sub.add_parser("pending", help="the morning check: pool commits not delivered after a grace period")
+    pe.add_argument("--json", help="write the results as JSON")
+    pe.add_argument("--summary", help="append the report to this file (the run's summary)")
+    how = pe.add_mutually_exclusive_group()
+    how.add_argument("--issues", action="store_true", help="open, update and close this check's issues")
+    how.add_argument("--print-issues", action="store_true", help="print what --issues would post")
+    pe.add_argument("--repo", help="owner/name for --issues (default: $GITHUB_REPOSITORY)")
+    pe.add_argument("--grace", type=float, default=PENDING_GRACE_HOURS, help="hours a pool commit may wait for its "
+                    f"delivery (default {PENDING_GRACE_HOURS})")
+    pe.add_argument("--now", help="the time the check is for, ISO 8601 (default: now)")
+    pe.add_argument("--checkout", action="append", help="TARGET=DIR: read a target from a local checkout")
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if getattr(args, "issues", False) and not (args.repo or os.environ.get("GITHUB_REPOSITORY")):
+            raise CheckError("--issues needs --repo owner/name, or $GITHUB_REPOSITORY")
+        if args.command == "series":
+            print(" ".join(diff_series(manifest())))
+            return 0
+        commands = {"diff": cmd_diff, "watch": cmd_watch, "queue": cmd_queue, "ready": cmd_ready,
+                    "notice": cmd_notice, "pending": cmd_pending}
+        return commands[args.command](args)
+    except CheckError as exc:
+        print(f"relay-check {args.command}: error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # a crash is an error, never a finding (exit 1)
+        traceback.print_exc()
+        print(f"relay-check {args.command}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
