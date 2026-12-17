@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
+import json
 import os
 import shutil
 import subprocess
@@ -55,6 +56,14 @@ def lecture_text(title: str, body: str = "", refs=()) -> str:
     return "\n".join(lines)
 
 
+def snapshot_text(series: str, pin: str) -> str:
+    """A page-history snapshot of ``test/<series>`` up to ``pin``, of the
+    shape ``tools/promote --switch`` writes as sync/history/<series>.json."""
+    entry = {"hash": pin, "author": "An author", "timestamp": 1765000000, "subject": "a commit"}
+    return json.dumps({"version": 1, "repository_url": f"https://github.com/test/{series}", "pin": pin,
+                       "max_entries": 50, "paths": {"lectures/intro.md": [entry]}}, indent=1) + "\n"
+
+
 def mark_line(mark) -> str:
     """A ``cutover:`` mark as ``tools/promote --switch`` writes it."""
     inner = f"date: '{mark['date']}', pin: {mark['pin']}"
@@ -79,9 +88,11 @@ class ScratchRepo:
         self.write_state({key: fake_sha(key) for key in self.order})
 
     # -- inputs ------------------------------------------------------------ #
-    def write_manifest(self, consumers=(), marks=None):
+    def write_manifest(self, consumers=(), marks=None, history=True):
         """``marks``: ``{series: {date, pin[, accepted]}}``, each written as
-        the one ``cutover:`` line the switch writes, at its stanza's end."""
+        the one ``cutover:`` line the switch writes, at its stanza's end;
+        with ``history``, each marked series' page-history snapshot too, at
+        its mark's pin, as the switch leaves it (``write_history``)."""
         self.consumers = tuple(consumers)
         self.marks = dict(marks or {})
         lines = ["defaults:", "  branch: main", "series:"]
@@ -92,6 +103,15 @@ class ScratchRepo:
             if marks and key in marks:
                 lines.append("    " + mark_line(marks[key]))
         (self.root / "sync" / "manifest.yml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for key, mark in (marks or {}).items() if history else ():
+            self.write_history(key, mark["pin"])
+
+    def write_history(self, series, pin):
+        """sync/history/<series>.json at ``pin``, a stand-in for the snapshot
+        ``tools/promote --switch`` writes (``snapshot_text``)."""
+        path = self.root / "sync" / "history" / f"{series}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(snapshot_text(series, pin), encoding="utf-8")
 
     def write_mirror_pin(self, series, sha):
         """``mirror/<series>/.pin``, as tools/sync writes it after a checkout."""
@@ -236,8 +256,23 @@ class ScratchRepo:
     def bib_merge(self, *args, env=None):
         return self.run("bib-merge", *args, env=env)
 
-    def promote(self, *args):
-        return self.run("promote", *args)
+    def promote(self, *args, history=False, env=None):
+        """``tools/promote ARGS``. The switch also writes the series'
+        page-history snapshot, from a full clone of its repository, which a
+        scratch repository has none of: so ``--switch`` runs with
+        ``--no-history`` unless ``history`` (test_page_history.py), and a
+        switch that succeeds gets a stand-in snapshot at its mark's pin, as
+        the switch would leave it (pool-check reads it), where none is."""
+        if "--switch" not in args or history:
+            return self.run("promote", *args, env=env)
+        res = self.run("promote", *args, "--no-history", env=env)
+        series = args[args.index("--switch") + 1]
+        manifest = yaml.safe_load((self.root / "sync" / "manifest.yml").read_text(encoding="utf-8"))
+        mark = ((manifest.get("series") or {}).get(series) or {}).get("cutover")
+        if res.returncode == 0 and "--dry-run" not in args and mark:
+            if not (self.root / "sync" / "history" / f"{series}.json").exists():
+                self.write_history(series, mark["pin"])
+        return res
 
     def drift_check(self, *args):
         return self.run("drift-check", *args)

@@ -14,9 +14,10 @@ name: pool-check
 # installs is listed there, pinned to one version that a pip install line's
 # own limit allows, so a refreshed lecture that installs a new package turns
 # this check red until a person pins it on main (_base/README.md). It reads lectures/, sites/, that
-# file, the series keys in sync/manifest.yml and the ledger (whose old_paths,
-# the paths a cut-over series served a file at, it checks for their shape),
-# so it needs no mirror and no network.
+# file, the series keys and cut-over marks in sync/manifest.yml, the ledger
+# (whose old_paths, the paths a cut-over series served a file at, it checks
+# for their shape) and each cut-over series' page-history snapshot in
+# sync/history/, so it needs no mirror and no network.
 #
 # A second step checks the index of shared assets,
 # lectures/_static/_shared/README.md (tools/assets-report --check-index): it
@@ -24,13 +25,22 @@ name: pool-check
 # committed file differs, or if a file under _static/ is used by no lecture.
 # After a promotion, run `tools/assets-report --write-index` and commit it.
 #
+# A third checks CODEOWNERS (tools/codeowners --check): it regenerates the
+# file from the ledger, the manifest and the sites, and fails if the
+# committed file differs (QuantEcon/project-monorepo#83). The nightly refresh
+# writes it with the pool; after promoting by hand, `tools/promote --switch`
+# included, run `tools/codeowners --write` and commit it.
+#
 # Names unique across the published sites needs the mirror, so the
 # drift-check runs that check (drift-check.yml).
 #
 # Pull requests and manual runs only, like tests.yml: a push to a branch
 # triggers nothing. tools/promote is listed because the check finds
 # references with promote's parser, and sync/manifest.yml and sync/ledger.yml
-# because a {doc} link's prefix is a series key that holds the lecture.
+# because a {doc} link's prefix is a series key that holds the lecture;
+# sync/history/ and the manifest because each cut-over series' page-history
+# snapshot must be at its mark's pin (the history-snapshot rule), and
+# tools/stage-site because that rule is its check of a snapshot.
 
 on:
   pull_request:
@@ -41,8 +51,12 @@ on:
       - 'tools/pool-check'
       - 'tools/assets-report'
       - 'tools/promote'
+      - 'tools/stage-site'
+      - 'tools/codeowners'
       - 'sync/manifest.yml'
       - 'sync/ledger.yml'
+      - 'sync/history/**'
+      - 'CODEOWNERS'
       - '.github/workflows/pool-check.yml'
   workflow_dispatch:
 
@@ -65,3 +79,7 @@ jobs:
       - name: Check the shared-asset index and the pool's orphans
         if: success() || failure()
         run: uv run --script tools/assets-report --check-index
+
+      - name: Check CODEOWNERS is the one the ledger and the manifest give
+        if: success() || failure()
+        run: uv run --script tools/codeowners --check

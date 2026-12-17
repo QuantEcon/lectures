@@ -4,13 +4,13 @@
 # once what follows it (its site's sites/<key>/_toc.yml, or the pool's
 # selection by `tools/promote --toc`) follows the new toc.
 advanced:
-  accepted_at: '2026-11-22T05:18:53Z'
-  digest: ec60e73f62c917ad2f833595e5d4327361dd3f98873dcd4b73f284bfb95c902b
-  sha: 63ef0beabb94871048e2efe567758ec78b39fecb
+  accepted_at: '2026-12-17T07:29:00Z'
+  digest: 0e8e6b849de881d1b4e6629f3bf6a022cd6ed39a0712b29fc507e4158c53f5d6
+  sha: c600bd2369c8160b4e224a23b1f043153d4e6e52
 intermediate:
-  accepted_at: '2026-12-09T12:17:04Z'
-  digest: 69c41347e4fe36488aae328908ea005404b9622911082f3a1e598ac76c84cd69
-  sha: 5480b56c3296a0e4b40e18b2a7d3fa14139115f0
+  accepted_at: '2026-12-17T07:29:00Z'
+  digest: 9ad6fc2b86a203604653599ef04b08f1dd11f8205ea7cb5c3d52d4598921c07a
+  sha: ffae91ead111e2b6d59c9e9be3637f1be4c30243
 intro:
   accepted_at: '2026-11-05T02:28:07Z'
   digest: 9d78617d85298dd431bbf158593528db398ca96c89a0d9bd7e930a61e00e8120

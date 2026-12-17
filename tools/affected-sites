@@ -30,6 +30,9 @@ order given, or an empty line when none is. Each path is placed by the first rul
 * ``tools/sync`` and ``sync/state.yml`` (``SERIES_INPUTS``): the sites
   whose ``site.yml`` sets ``environment: series`` (the default), here or
   at the base, since only those run tools/sync; today, dp alone;
+* ``sync/history/<key>.json`` (``HISTORY_INPUTS``): site ``<key>``, a
+  cut-over series' page-history snapshot, which tools/stage-site reads for
+  that site alone;
 * ``sync/manifest.yml``, with ``--base``, when the change adds, changes or
   removes a series' ``cutover:`` mark and the file reads the same at the
   base and here once every mark is removed: the sites of the series whose
@@ -81,12 +84,15 @@ LEDGER = "sync/ledger.yml"
 MANIFEST = "sync/manifest.yml"
 # A cut-over series' mark on its manifest stanza (tools/promote --switch).
 CUTOVER_FIELD = "cutover"
-# site-build.yml's path filter, outside lectures/ and sites/, is these two
-# lists together. Keep them in step (tools/tests checks they are). A change
+# site-build.yml's path filter, outside lectures/ and sites/, is these
+# lists together (HISTORY_INPUTS, below, too). Keep them in step (tools/tests checks they are). A change
 # to a build input can change every site's build; a change to a series
 # input only the build of a site in the series environment, since only that
 # runs tools/sync, which alone reads sync/state.yml.
 SERIES_INPUTS = ("tools/sync", "sync/state.yml")
+# A cut-over series' page-history snapshot (tools/promote --switch writes it),
+# read by tools/stage-site for that series' site alone: part of the filter too.
+HISTORY_INPUTS = ("sync/history/*.json",)
 BUILD_INPUTS = (
     "tools/stage-site",
     "tools/site-matrix",
@@ -257,6 +263,8 @@ def affected(paths, keys, lists, users, series, base=None, marked=None) -> list[
                 reached.add(parts[1])
         elif path in SERIES_INPUTS:
             reached |= series
+        elif any(fnmatch.fnmatch(path, pattern) for pattern in HISTORY_INPUTS):
+            reached |= every & {parts[-1][:-len(".json")]}
         elif path == MANIFEST and marked:
             reached |= every & marked
         elif any(fnmatch.fnmatch(path, pattern) for pattern in BUILD_INPUTS):
