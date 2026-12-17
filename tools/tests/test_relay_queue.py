@@ -586,6 +586,41 @@ def test_an_edit_in_the_series_since_the_last_delivery_stops_the_next(relay):
     assert relay.ready(a, "--by-hand")["decision"] == "refuse"
     over = relay.ready(a, "--by-hand", "--overwrite-edits")
     assert (over["decision"], over["kind"]) == ("deliver", "head")
+    # The ordinary edited notice: the override on this commit, which delivers it.
+    assert "delivers nothing" not in out["why"]
+    body = notice(relay, a, "edited", "--why", out["why"], "--print").stdout
+    assert "To deliver it: Port the change" in body and "To go on:" not in body
+    assert "dispatch relay.yml with this site, target and commit and `overwrite-edits`" in body
+
+
+@pytest.mark.parametrize("case", ["the edit matches the next delivery", "an edit outside the tree, then a pin"])
+def test_the_notice_of_an_edited_slot_that_delivers_nothing_does_not_offer_overwriting_with_it(relay, case):
+    """The queue's fallback slot (every candidate a no-op against the edited
+    HEAD) is refused as edited, but `overwrite-edits` on it delivers nothing:
+    the refusal says so, and its notice says how to go on instead of offering
+    that dispatch."""
+    relay.deliver(relay.switch)
+    if case == "the edit matches the next delivery":
+        a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+        relay.person_edits("lectures/kalman.md", "\nMore.\n")
+    else:
+        relay.person_edits("lectures/old_page.md", "\n")
+        a = relay.merge("the nightly pins (#91)", lambda repo: repo.move_pin("intro"))
+    q = relay.queue()
+    assert q["state"] == "edited" and q["queue"] == [] and q["slots"] == [a]
+
+    out = relay.ready(a)
+
+    assert (out["decision"], out["kind"]) == ("refuse", "edited")
+    assert out["why"].endswith("so `overwrite-edits` on it delivers nothing"), out["why"]
+    # What the bare remedy would do: nothing.
+    over = relay.ready(a, "--by-hand", "--overwrite-edits")
+    assert (over["decision"], over["kind"]) == ("skip", "nothing")
+    body = notice(relay, a, "edited", "--why", out["why"], "--print").stdout
+    assert "delivering this commit changes nothing the series holds now" in body
+    assert "To go on: Port the change" in body and "put the series' `lectures/` back" in body
+    assert "once a later pool commit changes what the series holds" in body
+    assert "To deliver it:" not in body and "with this site, target and commit and `overwrite-edits`" not in body
 
 
 def test_an_edit_that_matches_the_next_delivery_still_gets_a_slot_that_refuses_it(relay):
@@ -810,6 +845,7 @@ def test_the_morning_check_fails_on_a_merge_not_delivered_after_the_grace_period
     (issue,) = [i for i in relay.issues() if "relay-pending" in i["labels"]]
     assert issue["state"] == "open" and issue["body"].rstrip().endswith(f"<!-- relay-check: pending:{TARGET} -->")
     assert f"`{a[:7]}`" in issue["body"] and "(late)" in issue["body"]
+    assert "the oldest commit above" in issue["body"] and "none to dispatch" not in issue["body"]
 
     relay.deliver(a)
     res, (r,) = pending(relay, LATER, "--issues")
@@ -845,6 +881,25 @@ def test_an_edited_series_fails_the_morning_check(relay):
     res, (r,) = pending(relay, NOW)
     assert res.returncode == 1 and r["edited"] and r["late"] == []
     assert "deliveries stopped" in res.stdout
+
+
+def test_an_edited_series_owed_nothing_to_dispatch_is_not_sent_to_the_oldest_commit_above(relay):
+    """Every pool commit since the last delivery changes nothing against the
+    edited series (the edit matches the next delivery), so the issue lists
+    none: it says how to clear the edit, not to dispatch "the oldest commit
+    above"."""
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    relay.person_edits("lectures/kalman.md", "\nMore.\n")
+
+    res, (r,) = pending(relay, LATER, "--issues")
+
+    assert res.returncode == 1 and r["edited"] and r["queue"] == [] and r["no_op"] == [a], res.stdout + res.stderr
+    (issue,) = [i for i in relay.issues() if "relay-pending" in i["labels"]]
+    body = issue["body"]
+    assert "Deliveries are stopped:" in body and "the oldest commit above" not in body
+    assert f"No pool commit since the last delivery changes what {TARGET} holds now" in body
+    assert "put the series' `lectures/` back" in body and "`overwrite-edits`" in body
 
 
 def test_a_target_whose_site_has_not_cut_over_is_not_checked(relay):

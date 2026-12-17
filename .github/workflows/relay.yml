@@ -41,13 +41,16 @@ name: relay
 # merged, as GitHub records it, and whose tree holds the record,
 # .relay/delivered.json, of the site: a probe with the trailer and no record
 # is none), lists the pool commits on main after the one its trailer names
-# that reach the site (tools/affected-sites), and makes each delivery in turn
-# in a scratch worktree of the target, as a slot makes it, dropping each that
-# changes nothing (a nightly pin reaches dp's build and changes nothing the
-# relay delivers). A target with no delivery yet is owed nothing until its
-# first, by hand; a site with no `cutover:` mark in sync/manifest.yml is
-# never delivered to, so a live series listed before its switch gets
-# nothing.
+# that reach the site (tools/affected-sites) and each that changes the
+# ledger, sync/ledger.yml (on no site for tools/affected-sites, since no
+# build reads it, but tools/relay reads it to make the delivered text and
+# asset paths), and makes each delivery in turn in a scratch worktree of the
+# target, as a slot makes it, dropping each that changes nothing (a nightly
+# pin reaches dp's build and changes nothing the relay delivers; a ledger
+# change may touch another site's lectures alone). A target with no delivery
+# yet is owed nothing until its first, by hand; a site with no `cutover:`
+# mark in sync/manifest.yml is never delivered to, so a live series listed
+# before its switch gets nothing.
 #
 # WHAT A SLOT DOES, for the site, target and commit it is given (one pool
 # commit; slots run one at a time, in order):

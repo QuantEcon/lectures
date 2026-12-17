@@ -1261,7 +1261,8 @@ def queue(site, target, target_dir: Path, through, since=None, first=False, hold
     if result["edited"]:
         # One slot, whose check refuses it as edited and posts the notice: the queue's head, or, when every
         # candidate changes nothing against the edited HEAD (a person's edit already matches what the pool
-        # delivers next), the oldest candidate, so the push still says deliveries stopped.
+        # delivers next), the oldest candidate, so the push still says deliveries stopped (and, since overwriting
+        # the edits with it delivers nothing, its notice says how to go on instead).
         result["slots"] = slots[:1] or result["candidates"][:1]
     else:
         result["slots"] = slots[:MAX_SLOTS]
@@ -1276,6 +1277,15 @@ def edited_text(target: str, d: dict, edited: dict) -> str:
             + (f"{shown}{more}" if shown else "commits that are not the relay's"))
 
 
+# The end of an edited refusal's why when a dispatch of the commit with `overwrite-edits` delivers nothing (the
+# queue's fallback slot: every pool commit since the last delivery changes nothing against the edited HEAD). Its
+# notice then says how to go on (EDITED_WAY_OUT), not REDELIVER's remedy, which would deliver nothing. edited_text
+# ends with a `)`, "more" or "the relay's", never this, so no series commit's subject can put it there.
+DELIVERS_NOTHING = ("; and delivering this commit changes nothing the series holds now (the edit already matches what "
+                    "the pool delivers, or lies where the relay writes nothing), so `overwrite-edits` on it delivers "
+                    "nothing")
+
+
 def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, overwrite=False, hold=None,
           api=None) -> dict:
     """Whether a run delivers ``commit`` to ``target`` now, read live from the
@@ -1287,7 +1297,9 @@ def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, ove
     over edits made in the series since the last delivery). Otherwise
     ``commit`` is delivered only as the oldest undelivered commit that
     changes the target (the head of the queue), so a run's deliveries go in
-    merge order and a failed or cancelled one is redelivered first."""
+    merge order and a failed or cancelled one is redelivered first. An
+    ``edited`` refusal's ``why`` ends with DELIVERS_NOTHING when that
+    override would deliver nothing (the queue's fallback slot)."""
     commit = pool_sha(commit)
     out = {"site": site, "target": target, "commit": commit, "by_hand": by_hand, "decision": None, "kind": None,
            "why": None, "last_delivery": None, "passed_over": [], "edited": None, "head": None,
@@ -1331,7 +1343,15 @@ def ready(site, target, target_dir: Path, commit, by_hand=False, fold=False, ove
                          "it, and the queue counts from there")
     out["edited"] = edited_since(target_dir, d["sha"])
     if out["edited"] and not (by_hand and overwrite):
-        return decide("refuse", "edited", edited_text(target, d, out["edited"]))
+        why = edited_text(target, d, out["edited"])
+        # What a dispatch of this commit with overwrite-edits delivers, as the code below decides it: when nothing,
+        # the refusal says so, and its notice offers no such dispatch.
+        over = [] if rewrite else reaching(site, pool, commit)
+        if commit not in over:
+            over.append(commit)
+        if not simulate(site, target_dir, over, hold, first=True)[0]:
+            why += DELIVERS_NOTHING
+        return decide("refuse", "edited", why)
     if rewrite:
         # main was rewritten since the last delivery: by hand, with fold-earlier, the pool at this commit is
         # delivered in one, and the next deliveries are counted from it.
@@ -1419,6 +1439,12 @@ REDELIVER = {
     "failed": ("The run's log says why. Once the cause is put right, the next run delivers in order from the last "
                "delivery; or dispatch relay.yml with this site, target and commit."),
 }
+# How to go on when deliveries are stopped by an edit and no pool commit since the last delivery changes what the
+# series holds now: an edited refusal whose why ends with DELIVERS_NOTHING, and the morning check's empty queue.
+EDITED_WAY_OUT = ("Port the change to the pool by pull request if it is wanted, then put the series' `lectures/` back "
+                  "as the last delivery left it (revert the change there by pull request): the next run then delivers "
+                  "in order. To deliver over the change instead, once a later pool commit changes what the series "
+                  "holds, dispatch relay.yml with the site, the target, that commit and `overwrite-edits`.")
 
 
 def notice_marker(target, commit, kind):
@@ -1452,9 +1478,10 @@ def notice_body(args, info, plan) -> str:
         if args.override:
             lines += ["", "Made by hand, with overrides:", *[f"- {cell(o)}" for o in args.override]]
     else:
+        nothing = args.kind == "edited" and (args.why or "").endswith(DELIVERS_NOTHING)
         lines = [f"**Not delivered to {args.target}** ({args.kind}): the site `{args.site}` at {pool}, "
                  f"{inert(info['subject'])}.", "", f"Why: {cell(args.why or 'the run failed')}.", "",
-                 f"To deliver it: {REDELIVER[args.kind]}"]
+                 f"To go on: {EDITED_WAY_OUT}" if nothing else f"To deliver it: {REDELIVER[args.kind]}"]
     lines += ["", f"Run: {run}" if run else "Run: by hand", "", notice_marker(args.target, info["sha"], args.kind)]
     return "\n".join(lines) + "\n"
 
@@ -1587,10 +1614,15 @@ def pending_body(r) -> str:
     if r["edited"]:
         lines += ["", f"Deliveries are stopped: {cell(edited_text(r['target'], d, r['edited']))}."]
     url = run_url()
-    lines += ["", "A run of relay.yml delivers them in order (each merge to main starts one). By hand: dispatch "
-              "relay.yml with the site, the target and the oldest commit above; its failure notice, in the "
-              f"target's notice issue, says what holds a delivery back.", "",
-              f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".", "",
+    if r["edited"] and not r["queue"]:
+        # Nothing listed to dispatch: no pool commit since the last delivery changes what the edited series holds.
+        lines += ["", f"No pool commit since the last delivery changes what {r['target']} holds now, so there is "
+                  f"none to dispatch: `overwrite-edits` on one delivers nothing. {EDITED_WAY_OUT}"]
+    else:
+        lines += ["", "A run of relay.yml delivers them in order (each merge to main starts one). By hand: dispatch "
+                  "relay.yml with the site, the target and the oldest commit above; its failure notice, in the "
+                  f"target's notice issue, says what holds a delivery back."]
+    lines += ["", f"Last seen {now_iso()}" + (f" in [this run]({url})" if url else "") + ".", "",
               "_Opened by `tools/relay-check pending` after the daily drift-check; it updates this body while a "
               "delivery is late and closes the issue when none is._", "", f"<!-- relay-check: pending:{r['target']} -->"]
     return "\n".join(lines)
