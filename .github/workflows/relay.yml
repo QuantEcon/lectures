@@ -86,7 +86,13 @@ name: relay
 #            `#N` written QuantEcon/lectures#N: A11) and no labels, and
 #            merges it by rebase only while the target's main is still M
 #            (A12): if main moved, it closes the pull request and refuses,
-#            and the next run makes the delivery again on the new main.
+#            and the next run makes the delivery again on the new main. The
+#            merge call asks for the App's bypass (gh's admin flag, on that
+#            one call alone): the target's ruleset freezes its main for all
+#            but its bypass actors (the App and the admins, through a pull
+#            request), and gh refuses a merge the base branch policy blocks
+#            unless asked to bypass it; GitHub then decides, by the
+#            ruleset's bypass list.
 #            After the merge call it reads the pull request again, with
 #            retries, and takes its merge commit only once GitHub says it is
 #            merged; it closes a pull request only when GitHub says it is
@@ -644,8 +650,14 @@ jobs:
           if [ "$main" != "$MADE_ON" ]; then
             refuse moved "$REPOSITORY's main moved from $MADE_ON to $main after the delivery was made, so it is not merged (A12): the next run, or a dispatch, makes it again on the new main"
           fi
+          # gh's admin flag asks for the App's bypass of the target's ruleset, which freezes main for all but its
+          # bypass actors: gh refuses a merge the base branch policy blocks unless asked to bypass it ("the base
+          # branch policy prohibits the merge", as the first end-to-end test found), and GitHub then decides by the
+          # ruleset's bypass list. This call alone uses the flag (a test holds it to this one), still by rebase and
+          # only of the commit pushed above (--match-head-commit); the check of the merge commit's parents below
+          # still fails a merge onto anything but MADE_ON.
           set +e
-          gh pr merge "$NUMBER" -R "$REPOSITORY" --rebase --match-head-commit "$HEAD_SHA"
+          gh pr merge "$NUMBER" -R "$REPOSITORY" --rebase --admin --match-head-commit "$HEAD_SHA"
           rc=$?
           set -e
           # Read the pull request again, whatever the merge call said: it may have merged and then failed, and
