@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 
 from conftest import GIT_ID, TOOLS_DIR, git, lecture_text
 from test_relay import FIG2
@@ -456,6 +457,59 @@ def test_the_queue_is_each_undelivered_merge_that_changes_the_target_oldest_firs
     assert git(relay.target, "status", "--porcelain") == "" and "worktree" not in git(relay.target, "worktree", "list")
 
 
+def edit_ledger(change):
+    """A pool edit to sync/ledger.yml alone: ``change(ledger)`` changes it in place."""
+    def edit(repo):
+        ledger = repo.ledger()
+        change(ledger)
+        repo.ledger_path.write_text(yaml.safe_dump(ledger, sort_keys=False), encoding="utf-8")
+    return edit
+
+
+def test_a_ledger_only_correction_that_changes_the_delivered_text_is_queued_and_delivered(relay):
+    """tools/affected-sites places sync/ledger.yml on no site, but the relay
+    reads its rewrites: a correction to the series path kalman's figure was
+    rewritten from changes the delivered text and the figure's path, so it
+    is owed, and delivered."""
+    relay.deliver(relay.switch)
+
+    def correct(ledger):
+        ledger["lectures/kalman.md"]["rewrites"][0]["from"] = "/_static/lecture_specific/kalman/k_fig.png"
+    fix = relay.merge("ledger: kalman's figure path (#96)", edit_ledger(correct))
+    changed = git(relay.root, "diff", "--name-only", f"{fix}^", fix).split()
+    assert changed == ["sync/ledger.yml"]
+
+    q = relay.queue()
+
+    assert q["candidates"] == [fix] and q["no_op"] == []
+    assert shas(q["queue"]) == q["slots"] == [fix] and q["queue"][0]["outcome"] == "deliver"
+    assert q["queue"][0]["pages"] == ["lectures/kalman.md"]
+    out = relay.ready(fix)
+    assert (out["decision"], out["kind"]) == ("deliver", "head"), out
+    relay.deliver(fix)
+    kalman = (relay.target / "lectures" / "kalman.md").read_text(encoding="utf-8")
+    assert "![k](/_static/lecture_specific/kalman/k_fig.png)" in kalman
+    assert (relay.target / "lectures" / "_static" / "lecture_specific" / "kalman" / "k_fig.png").read_bytes() == FIG2
+    assert relay.queue()["state"] == "delivered"
+
+
+def test_a_ledger_only_commit_that_changes_nothing_for_the_target_is_a_no_op(relay):
+    """A ledger change the delivery does not read (a series copy's digest on
+    an asset's row) is taken as a candidate and dropped by the simulation."""
+    relay.deliver(relay.switch)
+
+    def record(ledger):
+        ledger["assets"]["_static/kalman/k.png"]["sources"][0]["digest"] = "ab" * 32
+    rec = relay.merge("ledger: a digest (#97)", edit_ledger(record))
+
+    q = relay.queue()
+
+    assert q["state"] == "ok" and q["candidates"] == [rec] and q["no_op"] == [rec]
+    assert q["queue"] == [] and q["slots"] == []
+    out = relay.ready(rec)
+    assert (out["decision"], out["kind"]) == ("skip", "nothing"), out
+
+
 def test_a_cancelled_delivery_is_delivered_first_by_the_next_run(relay):
     """E9: a's run was cancelled, so b's run finds a undelivered: b's slot
     waits, a is the head, and once a lands b is."""
@@ -532,6 +586,27 @@ def test_an_edit_in_the_series_since_the_last_delivery_stops_the_next(relay):
     assert relay.ready(a, "--by-hand")["decision"] == "refuse"
     over = relay.ready(a, "--by-hand", "--overwrite-edits")
     assert (over["decision"], over["kind"]) == ("deliver", "head")
+
+
+def test_an_edit_that_matches_the_next_delivery_still_gets_a_slot_that_refuses_it(relay):
+    """A person's edit makes the series hold exactly what the next pool
+    commit delivers: against the edited HEAD the simulation drops that
+    commit as a no-op, but the series was edited, so a push's run keeps one
+    slot, the oldest candidate, whose check refuses it as edited (and posts
+    the notice) rather than stay silent."""
+    relay.deliver(relay.switch)
+    a = relay.merge("kalman (#91)", relay.edit_lecture("kalman", "More."))
+    edit = relay.person_edits("lectures/kalman.md", "\nMore.\n")
+
+    q = relay.queue()
+
+    assert q["state"] == "edited" and q["edited"]["commits"][0]["sha"] == edit
+    # The edit is exactly the delivery: nothing left to deliver against the edited HEAD.
+    assert q["candidates"] == [a] and q["no_op"] == [a] and q["queue"] == []
+    assert q["slots"] == [a]
+    out = relay.ready(a)
+    assert (out["decision"], out["kind"]) == ("refuse", "edited"), out
+    assert edit[:7] in out["why"]
 
 
 @pytest.mark.parametrize("where", ["lectures/old_page.md", ".relay/delivered.json"])
@@ -776,3 +851,53 @@ def test_a_target_whose_site_has_not_cut_over_is_not_checked(relay):
     relay.repo.write_manifest(consumers=("dp",))
     res, results = pending(relay, LATER)
     assert res.returncode == 0 and results == [] and "has not cut over" in res.stdout
+
+
+def pending_issue(relay, target, number):
+    """An open issue the morning check opened for ``target`` on an earlier day."""
+    data = json.loads(relay.store.read_text()) if relay.store.exists() else {"issues": [], "log": []}
+    data["issues"].append({"number": number, "title": f"relay({target}): deliveries not made",
+                           "body": f"Owed.\n\n<!-- relay-check: pending:{target} -->", "state": "open",
+                           "labels": ["relay-pending"], "comments": []})
+    relay.store.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_the_issue_of_a_target_no_longer_in_targets_is_closed_and_an_errored_ones_kept(relay):
+    """A target removed from relay.yml's TARGETS is no longer checked: its
+    old issue is closed, saying so. A target that could not be checked
+    keeps its issue as it is."""
+    gone, broken = "QuantEcon/gone-target", "QuantEcon/broken-target"
+    (relay.root / ".github" / "workflows" / "relay.yml").write_text(
+        f"env:\n  TARGETS: dp={TARGET} dp={broken}\n  HOLD_OVER: '10'\n", encoding="utf-8")
+    relay.deliver(relay.switch)
+    pending_issue(relay, gone, 201)
+    pending_issue(relay, broken, 202)
+
+    out = relay.root / "pending.json"
+    res = relay.run("pending", "--checkout", f"{TARGET}={relay.target}", "--checkout",
+                    f"{broken}={relay.root / 'no-such-checkout'}", "--now", LATER, "--json", str(out), "--issues")
+
+    assert res.returncode == 2, res.stdout + res.stderr
+    results = {r["target"]: r for r in json.loads(out.read_text(encoding="utf-8"))["results"]}
+    assert results[broken]["error"] and not results[TARGET].get("error")
+    issues = {i["number"]: i for i in relay.issues()}
+    assert issues[201]["state"] == "closed"
+    (said,) = [c["body"] for c in issues[201]["comments"]]
+    assert said.startswith("No longer checked:") and f"{gone} is not in relay.yml's TARGETS" in said
+    assert issues[202]["state"] == "open" and issues[202]["comments"] == []
+    assert f"closed #201 ({gone}, no longer checked)" in res.stdout
+
+
+def test_the_issue_of_a_target_whose_cutover_mark_is_removed_is_closed(relay):
+    """A rollback removes the site's ``cutover:`` mark: the target is no
+    longer checked, so its old issue is closed, saying why."""
+    pending_issue(relay, TARGET, 201)
+    relay.repo.write_manifest(consumers=("dp",))
+
+    res, results = pending(relay, LATER, "--issues")
+
+    assert res.returncode == 0 and results == [], res.stdout + res.stderr
+    (issue,) = relay.issues()
+    assert issue["state"] == "closed"
+    (said,) = [c["body"] for c in issue["comments"]]
+    assert said.startswith("No longer checked: its site has no `cutover:` mark in sync/manifest.yml")

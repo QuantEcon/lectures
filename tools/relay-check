@@ -75,7 +75,8 @@ record of the site (``.relay/delivered.json``), so a probe that carried the
 trailer and wrote no record is none; whether anything under its
 ``lectures/`` or ``.relay/`` differs from that delivery (by content, so an
 edit undone since is none); and each pool commit on main since the one its
-trailer names that reaches the site (tools/affected-sites), delivered in
+trailer names that reaches the site (tools/affected-sites) or changes the
+ledger (whose rewrites the relay reads), delivered in
 turn with ``tools/relay deliver`` on a scratch worktree, as relay.yml makes
 each, so a commit that changes nothing is dropped and the simulation stops
 at the first the lint refuses or the volume hold holds. ``ready`` decides,
@@ -92,7 +93,8 @@ site has cut over, the deliveries it is owed (from its last delivery, or
 before its first from the commit that marked the site's cutover), late once
 on main for ``--grace`` hours; a late one, or a target whose deliveries an
 edit stopped, fails it and keeps one ``relay-pending`` issue per target
-open, closed once none is.
+open, closed once none is, or once the target is no longer checked (its
+site's ``cutover:`` mark removed, or the target gone from TARGETS).
 
 Usage
 -----
@@ -143,6 +145,9 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
 MANIFEST = ROOT / "sync" / "manifest.yml"
+# The ledger, as a path in a pool commit: tools/relay reads its rewrites and asset digests to make what it
+# delivers, and tools/affected-sites places it on no site, so the queue takes a commit that changes it.
+LEDGER_PATH = "sync/ledger.yml"
 
 APP_LOGIN = "quantecon-lectures[bot]"
 APP_EMAIL_RE = re.compile(r"\d+\+quantecon-lectures\[bot\]@users\.noreply\.github\.com")
@@ -1091,14 +1096,21 @@ def reaching(site: str, after: str, through: str) -> list:
     """The pool commits on main's first-parent line after ``after`` through
     ``through``, oldest first, that reach ``site``, as tools/affected-sites
     places each one's changed paths (against its first parent, read there
-    too). A commit that reaches it may still change nothing the relay
-    delivers (a nightly pin reaches dp's build): ``simulate`` drops it."""
+    too), and each that changes the ledger, which tools/affected-sites
+    places on no site (no build reads it) but tools/relay reads to make the
+    delivered text and asset paths. A commit that reaches it may still
+    change nothing the relay delivers (a nightly pin reaches dp's build, a
+    ledger change may touch another site's lectures alone): ``simulate``
+    drops it."""
     out = []
     for c in git(ROOT, "rev-list", "--first-parent", "--reverse", f"{after}..{through}").split():
         parents = git(ROOT, "rev-list", "--parents", "-n", "1", c).split()[1:]
         if not parents:
             continue
         paths = git(ROOT, "diff", "--no-renames", "--name-only", "-z", parents[0], c)
+        if LEDGER_PATH in paths.split("\0"):
+            out.append(c)
+            continue
         proc = subprocess.run([sys.executable, str(TOOLS / "affected-sites"), "-z", "--base", parents[0], site],
                               input=paths, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -1209,12 +1221,14 @@ def queue(site, target, target_dir: Path, through, since=None, first=False, hold
     ``cutover:`` mark: nothing is delivered before a series' switch),
     ``none`` (no delivery yet, and no ``since`` to count from), ``delivered``
     (through is delivered), ``edited`` or ``ok``. ``slots``: the commits a
-    run delivers, one each, in order: the queue (its head alone when the
-    series was edited, whose delivery the check before it refuses), at most
-    MAX_SLOTS. ``since``: the pool commit to count from when there is no
-    delivery yet (the morning check passes the switch's parent). ``found``:
-    ``last_delivery``'s answer when the caller has it, so GitHub is not read,
-    and waited for, twice."""
+    run delivers, one each, in order: the queue, at most MAX_SLOTS; when the
+    series was edited, one slot, whose delivery the check before it refuses
+    with its notice: the queue's head, or the oldest candidate when the
+    simulation against the edited HEAD drops them all as no-ops (the edit
+    matches what the pool delivers next). ``since``: the pool commit to
+    count from when there is no delivery yet (the morning check passes the
+    switch's parent). ``found``: ``last_delivery``'s answer when the caller
+    has it, so GitHub is not read, and waited for, twice."""
     through = pool_sha(through)
     result = {"site": site, "target": target, "made_on": git(target_dir, "rev-parse", "HEAD").strip(),
               "through": through, "state": None, "last_delivery": None, "passed_over": [], "edited": None,
@@ -1244,7 +1258,13 @@ def queue(site, target, target_dir: Path, through, since=None, first=False, hold
     result["queue"], result["no_op"] = simulate(site, target_dir, result["candidates"], hold, first)
     result["state"] = "edited" if result["edited"] else "ok"
     slots = [e["sha"] for e in result["queue"]]
-    result["slots"] = slots[:1] if result["edited"] else slots[:MAX_SLOTS]
+    if result["edited"]:
+        # One slot, whose check refuses it as edited and posts the notice: the queue's head, or, when every
+        # candidate changes nothing against the edited HEAD (a person's edit already matches what the pool
+        # delivers next), the oldest candidate, so the push still says deliveries stopped.
+        result["slots"] = slots[:1] or result["candidates"][:1]
+    else:
+        result["slots"] = slots[:MAX_SLOTS]
     return result
 
 
@@ -1576,7 +1596,12 @@ def pending_body(r) -> str:
     return "\n".join(lines)
 
 
-def sync_pending_issues(results, repo):
+def sync_pending_issues(results, repo, skipped=None):
+    """Open or update the issue of each target owed late deliveries or
+    edited, close the issue of one owed none, and of one no longer checked
+    (its site's ``cutover:`` mark removed, as a rollback does, which puts it
+    in ``skipped``; or the target gone from relay.yml's TARGETS), and leave
+    the issue of one that could not be checked as it is."""
     ensure_label(repo, PENDING_LABEL, "B60205", "Opened by tools/relay-check: the relay owes a target deliveries")
     existing = standing(repo, PENDING_LABEL, "open")
     url = run_url()
@@ -1606,6 +1631,18 @@ def sync_pending_issues(results, repo):
                 f"Resolved: every pool commit that changes {r['target']} is delivered, or inside the grace period"
                 + (f" ([run]({url}))" if url else "") + "."])
             done.append(f"closed #{keep['number']} ({r['target']})")
+    # What is left is the issue of a target the morning check no longer checks (an errored one's was taken above).
+    for key, found in existing.items():
+        if not key.startswith("pending:"):
+            continue
+        target = key.split(":", 1)[1]
+        why = ("its site has no `cutover:` mark in sync/manifest.yml (a rollback removes it)"
+               if target in (skipped or {}) else f"{target} is not in relay.yml's TARGETS")
+        for it in found:
+            gh(["issue", "close", str(it["number"]), "--repo", repo, "--comment",
+                f"No longer checked: {why}, so nothing is delivered to {target} and the morning check does not read "
+                "what the relay owes it" + (f" ([run]({url}))" if url else "") + "."])
+            done.append(f"closed #{it['number']} ({target}, no longer checked)")
     print("issues: " + ("; ".join(done) if done else "nothing to change"))
 
 
@@ -1656,7 +1693,7 @@ def cmd_pending(args, api=None) -> int:
             if not r.get("error") and (r["late"] or r["edited"]):
                 print(f"--issues would keep this open, labelled `{PENDING_LABEL}`:\n{pending_body(r)}\n")
     if args.issues:
-        sync_pending_issues(results, args.repo or os.environ.get("GITHUB_REPOSITORY"))
+        sync_pending_issues(results, args.repo or os.environ.get("GITHUB_REPOSITORY"), skipped)
     if any(r.get("error") for r in results):
         return 2
     return 1 if any(r["late"] or r["edited"] for r in results) else 0
