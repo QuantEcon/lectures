@@ -898,7 +898,8 @@ def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(mak
     bin_dir, log, env = fake_gh(tmp_path)
     plan = plan_of(repo)
 
-    env["NOTICE_POOL_PRS"] = "QuantEcon/test-lecture-dp" if live else ""
+    # Not live: the workflow's own list, which never names the test double.
+    env["NOTICE_POOL_PRS"] = "QuantEcon/test-lecture-dp" if live else workflow()["env"]["NOTICE_POOL_PRS"]
     res, outputs = commit_step(repo, at, made_on, tmp_path, bin_dir, env)
 
     assert res.returncode == 0, res.stdout + res.stderr
@@ -1176,8 +1177,29 @@ def test_a_delivery_names_the_overrides_it_was_made_with_in_its_notice(tmp_path)
                     "--override release-hold: it writes 12 pages --override fold-earlier: folded")
 
 
-def test_no_target_is_live_yet():
-    assert workflow()["env"]["NOTICE_POOL_PRS"] == ""
+def test_programming_alone_is_live():
+    """NOTICE_POOL_PRS names programming's target alone: the first live
+    series, from the relay's turn-on at its cutover (the checklist's D12).
+    Each name is a target TARGETS pairs with a site, written as the loops
+    compare it with the slot's target (owner/name, whitespace-separated);
+    the test double is never named, so a test delivery never reaches a pool
+    pull request."""
+    live = workflow()["env"]["NOTICE_POOL_PRS"].split()
+    assert live == ["QuantEcon/lecture-python-programming"]
+    assert set(live) <= {pair.split("=", 1)[1] for pair in pairs()}
+    assert "QuantEcon/test-lecture-dp" not in live
+
+
+@pytest.mark.parametrize("site, target, pool_pr", [
+    ("dp", "QuantEcon/test-lecture-dp", False),
+    ("programming", "QuantEcon/lecture-python-programming", True),
+])
+def test_with_the_workflows_own_list_programming_notifies_the_pool_pull_request(tmp_path, site, target, pool_pr):
+    """The notice step as the workflow sets it: programming's notices go to
+    the merged pool pull request too; the test double's to its issue alone."""
+    _, made = notice_step(tmp_path, {"kind": "hold", "why": "x"}, SITE=site, REPOSITORY=target)
+    assert made == (f"run --script tools/relay-check notice {site} {target} --commit {SHA}"
+                    + (" --pool-pr" if pool_pr else "") + " --kind hold --why x")
 
 
 def test_a_notice_that_cannot_be_posted_is_a_warning(tmp_path):
