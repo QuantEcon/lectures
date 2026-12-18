@@ -187,15 +187,12 @@ def test_the_committed_file_is_the_one_it_writes():
 
 def test_programming_s_owners_are_the_owner_s_answer():
     """His answer of 2026-12-18 (QuantEcon/project-monorepo#181): @mmcky
-    alone for now, with no placeholder, so its commented block names him
-    once on each line."""
+    alone for now, with no placeholder. How such owners are written, before
+    the switch and after it, is test_the_default_owner_alone_is_named_once;
+    that the committed file is what the tool writes, the test above."""
     module = load_module(REAL)
     assert module.SERIES_OWNERS["programming"]["owners"] == ["@mmcky"]
     assert not module.SERIES_OWNERS["programming"].get("placeholder")
-    body = (REAL / "CODEOWNERS").read_text(encoding="utf-8")
-    block = [line for line in body.splitlines() if line.startswith("# /")]
-    assert block and all(line.split()[2:] == ["@mmcky"] for line in block)
-    assert "placeholder" not in body
 
 
 def test_the_scratch_copy_starts_clean(repo):

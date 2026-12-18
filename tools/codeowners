@@ -149,7 +149,7 @@ HEADER = """\
 # lectures' owners, never by fewer (QuantEcon/project-monorepo#83, from the
 # bibliography design, QuantEcon/project-monorepo#163), so an author who
 # cites a new entry adds it in the same pull request with no second
-# reviewer. At each cutover, add the series' team to this line. (Until
+# reviewer. At each cutover, add the series' owners to this line. (Until
 # QuantEcon/project-monorepo#163 lands, tools/bib-merge generates the file
 # and a hand edit fails the drift-check's bibliography job.)
 """
