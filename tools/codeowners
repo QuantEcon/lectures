@@ -97,11 +97,13 @@ DEFAULT_OWNER = "@mmcky"
 # * ``placeholder``: true while the owner has not yet confirmed the owners
 #   and given them write access; the note says so.
 SERIES_OWNERS = {
+    # The owner alone for now (his answer of 2026-12-18, recorded in
+    # QuantEcon/project-monorepo#181); a team joins him here once he names
+    # one and gives it write access.
     "programming": {
-        "owners": ["@QuantEcon/python-lectures"],
+        "owners": ["@mmcky"],
         "issue": "QuantEcon/project-monorepo#86",
         "noted": "2026-12-09",
-        "placeholder": True,
     },
 }
 
@@ -147,7 +149,7 @@ HEADER = """\
 # lectures' owners, never by fewer (QuantEcon/project-monorepo#83, from the
 # bibliography design, QuantEcon/project-monorepo#163), so an author who
 # cites a new entry adds it in the same pull request with no second
-# reviewer. At each cutover, add the series' team to this line. (Until
+# reviewer. At each cutover, add the series' owners to this line. (Until
 # QuantEcon/project-monorepo#163 lands, tools/bib-merge generates the file
 # and a hand edit fails the drift-check's bibliography job.)
 """
@@ -276,7 +278,7 @@ def pending_note(key, cfg, slugs) -> list:
     text = (
         f"{key} ({cfg['issue']}): the block below is today's, generated from the ledger on {cfg['noted']} "
         f"({plural(len(slugs), 'lecture')}, each with a line for its own folder). Regenerate it at "
-        "the switch, uncomment it, and add the team to the bibliography's line."
+        "the switch, uncomment it, and add its owners to the bibliography's line."
     )
     if cfg.get("placeholder"):
         text += " The team is a placeholder until the owner confirms it and gives it write access."

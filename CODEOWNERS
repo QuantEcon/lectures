@@ -33,7 +33,7 @@
 # lectures' owners, never by fewer (QuantEcon/project-monorepo#83, from the
 # bibliography design, QuantEcon/project-monorepo#163), so an author who
 # cites a new entry adds it in the same pull request with no second
-# reviewer. At each cutover, add the series' team to this line. (Until
+# reviewer. At each cutover, add the series' owners to this line. (Until
 # QuantEcon/project-monorepo#163 lands, tools/bib-merge generates the file
 # and a hand edit fails the drift-check's bibliography job.)
 /lectures/_static/quant-econ.bib @mmcky
@@ -62,55 +62,54 @@
 # programming (QuantEcon/project-monorepo#86): the block below is today's,
 # generated from the ledger on 2026-12-09 (24 lectures, each with a line
 # for its own folder). Regenerate it at the switch, uncomment it, and add
-# the team to the bibliography's line. The team is a placeholder until the
-# owner confirms it and gives it write access.
+# its owners to the bibliography's line.
 #
-# /sites/programming/ @QuantEcon/python-lectures @mmcky
-# /lectures/about_py.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/about_py/ @QuantEcon/python-lectures @mmcky
-# /lectures/autodiff.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/autodiff/ @QuantEcon/python-lectures @mmcky
-# /lectures/debugging.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/debugging/ @QuantEcon/python-lectures @mmcky
-# /lectures/functions.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/functions/ @QuantEcon/python-lectures @mmcky
-# /lectures/getting_started.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/getting_started/ @QuantEcon/python-lectures @mmcky
-# /lectures/jax_intro.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/jax_intro/ @QuantEcon/python-lectures @mmcky
-# /lectures/matplotlib.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/matplotlib/ @QuantEcon/python-lectures @mmcky
-# /lectures/names.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/names/ @QuantEcon/python-lectures @mmcky
-# /lectures/need_for_speed.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/need_for_speed/ @QuantEcon/python-lectures @mmcky
-# /lectures/numba.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/numba/ @QuantEcon/python-lectures @mmcky
-# /lectures/numpy.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/numpy/ @QuantEcon/python-lectures @mmcky
-# /lectures/numpy_vs_numba_vs_jax.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/numpy_vs_numba_vs_jax/ @QuantEcon/python-lectures @mmcky
-# /lectures/oop_intro.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/oop_intro/ @QuantEcon/python-lectures @mmcky
-# /lectures/pandas.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/pandas/ @QuantEcon/python-lectures @mmcky
-# /lectures/pandas_panel.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/pandas_panel/ @QuantEcon/python-lectures @mmcky
-# /lectures/polars.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/polars/ @QuantEcon/python-lectures @mmcky
-# /lectures/python_advanced_features.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/python_advanced_features/ @QuantEcon/python-lectures @mmcky
-# /lectures/python_by_example.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/python_by_example/ @QuantEcon/python-lectures @mmcky
-# /lectures/python_essentials.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/python_essentials/ @QuantEcon/python-lectures @mmcky
-# /lectures/python_oop.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/python_oop/ @QuantEcon/python-lectures @mmcky
-# /lectures/scipy.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/scipy/ @QuantEcon/python-lectures @mmcky
-# /lectures/sympy.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/sympy/ @QuantEcon/python-lectures @mmcky
-# /lectures/workspace.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/workspace/ @QuantEcon/python-lectures @mmcky
-# /lectures/writing_good_code.md @QuantEcon/python-lectures @mmcky
-# /lectures/_static/writing_good_code/ @QuantEcon/python-lectures @mmcky
+# /sites/programming/ @mmcky
+# /lectures/about_py.md @mmcky
+# /lectures/_static/about_py/ @mmcky
+# /lectures/autodiff.md @mmcky
+# /lectures/_static/autodiff/ @mmcky
+# /lectures/debugging.md @mmcky
+# /lectures/_static/debugging/ @mmcky
+# /lectures/functions.md @mmcky
+# /lectures/_static/functions/ @mmcky
+# /lectures/getting_started.md @mmcky
+# /lectures/_static/getting_started/ @mmcky
+# /lectures/jax_intro.md @mmcky
+# /lectures/_static/jax_intro/ @mmcky
+# /lectures/matplotlib.md @mmcky
+# /lectures/_static/matplotlib/ @mmcky
+# /lectures/names.md @mmcky
+# /lectures/_static/names/ @mmcky
+# /lectures/need_for_speed.md @mmcky
+# /lectures/_static/need_for_speed/ @mmcky
+# /lectures/numba.md @mmcky
+# /lectures/_static/numba/ @mmcky
+# /lectures/numpy.md @mmcky
+# /lectures/_static/numpy/ @mmcky
+# /lectures/numpy_vs_numba_vs_jax.md @mmcky
+# /lectures/_static/numpy_vs_numba_vs_jax/ @mmcky
+# /lectures/oop_intro.md @mmcky
+# /lectures/_static/oop_intro/ @mmcky
+# /lectures/pandas.md @mmcky
+# /lectures/_static/pandas/ @mmcky
+# /lectures/pandas_panel.md @mmcky
+# /lectures/_static/pandas_panel/ @mmcky
+# /lectures/polars.md @mmcky
+# /lectures/_static/polars/ @mmcky
+# /lectures/python_advanced_features.md @mmcky
+# /lectures/_static/python_advanced_features/ @mmcky
+# /lectures/python_by_example.md @mmcky
+# /lectures/_static/python_by_example/ @mmcky
+# /lectures/python_essentials.md @mmcky
+# /lectures/_static/python_essentials/ @mmcky
+# /lectures/python_oop.md @mmcky
+# /lectures/_static/python_oop/ @mmcky
+# /lectures/scipy.md @mmcky
+# /lectures/_static/scipy/ @mmcky
+# /lectures/sympy.md @mmcky
+# /lectures/_static/sympy/ @mmcky
+# /lectures/workspace.md @mmcky
+# /lectures/_static/workspace/ @mmcky
+# /lectures/writing_good_code.md @mmcky
+# /lectures/_static/writing_good_code/ @mmcky
