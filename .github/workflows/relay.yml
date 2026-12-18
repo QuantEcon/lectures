@@ -106,10 +106,12 @@ name: relay
 #            sync acts on; a figure-only delivery posts none), and each
 #            refusal, with why and how to deliver it, go to the target's
 #            notice issue in this repository (opened by its first notice)
-#            and, for a target NOTICE_POOL_PRS names (a live series; none
-#            yet), to the merged pool pull request: opt-in, so a target not
-#            named, the test double among them, never comments on a pool pull
-#            request, and names it as code, which GitHub does not link. A
+#            and, for a target NOTICE_POOL_PRS names (a live series:
+#            programming's, QuantEcon/lecture-python-programming, from the
+#            relay's turn-on at its cutover), to the merged pool pull
+#            request: opt-in, so a target not named, the test double among
+#            them, never comments on a pool pull request, and names it as
+#            code, which GitHub does not link. A
 #            notice posted already for the same target, commit and kind (a
 #            comment by the workflow holding its marker) is not posted again.
 #
@@ -124,12 +126,15 @@ name: relay
 # check after the merge) fails it, on either.
 #
 # WHERE IT DELIVERS: TARGETS below, a fixed list of site=owner/name pairs
-# (A10). It starts with the test double alone, dp=QuantEcon/test-lecture-dp,
+# (A10). It started with the test double alone, dp=QuantEcon/test-lecture-dp,
 # for the end-to-end test (#81's design, section 7, E1 to E11). A live series
 # joins the list only by a change to this file, once the owner has set its
 # repository up for deliveries (its ruleset and the App's bypass: A12, and
 # the design's B2 to B7); it is delivered to only once its site has a
-# `cutover:` mark, and from its first delivery, made by hand.
+# `cutover:` mark, and from its first delivery, made by hand. The first was
+# programming, QuantEcon/lecture-python-programming, when the relay was
+# turned on for it at its cutover (the cutover checklist's D12;
+# QuantEcon/project-monorepo#86); dp's pair is still the test double.
 #
 # THE TOKEN is minted from the App's two secrets, which are in the
 # lectures-app environment (admitting main alone; the deliver job declares
@@ -167,7 +172,7 @@ on:
         description: 'The site delivered'
         required: true
         type: choice
-        options: [dp]
+        options: [dp, programming]
       target:
         description: 'The repository delivered to, as owner/name: the one TARGETS pairs with the site'
         required: true
@@ -206,12 +211,13 @@ defaults:
 
 env:
   # site=owner/name: where each site may be delivered (A10).
-  TARGETS: dp=QuantEcon/test-lecture-dp
+  TARGETS: dp=QuantEcon/test-lecture-dp programming=QuantEcon/lecture-python-programming
   # The volume hold: a delivery that deletes a page, or writes more than this many, waits for a person.
   HOLD_OVER: '10'
-  # Live targets, whose notices go to the merged pool pull request as well as their notice issue. Opt-in: every
-  # other target, the test double among them, notifies its issue alone.
-  NOTICE_POOL_PRS: ''
+  # Live targets, as owner/name, whose notices go to the merged pool pull request as well as their notice issue, and
+  # whose delivery pull requests link it. Opt-in: every other target, the test double among them, notifies its issue
+  # alone. Programming, the first live series, from the relay's turn-on at its cutover (the checklist's D12).
+  NOTICE_POOL_PRS: QuantEcon/lecture-python-programming
 
 jobs:
   plan:
