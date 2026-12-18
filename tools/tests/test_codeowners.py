@@ -2,13 +2,15 @@
 and its stale-check in pool-check.yml (QuantEcon/project-monorepo#83,
 acceptance criterion 3).
 
-One test reads this checkout: its CODEOWNERS is the tool's output. The
-rest run a copy of the tool against scratch records of their own, fixed
-and before programming's cutover (a manifest, a ledger, the lectures'
-names, the sites' contents, and the CODEOWNERS the tool writes for them),
-so they hold whatever this repository's records become, programming's
-switch included, and then change a record the way a cutover, a refresh or
-an author would."""
+Two tests read this checkout: its CODEOWNERS is the tool's output, and
+programming's owners are the owner's answer. The rest run a copy of the
+tool against scratch records of their own, fixed and before programming's
+cutover (a manifest, a ledger, the lectures' names, the sites' contents,
+and the CODEOWNERS the tool writes for them), with scratch owners
+(``SCRATCH_OWNERS``: a team for programming, so its block's lines differ
+from the default owner's), so they hold whatever this repository's records
+and owners become, programming's switch included, and then change a record
+the way a cutover, a refresh or an author would."""
 
 import importlib.machinery
 import importlib.util
@@ -66,6 +68,20 @@ series:
 """
 
 
+# The scratch copy's SERIES_OWNERS, in place of this repository's.
+SCRATCH_OWNERS = f"""\
+SERIES_OWNERS = {{
+    "programming": {{
+        "owners": ["{TEAM}"],
+        "issue": "QuantEcon/project-monorepo#86",
+        "noted": "2026-12-09",
+        "placeholder": True,
+    }},
+}}
+"""
+SERIES_OWNERS_RE = re.compile(r"^SERIES_OWNERS = \{\n.*?^\}\n", re.M | re.S)
+
+
 def toc(slugs):
     return {"format": "jb-book", "root": "intro",
             "parts": [{"caption": "Lectures", "numbered": True, "chapters": [{"file": s} for s in slugs]}]}
@@ -74,11 +90,16 @@ def toc(slugs):
 @pytest.fixture
 def repo(tmp_path):
     """Scratch records of its own (``LECTURES``, ``MANIFEST``), the tool
-    and tools/promote it reads them with, and the CODEOWNERS it writes."""
+    (with ``SCRATCH_OWNERS``) and tools/promote it reads them with, and the
+    CODEOWNERS it writes."""
     root = tmp_path / "repo"
     (root / "tools").mkdir(parents=True)
     for name in ("promote", "codeowners"):
         shutil.copy(REAL / "tools" / name, root / "tools" / name)
+    tool = root / "tools" / "codeowners"
+    source, n = SERIES_OWNERS_RE.subn(lambda _: SCRATCH_OWNERS, tool.read_text(encoding="utf-8"))
+    assert n == 1, "SERIES_OWNERS not found in tools/codeowners"
+    tool.write_text(source, encoding="utf-8")
     (root / "sync").mkdir()
     (root / "sync" / "manifest.yml").write_text(MANIFEST, encoding="utf-8")
     ledger = {}
@@ -162,6 +183,19 @@ def test_the_committed_file_is_the_one_it_writes():
     res = run(REAL, "--check")
     assert res.returncode == 0, res.stdout + res.stderr
     assert res.stdout.startswith("clean:")
+
+
+def test_programming_s_owners_are_the_owner_s_answer():
+    """His answer of 2026-12-18 (QuantEcon/project-monorepo#181): @mmcky
+    alone for now, with no placeholder, so its commented block names him
+    once on each line."""
+    module = load_module(REAL)
+    assert module.SERIES_OWNERS["programming"]["owners"] == ["@mmcky"]
+    assert not module.SERIES_OWNERS["programming"].get("placeholder")
+    body = (REAL / "CODEOWNERS").read_text(encoding="utf-8")
+    block = [line for line in body.splitlines() if line.startswith("# /")]
+    assert block and all(line.split()[2:] == ["@mmcky"] for line in block)
+    assert "placeholder" not in body
 
 
 def test_the_scratch_copy_starts_clean(repo):
@@ -278,6 +312,25 @@ def test_programming_s_mark_uncomments_its_block(repo, ledger_switched):
     cut = before.index(BIB)
     assert body[:cut] == before[:cut]
     assert run(repo, "--check").returncode == 0
+
+
+def test_the_default_owner_alone_is_named_once(repo):
+    """A series whose owners are the default owner alone: each line of its
+    block names @mmcky once, commented before the switch and live after
+    it, and so does the bibliography's line."""
+    module = load_module(repo)
+    config = {"programming": {"owners": ["@mmcky"], "issue": "QuantEcon/project-monorepo#86", "noted": "2026-12-09"}}
+    before = module.render(config)
+    paths = commented_block(before, "programming")
+    assert len(paths) == 1 + 2 * N
+    assert [line for line in before.splitlines() if line.startswith("# /")] == [f"# {p} @mmcky" for p in paths]
+    assert "placeholder" not in before
+    mark(repo, "programming")
+    switch_ledger(repo, "programming")
+    after = module.render(config)
+    assert after.splitlines()[-len(paths):] == [f"{p} @mmcky" for p in paths]
+    assert f"{BIB} @mmcky" in after.splitlines()
+    assert all(len(line.split()) == 2 for line in live_lines(after))
 
 
 def test_a_cut_over_series_with_no_owners_named_is_an_error(repo):
