@@ -533,7 +533,9 @@ def pr(fed):
 
 
 def check(repo, base=None, env=None):
-    res = repo.bib_merge("--check-pr", *(["--base", base] if base else []), env=env)
+    """``--check-pr``, read as plain lines: not as annotations, which it writes
+    under GitHub Actions (the tests job's own environment), unless ``env`` asks."""
+    res = repo.bib_merge("--check-pr", *(["--base", base] if base else []), env={"GITHUB_ACTIONS": "false", **(env or {})})
     errors = [line for line in res.stdout.splitlines() if line.startswith("error:")]
     notices = [line for line in res.stdout.splitlines() if line.startswith("notice:")]
     return res, errors, notices
