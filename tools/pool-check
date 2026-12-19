@@ -77,6 +77,16 @@ too, so a site's folder stays true to the pool it is built from:
   ``intersphinx_disabled_reftypes: []``, maps no consumer series (``dp``)
   in ``intersphinx_mapping``, and, unless it is a consumer, maps itself, to
   the address in its ``site.yml``.
+* ``site-bib``      — a site whose pages cite a key (``{cite}``,
+  ``{cite:t}``, ``{footcite}`` …, as tools/bib-merge finds a citation, in
+  a page its ``_toc.yml`` lists, a pool lecture or its own) names the
+  pool's bibliography in ``_config.yml``, as Jupyter Book 1 reads it:
+  ``bibtex_bibfiles``, at the top level or overridden under
+  ``sphinx.config``, lists ``_static/quant-econ.bib``, which staging
+  resolves in ``lectures/`` (and the file is there). A site whose pages
+  ``{cite}`` a key also lists a references page: a page with a
+  ``{bibliography}`` directive naming no file or that one, where the
+  citations resolve. A site that cites nothing needs neither.
 * ``ref-target``    — a ``{ref}`` link that leaves its site has one target:
   a label the site's pages do not define is defined by the pages of at most
   one of the pool's sites in the site's ``intersphinx_mapping``
@@ -239,6 +249,12 @@ EQUATION_RES = (
     re.compile(r"^[ \t]*:label:[ \t]*(\S+)[ \t]*\r?$", re.M),
     re.compile(r"\$\$[ \t]*\(([^()\s]+)\)[ \t]*\r?$", re.M),
 )
+# site-bib: a citation of keys, as tools/bib-merge finds one ({cite}`a,b`,
+# {cite:t}`a`, {footcite:p}`a` …; group 1 is ``foot`` for a footnote
+# citation, which its page's {footbibliography} resolves), and a
+# {bibliography} directive's fence, with the files it names after it.
+CITE_RE = re.compile(r"\{(foot)?cite(?::[a-z]+)?\}`([^`]+)`")
+BIBLIOGRAPHY_RE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}|:{3,})\{bibliography\}(.*)$")
 # ref-target: the directives whose ``:label:`` a ``{ref}`` reaches
 # (sphinx-exercise's), a directive's opening fence, and its option lines.
 REF_LABEL_DIRECTIVES = ("exercise", "exercise-start", "solution", "solution-start")
@@ -965,6 +981,85 @@ def defined_labels(text: str, prose_text: str):
     return labels
 
 
+def bibliographies(text: str):
+    """The files each ``{bibliography}`` directive MyST reads in ``text``
+    names (a list, empty when it names none). ``prose()`` blanks a
+    directive's own fence, so each fence is found in ``text`` and kept only
+    when a line put into its body survives ``prose()``: then the fence opens
+    a directive, not a line in a code block."""
+    lines = text.split("\n")
+    found = []
+    for i, line in enumerate(lines):
+        m = BIBLIOGRAPHY_RE.match(line)
+        if not m:
+            continue
+        marker = f"pool-check-bibliography-{i}"
+        if marker in prose("\n".join(lines[: i + 1] + [marker] + lines[i + 1 :])).split("\n"):
+            found.append(m.group(1).split())
+    return found
+
+
+def check_site_bib(sites: Path, pool: Path, bib_name: str):
+    """Every ``site-bib`` rule a site breaks, as ``(tag, message)``: a site
+    whose pages cite a key names the pool's bibliography and, for a
+    ``{cite}``, lists a references page. Citations are read in the prose of
+    each page the site's ``_toc.yml`` lists (``prose()``: not in code)."""
+    import yaml
+
+    bib = f"_static/{bib_name}"
+    problems = []
+    if not sites.is_dir():
+        return problems
+    unreadable = (OSError, UnicodeDecodeError, yaml.YAMLError)
+    for entry in sorted(p for p in sites.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        key = entry.name
+        try:
+            toc = yaml.safe_load((entry / "_toc.yml").read_text(encoding="utf-8"))
+            config = yaml.safe_load((entry / "_config.yml").read_text(encoding="utf-8"))
+        except unreadable:
+            continue  # the site rules report a folder they cannot read
+        texts = site_texts(sites, pool, key, toc_entries(toc)[0], [])
+        cites, footcites, references = {}, {}, []
+        for where, (text, prose_text) in texts.items():
+            for m in CITE_RE.finditer(prose_text):
+                for k in (k.strip() for k in m.group(2).split(",")):
+                    if k:
+                        (footcites if m.group(1) else cites).setdefault(k, where)
+            if any(not files or bib in files for files in bibliographies(text)):
+                references.append(where)
+        if not cites and not footcites:
+            continue
+        cited = {**footcites, **cites}
+        first = min(cited, key=lambda k: (cited[k], k))
+        shown = (f"its pages cite {len(cited)} key(s) ({cited[first]} cites `{first}`"
+                 + (f", and {len(cited) - 1} more" if len(cited) > 1 else "") + ")")
+        sphinx = config.get("sphinx") if isinstance(config, dict) else None
+        sphinx = sphinx.get("config") if isinstance(sphinx, dict) else None
+        if isinstance(sphinx, dict) and "bibtex_bibfiles" in sphinx:
+            files, named = sphinx["bibtex_bibfiles"], "sphinx.config.bibtex_bibfiles"
+        else:
+            files, named = (config.get("bibtex_bibfiles") if isinstance(config, dict) else None), "bibtex_bibfiles"
+        if not (isinstance(files, list) and bib in files):
+            problems.append((
+                "site-bib",
+                f"sites/{key}: {shown}, and sites/{key}/_config.yml does not name the pool's bibliography "
+                f"(`{named}` is {files!r}): add `bibtex_bibfiles: [{bib}]` at the top level of "
+                f"sites/{key}/_config.yml" + (", and remove the override under sphinx.config" if named != "bibtex_bibfiles" else "")
+                + f" (staging resolves it to lectures/{bib})",
+            ))
+        if not (pool / "_static" / bib_name).is_file():
+            problems.append(("site-bib", f"sites/{key}: {shown}, and lectures/{bib} is missing"))
+        if cites and not references:
+            problems.append((
+                "site-bib",
+                f"sites/{key}: {shown}, and no page sites/{key}/_toc.yml lists has a `{{bibliography}}` directive "
+                f"for the citations to resolve to: add a references page, sites/{key}/zreferences.md, with a "
+                f"`# References` heading and the directive ```{{bibliography}} {bib}``` (closed by ``` on the next "
+                f"line), and list it last in sites/{key}/_toc.yml (`- file: zreferences`)",
+            ))
+    return problems
+
+
 def check_ref_targets(sites: Path, pool: Path):
     """Every ``{ref}`` link that leaves its site for a label two or more of the
     pool's mapped sites define (``ref-target``), as ``(tag, message)``."""
@@ -1383,6 +1478,7 @@ def main(argv=None):
         problems += check_history_snapshots(promote, marks)
         sites, site_problems = check_sites(SITES_DIR, POOL_DIR, lectures, series_keys, consumers)
         problems += site_problems
+        problems += check_site_bib(SITES_DIR, POOL_DIR, promote.BIB_BASENAME)
         problems += check_ref_targets(SITES_DIR, POOL_DIR)
         environment_problems, environment, replacing = check_environment(ENVIRONMENT_PATH, POOL_DIR, lectures)
         problems += environment_problems

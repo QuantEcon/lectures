@@ -9,6 +9,7 @@ name: pool-check
 # the site, no site page or file shares a path with the pool's (staging would
 # overwrite it), the branding a _config.yml names is in the site, the
 # cross-reference rules hold, and site.yml has the fields the build reads.
+# A site whose pages cite a key names the bibliography and lists a references page (site-bib).
 # And it checks the one environment the sites are to build in,
 # _base/update/environment.yml: every package a pool lecture's code cell
 # installs is listed there, pinned to one version that a pip install line's
