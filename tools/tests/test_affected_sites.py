@@ -442,9 +442,16 @@ def test_an_entry_that_crossrefs_a_changed_one_is_changed_too(cited):
     assert sites(repo, BIB, base=base) == ["intro"]
 
 
-def test_a_bibliography_that_lists_more_than_its_citations_makes_its_site_cite_every_key(cited):
+@pytest.mark.parametrize("options", [
+    ":all:\n",
+    ":notcited:\n",  # sphinxcontrib-bibtex lists the entries no page cites
+    ":filter: author % \"Alpha\"\n",
+    "---\nall:\n---\n",  # MyST's YAML block of options
+    ":style: plain\n:filter: False\n",
+])
+def test_a_bibliography_that_lists_more_than_its_citations_makes_its_site_cite_every_key(cited, options):
     repo, _ = cited
-    write(repo.root / "sites/intro/zreferences.md", "# References\n\n```{bibliography} _static/quant-econ.bib\n:all:\n```\n")
+    write(repo.root / "sites/intro/zreferences.md", "# References\n\n```{bibliography} _static/quant-econ.bib\n" + options + "```\n")
     write(repo.root / "sites/intro/_toc.yml", toc("intro", "shared", "intro_only", "zreferences"))
     base = commit(repo, "intro lists every entry")
     bib(repo, {**ENTRIES, "gamma": ENTRIES["gamma"].replace("{P}", "{Q}")})
@@ -491,3 +498,24 @@ def test_with_no_pybtex_to_read_it_the_bibliography_builds_every_site(cited, tmp
     assert res.returncode == 0, res.stderr
     assert res.stdout.split() == KEYS
     assert "pybtex cannot be imported" in res.stderr
+
+
+def test_a_bibliography_that_is_not_utf8_builds_every_site(cited):
+    # Every site, as before, not a stop: the build of every site then names the problem.
+    repo, base = cited
+    write(repo.root / BIB, "")
+    (repo.root / BIB).write_bytes(ENTRIES["gamma"].replace("Gamma", "Caf\u00e9").encode("latin-1"))
+    res = repo.run("affected-sites", "--base", base, *KEYS, input=BIB + "\n")
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.split() == KEYS
+    assert "cannot be read strictly" in res.stderr
+
+
+def test_a_name_is_compared_part_by_part(cited):
+    # "Alpha, Jr, " is a last name and a suffix; "Alpha, Jr" a last name and
+    # a first name. pybtex prints both as "Alpha, Jr".
+    repo, _ = cited
+    bib(repo, {**ENTRIES, "alpha": ENTRIES["alpha"].replace("{Ann Alpha}", "{Alpha, Jr, }")})
+    base = commit(repo, "alpha's author with a suffix")
+    bib(repo, {**ENTRIES, "alpha": ENTRIES["alpha"].replace("{Ann Alpha}", "{Alpha, Jr}")})
+    assert sites(repo, BIB, base=base) == ["dp", "intermediate"]

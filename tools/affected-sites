@@ -46,12 +46,13 @@ order given, or an empty line when none is. Each path is placed by the first rul
   (a syntax error, a repeated key, a name pybtex cannot split, an undefined
   macro), a change to its ``@preamble``, no ``--base``, or no pybtex to read
   it with (tools/relay-check runs this tool with its own interpreter): every
-  site, as for any other path under ``lectures/``. A site that cites none
-  of the keys is not reached: its references page (``{bibliography}``)
-  lists the keys its pages cite, and its build reads the rest of the file
-  only to parse it, which the strict reading has already done. A page with
-  a ``{bibliography}`` that lists more (``:all:``, or a ``:filter:``) makes
-  its site cite every key;
+  site, as for any other path under ``lectures/``; so does a file that is
+  not UTF-8. A site that cites none of the keys is not reached: its
+  references page (``{bibliography}``) lists the keys its pages cite, and
+  its build reads the rest of the file only to parse it, which the strict
+  reading has already done. A page with a ``{bibliography}`` that lists
+  more (``:all:``, ``:notcited:`` or a ``:filter:``, as an option line or
+  in a ``---`` block) makes its site cite every key;
 * ``sync/manifest.yml``, with ``--base``, when the change adds, changes or
   removes a series' ``cutover:`` mark and the file reads the same at the
   base and here once every mark is removed: the sites of the series whose
@@ -107,10 +108,10 @@ MANIFEST = "sync/manifest.yml"
 # tools/bib-merge finds one: {cite}`a,b`, {cite:t}`a`, {footcite:p}`a` …
 BIB = "lectures/_static/quant-econ.bib"
 CITE_RE = re.compile(r"\{(?:foot)?cite(?::[a-z]+)?\}`([^`]+)`")
-# A {bibliography} directive and its option lines: one with :all: or a
-# :filter: lists entries no page of the site cites.
-BIBLIOGRAPHY_RE = re.compile(r"\{bibliography\}[^\n]*\n((?:[ \t]*:[\w-]+:[^\n]*\n)*)")
-LISTS_MORE_RE = re.compile(r"^[ \t]*:(?:all|filter):", re.M)
+# A {bibliography} directive, to its closing fence, and an option in it
+# (`:all:`, or `all:` in a `---` block) that lists entries no page cites.
+BIBLIOGRAPHY_RE = re.compile(r"\{bibliography\}[^\n]*\n(.*?)(?:^[ \t]*(?:`{3,}|~{3,}|:{3,})[ \t]*$|\Z)", re.M | re.S)
+LISTS_MORE_RE = re.compile(r"^[ \t]*:?(?:all|notcited|filter)[ \t]*:", re.M)
 # A cut-over series' mark on its manifest stanza (tools/promote --switch).
 CUTOVER_FIELD = "cutover"
 # site-build.yml's path filter, outside lectures/ and sites/, is these
@@ -249,10 +250,13 @@ def bib_entries(text: str):
     def flat(value):
         return " ".join(str(value).split())
 
+    def parts(person):  # each part apart: "Smith, Jr, " (a suffix) is not "Smith, Jr" (a first name)
+        return tuple(flat(" ".join(getattr(person, f"{p}_names"))) for p in ("first", "middle", "prelast", "last", "lineage"))
+
     return list(data.preamble_list), {
         key: (entry.type.lower(),
               {name.lower(): flat(value) for name, value in entry.fields.items()},
-              {role.lower(): [flat(person) for person in people] for role, people in entry.persons.items()})
+              {role.lower(): [parts(person) for person in people] for role, people in entry.persons.items()})
         for key, entry in data.entries.items()
     }
 
@@ -263,10 +267,10 @@ def bib_touched(base):
     every entry that ``crossref``s one of them; None when either cannot be
     read (or pybtex cannot be imported), or the preambles differ: every
     site, then."""
-    old_text, new_text = read(BIB, base), read(BIB, None)
-    if old_text is None or new_text is None:
-        return None
     try:
+        old_text, new_text = read(BIB, base), read(BIB, None)  # a file that is not UTF-8 raises here
+        if old_text is None or new_text is None:
+            return None
         old_pre, old = bib_entries(old_text)
         new_pre, new = bib_entries(new_text)
     except ImportError:
