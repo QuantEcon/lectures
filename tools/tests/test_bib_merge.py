@@ -431,20 +431,211 @@ def test_dropped_and_kept_while_a_pool_lecture_cites_it(fed, tmp_path):
     assert "[closure]" not in res.stdout
 
 
+# A change is taken only from a series whose recorded copy is the pool's
+# entry as the import last took it (the pool has not diverged from what that
+# series fed it); otherwise it is held, whatever happened on the nights
+# between. The first four are the routes by which a pull request's or a
+# ruling's entry was once overwritten.
+CORRECTED = entry("Smith2000", SMITH[:1] + [("title", "{A Title, Corrected}")] + SMITH[2:])
+HELD_STALE = "was not the pool's entry when the import last took it"
+
+
+def intro_adds_a_doi(repo):
+    repo.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+
+
+def assert_held_stale(repo, tmp_path, key="Smith2000"):
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 2, res.stdout
+    assert section(summary, "Held, for a maintainer") == [key]
+    assert HELD_STALE in summary
+    return summary
+
+
 def test_a_drop_does_not_settle_a_pull_requests_change(fed, tmp_path):
-    # A pull request changes Smith2000 and intermediate drops it; intro, which
-    # still holds it, corrects its copy a night later: held, not taken over
-    # the pull request's change. A drop is not agreement.
-    corrected = entry("Smith2000", SMITH[:1] + [("title", "{A Title, Corrected}")] + SMITH[2:])
-    set_pool_entry(fed, "Smith2000", corrected)
+    set_pool_entry(fed, "Smith2000", CORRECTED)
     fed.bib("intermediate", "")
+    res, _ = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    intro_adds_a_doi(fed)
+    assert_held_stale(fed, tmp_path)
+    assert "A Title, Corrected" in body(fed) and "10.1/abc" not in body(fed)
+
+
+def test_another_series_converging_does_not_settle_it(fed, tmp_path):
+    set_pool_entry(fed, "Smith2000", CORRECTED)
+    fed.bib("intermediate", CORRECTED)
     res, summary = night(fed, tmp_path)
     assert res.returncode == 0, res.stdout
-    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    assert section(summary, "Converged (recorded only)") == ["Smith2000"]
+    intro_adds_a_doi(fed)
+    assert_held_stale(fed, tmp_path)
+    assert "A Title, Corrected" in body(fed) and "10.1/abc" not in body(fed)
+
+
+def test_a_new_holder_equal_to_the_pull_requests_entry_does_not_settle_it(fed, tmp_path):
+    # Jones2001 is intro's alone; a pull request changes it, and intermediate
+    # starts holding a copy equal to the pull request's entry.
+    edited = entry("Jones2001", JONES + [("volume", "{3}")])
+    set_pool_entry(fed, "Jones2001", edited)
+    fed.bib("intermediate", entry("Smith2000", SMITH) + edited)
+    res, _ = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    fed.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES[:3] + [("year", "{2002}")]))
+    assert_held_stale(fed, tmp_path, "Jones2001")
+    assert "volume  = {3}" in body(fed) and "2002" not in body(fed)
+
+
+def test_a_removed_ruling_leaves_a_differing_copy_held(fed, tmp_path):
+    # The owner rules intro's copy in, and seals intermediate's different one.
+    tool = load_tool()
+    other = entry("Smith2000", SMITH[:3] + [("year", "{2001}")])
+    digest = lambda text: tool.digest(tool.parse_bib_text("t", text)["Smith2000"])  # noqa: E731
+    fed.bib("intermediate", other)
+    fed.bib_rulings(SERIES, {"Smith2000": {"because": "the owner's ruling (test)",
+                                           "seal": {"intro": digest(entry("Smith2000", SMITH)), "intermediate": digest(other)}}})
+    res, _ = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    # The ruling is removed: no entry changes.
+    fed.bib_rulings(SERIES, {})
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0 and "In all: nothing." in summary, res.stdout
+    # intermediate's copy was never the entry: its change is held.
+    fed.bib("intermediate", entry("Smith2000", SMITH[:3] + [("year", "{2001}"), ("volume", "{9}")]))
+    assert_held_stale(fed, tmp_path)
+    assert "year    = {2000}" in body(fed) and "volume" not in body(fed)
+    # intro's was the entry the ruling took: it may still correct it.
+    fed.bib("intermediate", other)
+    intro_adds_a_doi(fed)
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Updated") == ["Smith2000"] and "10.1/abc" in body(fed)
+
+
+def test_a_ruling_that_set_the_entry_leaves_every_copy_held_once_removed(fed, tmp_path):
+    # A ruling with `set` (or `drop`) made an entry no series' copy equals,
+    # with each copy sealed: the record the flip wrote for such a key.
+    tool = load_tool()
+    other = entry("Smith2000", SMITH[:3] + [("year", "{2001}")])
+    digest = lambda text: tool.digest(tool.parse_bib_text("t", text)["Smith2000"])  # noqa: E731
+    fed.bib_rulings(SERIES, {"Smith2000": {"because": "the owner's ruling (test)",
+                                           "seal": {"intro": digest(entry("Smith2000", SMITH)), "intermediate": digest(other)}}})
+    set_pool_entry(fed, "Smith2000", CORRECTED)
+    fed.bib("intermediate", other)
+    res, _ = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert record(fed)["keys"]["Smith2000"]["pool"] == digest(CORRECTED)
+    fed.bib_rulings(SERIES, {})
+    for series in SERIES:
+        if series == "intro":
+            intro_adds_a_doi(fed)
+        else:
+            fed.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES))
+            fed.bib("intermediate", entry("Smith2000", SMITH[:3] + [("year", "{2001}"), ("volume", "{9}")]))
+        assert_held_stale(fed, tmp_path)
+        assert "A Title, Corrected" in body(fed) and "10.1/abc" not in body(fed) and "volume" not in body(fed)
+
+
+def test_a_series_corrects_an_entry_twice_while_another_lags(fed, tmp_path):
+    # intro corrects Smith2000, then corrects it again; intermediate's copy
+    # never moves. Both corrections are taken: the pool is what intro fed it.
+    intro_adds_a_doi(fed)
+    res, _ = night(fed, tmp_path)
+    assert res.returncode == 0 and "10.1/abc" in body(fed), res.stdout
+    fed.bib("intro", entry("Smith2000", SMITH_DOI + [("volume", "{68}")]) + entry("Jones2001", JONES))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Updated") == ["Smith2000"] and "volume  = {68}" in body(fed)
+
+
+def test_two_series_disagreeing_on_different_nights_is_held(fed, tmp_path):
+    intro_adds_a_doi(fed)
+    res, _ = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    fed.bib("intermediate", entry("Smith2000", SMITH[:3] + [("year", "{1999}")]))
+    assert_held_stale(fed, tmp_path)
+    assert "10.1/abc" in body(fed) and "1999" not in body(fed)
+
+
+def test_a_series_that_took_up_a_pull_requests_entry_may_correct_it(fed, tmp_path):
+    # intermediate's copy comes to equal a pull request's entry: from then on
+    # its corrections are taken, as the entry is what it holds. intro, whose
+    # copy is still the old one, is held.
+    set_pool_entry(fed, "Smith2000", CORRECTED)
+    fed.bib("intermediate", CORRECTED)
+    res, _ = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    fed.bib("intermediate", entry("Smith2000", SMITH[:1] + [("title", "{A Title, Corrected}")] + SMITH[2:]
+                                  + [("doi", "{10.1/xyz}")]))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Updated") == ["Smith2000"] and "10.1/xyz" in body(fed)
+    intro_adds_a_doi(fed)
+    assert_held_stale(fed, tmp_path)
+
+
+def test_a_held_key_keeps_its_record(fed, tmp_path):
+    # Decision 7: neither the key's record nor the series' file digest moves
+    # while a key is held, so the cutover check refuses the series.
+    set_pool_entry(fed, "Smith2000", CORRECTED)
+    before = record(fed)
+    intro_adds_a_doi(fed)
+    for _ in range(2):
+        res, _ = night(fed, tmp_path)
+        assert res.returncode == 2, res.stdout
+        assert record(fed)["keys"]["Smith2000"] == before["keys"]["Smith2000"]
+        assert record(fed)["files"]["intro"] == before["files"]["intro"]
+    assert fed.bib_merge("--cutover-check", "intro").returncode == 1
+
+
+def test_a_key_the_tidy_holds_keeps_its_record(fed, tmp_path):
+    # Jones2001 twice in the pool, differently (two pull requests merged):
+    # the tidy holds it, and intro's change to its copy is not recorded.
+    fed.pool("_static/quant-econ.bib").write_text(
+        pool_text(fed) + "\n" + entry("Jones2001", JONES + [("volume", "{3}")]), encoding="utf-8")
+    before = record(fed)
+    fed.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES + [("number", "{2}")]))
     res, summary = night(fed, tmp_path)
     assert res.returncode == 2, res.stdout
-    assert section(summary, "Held, for a maintainer") == ["Smith2000"]
-    assert "A Title, Corrected" in body(fed) and "10.1/abc" not in body(fed)
+    assert section(summary, "Held, for a maintainer") == ["Jones2001"]
+    assert record(fed)["keys"]["Jones2001"] == before["keys"]["Jones2001"]
+    assert record(fed)["files"]["intro"] == before["files"]["intro"]
+
+
+def test_a_copy_that_breaks_the_house_style_is_held_not_added(fed, tmp_path):
+    # intro adds an @article with no journal: taking it would fail the
+    # refresh pull request's own check.
+    bad = entry("Bad2001", [("author", "{X, Y}"), ("title", "{T}"), ("year", "{2001}")])
+    fed.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES) + bad)
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2, res.stdout
+    assert section(summary, "Held, for a maintainer") == ["Bad2001"]
+    assert "intro's copy cannot be taken: it breaks the house style (@article needs `journal` (rule 2))" in summary
+    assert "Bad2001" not in body(fed) and "[style]" not in res.stdout
+
+
+@pytest.mark.parametrize("ledger", ["- a\n- b\n", "keys: [1]\n", "files: {intro: zz}\n", "{{{"])
+def test_a_malformed_record_stops_the_run(fed, ledger):
+    (fed.root / "sync" / "bib-ledger.yml").write_text(ledger, encoding="utf-8")
+    for args in ([], ["--write"], ["--cutover-check", "intro"]):
+        res = fed.bib_merge(*args)
+        assert res.returncode == 2, (args, res.stdout)
+        assert "sync/bib-ledger.yml" in res.stderr and "internal error" not in res.stderr
+
+
+def test_the_summary_lists_at_most_fifty_converged_or_unfed(make_repo, tmp_path):
+    many = "".join(entry(f"Key{i:03d}", SMITH) for i in range(120))
+    repo = repo_with(make_repo, many, "")
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 0 and len(section(summary, "Added")) == 120, res.stdout
+    repo.bib("intermediate", many)
+    res, summary = night(repo, tmp_path)
+    assert "In all: 120 converged." in summary
+    assert len(section(summary, "Converged (recorded only)")) == 50 and "and 70 more" in summary
+    repo.bib_rulings(["intermediate"])
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert len(section(summary, "No longer fed")) == 50 and "and 70 more" in summary
 
 
 def test_dropped_and_kept_when_the_pool_changed_it(fed, tmp_path):

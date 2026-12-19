@@ -86,6 +86,7 @@ class ScratchRepo:
             (root / "mirror" / key / "lectures").mkdir(parents=True)
         self.write_manifest(consumers)
         self.write_state({key: fake_sha(key) for key in self.order})
+        self.bib_rulings([])  # as in the repository: the switch's R5 reads it
 
     # -- inputs ------------------------------------------------------------ #
     def write_manifest(self, consumers=(), marks=None, history=True):

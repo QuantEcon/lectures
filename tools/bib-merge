@@ -56,15 +56,20 @@ For each key whose copies in the live series are not the ones recorded:
   ``sync/bib.yml``'s order, is added provisionally and the key is HELD;
 * **updated**: a series corrected its copy of a key the pool has not
   changed since the import took it, and the owner has not ruled on: the
-  pool takes the correction, which the refresh pull request shows. Two
+  pool takes the correction, which the refresh pull request shows. It is
+  taken only from a series whose recorded copy is the pool's entry as
+  recorded: the pool has not diverged from what that series fed it. Two
   series changing one key differently the same night: HELD;
 * **converged**: a copy that now equals the pool's entry is recorded, and
-  nothing else changes;
+  nothing else changes; from then on that series may correct the entry;
 * **held**: the pool changed the entry (or deleted it, or added it by hand)
-  and a series changed its copy to something else; a ruled key moved to a
-  copy its seal does not record; a series that starts holding a key with a
-  copy that differs from the pool's entry; a new key equal to a pool key but
-  for case. A held key is never applied or dropped: its entry and its
+  and a series changed its copy to something else; a series changed a copy
+  that was not the pool's entry as recorded (a pull request, a ruling or
+  another series had changed the entry, on whatever night); a ruled key
+  moved to a copy its seal does not record; a series that starts holding a
+  key with a copy that differs from the pool's entry; a copy that would
+  break the house style, or that could not be written as it reads; a new
+  key equal to a pool key but for case. A held key is never applied or dropped: its entry and its
   record stay as they are, and the run is red until a maintainer settles it
   (a ruling that seals the copy, or a pull request that makes the pool's
   entry equal to it);
@@ -76,8 +81,10 @@ A ruling (``sync/bib.yml``) is ``because`` (why, with its source) and
 ``seal`` (each series' copy, by digest, when the owner ruled). It settles a
 key: the pool's entry is the ruled one, and a copy the seal records (or one
 equal to the pool's entry) is taken account of with no change. A seal may
-name a series that has cut over. ``--propose`` prints a stub for each held
-key, sealed against the current copies.
+name a series that has cut over. Removing a ruling changes no entry: a
+series whose copy was not the ruled entry is HELD when it changes it.
+``--propose`` prints a stub for each held key, sealed against the current
+copies.
 
 The nightly tidy
 ----------------
@@ -114,7 +121,10 @@ that breaks the house style's substance, and a file it cannot read.
 R5) asks before a source series cuts over: it refuses a series with a held
 key, and one whose file in ``mirror/`` (the pin being frozen) is not the one
 the record was written from (a change the import has not taken, or whose
-refresh pull request has not merged).
+refresh pull request has not merged). It also refuses a series
+``sync/bib.yml`` does not list whose mirror holds a bibliography (the
+nightly notes one as ``[info:series-unlisted]``); any other unlisted series
+passes.
 
 Usage
 -----
@@ -509,6 +519,18 @@ def manifest_marked():
     return {k for k, v in load_manifest().items() if isinstance(v, dict) and CUTOVER_FIELD in v}
 
 
+def unlisted_with_a_file(series):
+    """Series of sync/manifest.yml not in ``series``, not marked cut over and
+    not consumers, whose mirror holds a bibliography: it would feed nothing
+    the import reads."""
+    skip = set(series) | manifest_marked() | manifest_consumers()
+    return [s for s in manifest_series() if s not in skip and series_bib(s).is_file()]
+
+
+UNLISTED = ("its mirror holds {path}, and sync/bib.yml's `series` does not list it: add it to `series`, so that the "
+            "import takes its entries")
+
+
 def load_rulings(text=None):
     """(series list, {key: ruling}) from sync/bib.yml (or ``text``), validated:
     each ruling is ``because`` and ``seal`` alone, and a seal names series of
@@ -586,6 +608,8 @@ def load_record(text=None):
         data = yaml.safe_load(text) or {}
     except yaml.YAMLError as exc:
         raise ConfigError(f"sync/bib-ledger.yml cannot be read: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError("sync/bib-ledger.yml: its top level must be a mapping of `files` and `keys`")
     files, keys = data.get("files") or {}, data.get("keys") or {}
     hex16 = re.compile(r"[0-9a-f]{16}")
     if not isinstance(files, dict) or not all(isinstance(v, str) and hex16.fullmatch(v) for v in files.values()):
@@ -1006,6 +1030,20 @@ class Nightly:
                     involved |= set(held_copies)
                     continue
                 target = values[0] if values else pool_now
+                # A change is a correction to take only from a series whose
+                # recorded copy is the pool's entry as the import last took
+                # it: the pool has not diverged from what that series fed it.
+                # A copy a pull request, a ruling or another series had moved
+                # the entry away from is held, whatever happened in between.
+                if target != pool_now and not any(before[s] == pool_rec for s in updated):
+                    which = list(updated)
+                    copies = f"{which[0]}'s copy was" if len(which) == 1 else f"the copies of {shown(which)} were"
+                    self.hold(key, f"{shown(which)} changed it, and {copies} not the pool's entry when the import "
+                                   "last took it (a pull request, a ruling or another series had changed the entry): "
+                                   "make the pool's entry equal to the copy, or seal the copy in sync/bib.yml")
+                    keep_record()
+                    involved |= set(held_copies)
+                    continue
                 odd = [s for s, d in added.items() if d not in (pool_now, target)]
                 if odd:
                     self.hold(key, f"{shown(odd)} starts holding it with a copy that differs from the pool's entry: "
@@ -1043,10 +1081,7 @@ class Nightly:
                     continue
                 for s in incoming:
                     self.event("converged", key, f"{s}'s copy now equals the pool's entry")
-                # The import takes account of the pull request's change only
-                # once every copy equals it: while one differs (a drop is not
-                # agreement), a later change to that copy is held.
-                take(pool_now if all(now[s] == pool_now for s in self.fed if s in now) else pool_rec)
+                take(pool_now)
             if dropped and not now:
                 self.record["keys"].pop(key, None)
                 reasons = []
@@ -1079,6 +1114,10 @@ class Nightly:
         problem = entry_problem(key, entry)
         if problem:
             return problem
+        errors, _ = entry_style(key, entry)
+        if errors:
+            lacks = "; ".join(e.removeprefix(f"{key}: ") for e in errors)
+            return f"it breaks the house style ({lacks}): correct it upstream, or add the entry by pull request"
         source = (self.sources.get(series) or {}).get(key)
         return equivalence_problem(key, _pybtex_view(source), entry) if source is not None else None
 
@@ -1135,6 +1174,13 @@ def nightly(series, rulings, cited=None):
     return run
 
 
+# The kinds a night can bring by the hundred (a series cut over is a
+# whole file unfed): the refresh pull request's body lists the first
+# SUMMARY_CAP of each, under GitHub's 65,536 characters. The others, what
+# a maintainer reads before merging, are listed in full.
+SUMMARY_CAPPED, SUMMARY_CAP = ("converged", "unfed"), 50
+
+
 def summary(run, closure, style_errors) -> str:
     """The markdown the refresh pull request lists."""
     titles = {
@@ -1148,8 +1194,13 @@ def summary(run, closure, style_errors) -> str:
     lines.append(f"In all: {counts or 'nothing'}.")
     for kind in KINDS:
         if run.events[kind]:
+            listed = run.events[kind]
+            if kind in SUMMARY_CAPPED:
+                listed = listed[:SUMMARY_CAP]
             lines += ["", f"**{titles[kind]}**", ""]
-            lines += [f"- `{key}`: {detail}" for key, detail in run.events[kind]]
+            lines += [f"- `{key}`: {detail}" for key, detail in listed]
+            if len(listed) < len(run.events[kind]):
+                lines += ["", f"and {len(run.events[kind]) - len(listed)} more (`tools/bib-merge` lists them all)."]
     failures = closure + [f"[style] {e}" for e in style_errors]
     if failures:
         lines += ["", "**Not settled**", ""] + [f"- {f}" for f in failures]
@@ -1232,6 +1283,9 @@ def run_nightly(args):
         print(f"[info:{kind}] {message}", file=log)
     for w in run.warnings:
         print(f"[info:pybtex] {w}", file=log)
+    for s in unlisted_with_a_file(series):
+        print(f"[info:series-unlisted] {s}: {UNLISTED.format(path=series_bib(s).relative_to(ROOT))} (its cutover "
+              "check refuses it until then)", file=log)
     if wrote:
         print(f"wrote {' and '.join(wrote)}", file=log)
     elif changes and not args.write:
@@ -1436,8 +1490,14 @@ def run_cutover_check(series_key):
     1: it may not, and why; 2: the check could not run."""
     try:
         series, rulings = load_rulings()
+        if series_key in unlisted_with_a_file(series):
+            print(f"bib-merge --cutover-check {series_key}: the series may not cut over yet:")
+            print(f"  - {UNLISTED.format(path=series_bib(series_key).relative_to(ROOT))}, and cut over once its refresh "
+                  "pull request has merged")
+            return 1
         if series_key not in series:
-            print(f"bib-merge --cutover-check {series_key}: it feeds no bibliography (sync/bib.yml's `series`)")
+            print(f"bib-merge --cutover-check {series_key}: it feeds no bibliography (sync/bib.yml's `series`, and no "
+                  "file in its mirror)")
             return 0
         fed = fed_series(series)
         if series_key not in fed:
