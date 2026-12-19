@@ -16,19 +16,19 @@ name: drift-check
 # demand, and on pull requests that touch the pool, the ledger or the tools
 # (report only — no issues, no refresh PR).
 #
-# The merged bibliography rides the same path. tools/bib-merge regenerates
-# lectures/_static/quant-econ.bib in memory and compares it with the committed
-# file: one that is behind the series' bibliographies is refreshed into the
-# same pull request (written after promote, so its citation check sees the
-# refreshed pool). A key it refuses (a conflict without a ruling in
-# sync/bib.yml, or a ruling a copy has reopened) keeps its committed entry and
-# is listed in that pull request. Anything bib-merge fails on (a refused key,
-# a failed check, a hand edit, a ruling not regenerated) turns the separate
+# The bibliography rides the same path (QuantEcon/project-monorepo#163). The
+# pool's lectures/_static/quant-econ.bib is edited by pull request, and
+# tools/bib-merge imports the entries of the series not yet cut over, key by
+# key, and tidies the file. The check job reports what tonight's import and
+# tidy would do; the refresh job does them (after promote, so a key a
+# refreshed lecture no longer cites can go), writes the file and the import's
+# record, sync/bib-ledger.yml, into the same pull request, and lists what was
+# added, updated, removed, collapsed, tidied and held. A held key (a clash for
+# a maintainer: a pull request and a series changed one entry, a ruled key
+# moved to a copy its seal does not record, two series disagreeing) is never
+# applied or dropped. A held key or a failed check turns the separate
 # `bibliography` job RED, never the check job, so it cannot hold back the
-# refresh of the pool lectures. One case is not a failure of the nightly
-# check: a key cited only by pool lectures whose canonical copies dropped the
-# citation upstream, which the refresh job's promote removes; the write after
-# it checks every citation again, and fails there if that lecture was refused.
+# refresh of the pool lectures; on a pull request it only reports.
 #
 # The refresh lands as a pull request rather than a push to main so a human
 # sees the ledger diff: a refresh can change which entries are `interim`.
@@ -180,46 +180,41 @@ jobs:
             assets-report.json
           if-no-files-found: ignore
 
-      - name: Check the merged bibliography
+      - name: Check the bibliography
         id: bib
-        # Runs whatever the drift-check found, so both reports are in the log.
-        # Its outcome travels as outputs: bib_refresh starts the refresh job,
-        # bib_failed turns the `bibliography` job red. It fails this job only
-        # when bib-merge reported nothing at all (it could not start).
+        # Runs whatever the drift-check found, so both reports are in the log:
+        # what tonight's import and tidy would do, each key on a line. Its
+        # outcome travels as outputs: bib_refresh starts the refresh job,
+        # bib_failed turns the `bibliography` job red (not on a pull request,
+        # which only reports). It fails this job only when bib-merge reported
+        # nothing at all (it could not start). A key a pool lecture still
+        # cites is kept when a series drops it, so this check, before the
+        # refresh, never fails on a citation the refresh will remove.
         if: success() || failure()
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set +e
-          # After a sync, or on a manual run of the default branch, the
-          # refresh job follows this one on the same commit and writes the
-          # file again, so a citation that refresh removes is not a failure
-          # here (--refresh-follows). A pull request has no refresh job, nor
-          # has a manual run of another branch: there every unresolved
-          # citation fails.
-          follows=
-          if [ "$GITHUB_EVENT_NAME" = "workflow_run" ] || { [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ]; }; then
-            follows=--refresh-follows
-          fi
-          uv run --script tools/bib-merge --reconstruct $follows
+          uv run --script tools/bib-merge --reconstruct
           rc=$?
           set -e
-          echo "bib-merge exit status: $rc (0 clean, 1 behind the series' files, 2 refused, failed or an error)"
+          echo "bib-merge exit status: $rc (0 clean, 1 the import or the tidy would change the file or the record, 2 a held key, a failed check or an error)"
           if ! grep -q '^bib_state=' "$GITHUB_OUTPUT"; then
             echo "::error::tools/bib-merge exited $rc without reporting a state: it did not start."
             exit 1
           fi
 
   bibliography:
-    # Red while the merged bibliography is not settled, in its own job so that
-    # it never skips the refresh job (whose pull request lists a refused key).
+    # Red while the bibliography is not settled, in its own job so that it
+    # never skips the refresh job (whose pull request lists a held key). A
+    # pull request's run only reports: its own check is pool-check.yml's.
     needs: check
-    if: always() && needs.check.outputs.bib_failed == 'true'
+    if: always() && github.event_name != 'pull_request' && needs.check.outputs.bib_failed == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Keep the run red while the merged bibliography is not settled
+      - name: Keep the run red while the bibliography is not settled
+        env:
+          BIB_STATE: ${{ needs.check.outputs.bib_state }}
         run: |
-          echo "::error::tools/bib-merge found a refused key, a failed check, a hand edit or a ruling that was not regenerated (state: ${{ needs.check.outputs.bib_state }}). The check job's bibliography step gives each line; tools/bib-merge --propose prints a sealed stub for a refused key."
+          echo "::error::tools/bib-merge found a held key or a failed check (state: $BIB_STATE). The check job's bibliography step gives each line; tools/bib-merge --propose prints a sealed stub for a held key, and --report shows it side by side."
           exit 1
 
   refresh:
@@ -273,14 +268,16 @@ jobs:
             echo "promote --refresh exit status: $rc (it stopped before its summary -- see the next step)"
           fi
 
-      - name: Regenerate the merged bibliography
+      - name: Import into the bibliography and tidy it
         id: bib
-        # After promote, so the citation check sees the refreshed pool. A
-        # refused key keeps its committed entry; the exit status is kept, not
-        # acted on here, and the last step turns the run red.
+        # After promote, so a key a refreshed lecture no longer cites can go.
+        # A held key keeps its entry and its record; the exit status is kept,
+        # not acted on here, and the last step turns the run red. The summary
+        # (what was added, updated, removed, collapsed, tidied and held) goes
+        # into the pull request's body.
         run: |
           set +e
-          uv run --script tools/bib-merge --write 2>&1 | tee bib.log
+          uv run --script tools/bib-merge --write --summary bib-summary.md 2>&1 | tee bib.log
           rc=${PIPESTATUS[0]}
           set -e
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
@@ -339,15 +336,15 @@ jobs:
             exit 1
           fi
           failed=$(grep -E '^\[[^]]+\] FAILED: ' promote.log || true)
-          bibfail=$(grep -E '^(\[(refused|style|closure|equivalence|violation|write-refused)\]|bib-merge: )' bib.log || true)
-          git add lectures sync/ledger.yml CODEOWNERS
+          bibfail=$(grep -E '^(\[(held|style|closure)\]|bib-merge: )' bib.log || true)
+          git add lectures sync/ledger.yml sync/bib-ledger.yml CODEOWNERS
           if git diff --cached --quiet; then
             if [ -n "$failed" ]; then
               echo 'promote --refresh refreshed nothing; every entry it tried failed:'
               echo "$failed"
             fi
             if [ -n "$bibfail" ]; then
-              echo 'bib-merge --write changed nothing it could write; it found:'
+              echo 'bib-merge --write changed nothing; it found:'
               echo "$bibfail"
             fi
             [ -n "$failed$bibfail" ] || echo 'promote --refresh and bib-merge --write changed nothing -- no pull request.'
@@ -356,17 +353,18 @@ jobs:
           before=$(git show HEAD:sync/ledger.yml | grep -c 'interim: true' || true)
           after=$(grep -c 'interim: true' sync/ledger.yml || true)
           n=$(git diff --cached --name-only -- lectures | grep -c '\.md$' || true)
-          bib=$(git diff --cached --name-only -- lectures/_static/quant-econ.bib | grep -c . || true)
+          # The bibliography: the file, or the import's record alone.
+          bib=$(git diff --cached --name-only -- lectures/_static/quant-econ.bib sync/bib-ledger.yml | grep -c . || true)
           owners=$(git diff --cached --name-only -- CODEOWNERS | grep -c . || true)
           # Every staged pool change other than the bibliography: lectures,
           # assets, the ledger.
           pool=$(git diff --cached --name-only -- lectures sync/ledger.yml | grep -vxc 'lectures/_static/quant-econ.bib' || true)
           if [ "$pool" -gt 0 ] && [ "$bib" -gt 0 ]; then
-            title="promote: refresh $n pool lectures and the merged bibliography"
+            title="promote: refresh $n pool lectures and the bibliography"
           elif [ "$pool" -gt 0 ]; then
             title="promote: refresh $n pool lectures whose canonical source moved"
           elif [ "$bib" -gt 0 ]; then
-            title="bib-merge: refresh the merged bibliography from the series' files"
+            title="bib-merge: import into the bibliography from the series' files, and tidy it"
           else
             # Only CODEOWNERS: main's copy was stale.
             title="codeowners: regenerate CODEOWNERS from the ledger"
@@ -385,14 +383,14 @@ jobs:
             fi
             if [ "$bib" -gt 0 ] || [ -n "$bibfail" ]; then
               echo
-              if [ "$bib" -gt 0 ]; then
-                echo "**The merged bibliography.** \`tools/bib-merge --write\` regenerated \`lectures/_static/quant-econ.bib\` from the series' own files and the rulings in \`sync/bib.yml\` ($(grep -m1 '^keys ' bib.log || true)). Review the entries it changed: each comes from a series' file, normalised to the house style, or from a ruling."
+              if [ -f bib-summary.md ]; then
+                cat bib-summary.md
               else
-                echo "**The merged bibliography was not refreshed.** \`lectures/_static/quant-econ.bib\` is unchanged in this pull request."
+                echo "**The bibliography was not imported.** \`tools/bib-merge --write\` stopped before it wrote anything: see its step."
               fi
               if [ -n "$bibfail" ]; then
                 echo
-                echo "**Not settled.** \`tools/bib-merge\` found the problems below, so the run that opened this PR is red. A refused key keeps the entry the committed file already had. A conflict without a ruling, or a ruling a copy has reopened, is settled by a ruling in \`sync/bib.yml\`: \`tools/bib-merge --propose\` prints a stub, sealed against the current copies. A citation that does not resolve, or an entry that breaks the house style, is settled upstream or by a ruling that fixes the entry."
+                echo "**Not settled.** \`tools/bib-merge\` found the problems below, so the run that opened this PR is red. A held key keeps its entry and its record: settle it by a pull request that makes the pool's entry equal to the series' copy, or by a ruling in \`sync/bib.yml\` that seals the copy (\`tools/bib-merge --propose\` prints a stub, sealed against the current copies; \`--report\` shows the key side by side). A citation that does not resolve, or an entry that breaks the house style, is settled by a pull request to the file, or upstream."
                 echo
                 echo '```'
                 echo "$bibfail"
@@ -432,8 +430,10 @@ jobs:
           echo "::error::tools/promote --refresh could not refresh every entry (exit ${{ steps.refresh.outputs.rc }}). The FAILED lines in the refresh step give each entry and promote's reason; any entries it did refresh are in the drift/refresh pull request."
           exit 1
 
-      - name: Keep the run red while the merged bibliography is not settled
+      - name: Keep the run red while the bibliography is not settled
         if: always() && steps.bib.outcome == 'success' && steps.bib.outputs.rc != '0'
+        env:
+          BIB_RC: ${{ steps.bib.outputs.rc }}
         run: |
-          echo "::error::tools/bib-merge --write exited ${{ steps.bib.outputs.rc }}. The [refused], [style], [closure] and [equivalence] lines in the bibliography step give each key and the reason; every key it could merge is in the drift/refresh pull request."
+          echo "::error::tools/bib-merge --write exited $BIB_RC. The [held], [style] and [closure] lines in the bibliography step give each key and the reason; everything it could import is in the drift/refresh pull request."
           exit 1

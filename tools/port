@@ -41,7 +41,7 @@ right):
 * anything else is not ported, and the report says why: the series'
   workflows and other files outside ``lectures/`` (``environment.yml``: the
   pool's is ``_base/update/environment.yml``, every site's), the
-  bibliography (the pool's is ``tools/bib-merge``'s output), and a file no
+  bibliography (the pool's is its own file, edited by pull request), and a file no
   pool lecture uses and no lecture in the pull request names.
 
 Some changes are never applied, but rewritten for the operator and reported
@@ -180,8 +180,8 @@ ENVIRONMENT_NOTE = (
 GITHUB_NOTE = "the series' own GitHub configuration: the pool has none for a series"
 OUTSIDE_NOTE = "outside lectures/: the pool takes only a series' lectures/ folder"
 BIB_NOTE = (
-    "the bibliography: the pool's is tools/bib-merge's output from sync/bib.yml's series, never edited by "
-    "hand, so an entry is added there by hand"
+    "the bibliography: the pool's lectures/_static/quant-econ.bib is its own file, edited by pull request, so "
+    "an entry the pull request adds is added there by hand"
 )
 MYST_NOTE = (
     "Jupyter Book 2's configuration: the pool builds on Jupyter Book 1 from sites/<key>/_config.yml and "

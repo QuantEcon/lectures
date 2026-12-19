@@ -1,15 +1,32 @@
-"""tools/bib-merge: one pool bibliography from the series' own files."""
+"""tools/bib-merge: the pool's one bibliography, edited by pull request, fed
+each night by the series that have not cut over (QuantEcon/project-monorepo#163)."""
 
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
 import re
+import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
 
 SERIES = ["intro", "intermediate"]
+TOOLS = Path(__file__).resolve().parent.parent
+BIB = "lectures/_static/quant-econ.bib"
+GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false"]
+
+
+def load_tool(path=TOOLS / "bib-merge"):
+    loader = importlib.machinery.SourceFileLoader("bib_merge_under_test", str(path))
+    spec = importlib.util.spec_from_loader("bib_merge_under_test", loader)
+    tool = importlib.util.module_from_spec(spec)
+    loader.exec_module(tool)
+    return tool
+
+
+HEADER = load_tool().HEADER
 
 
 def entry(key, fields, etype="article"):
@@ -19,34 +36,63 @@ def entry(key, fields, etype="article"):
 
 SMITH = [("author", "{Smith, Jane}"), ("title", "{A Title}"), ("journal", "{Econometrica}"), ("year", "{2000}")]
 SMITH_DOI = SMITH + [("doi", "{10.1/abc}")]
+JONES = [("author", "{Jones, Al}"), ("title", "{Another}"), ("journal", "{JPE}"), ("year", "{2001}")]
 
 
-def repo_with(make_repo, intro, intermediate, rulings=None):
-    repo = make_repo(SERIES)
+def repo_with(make_repo, intro, intermediate, rulings=None, series=SERIES):
+    """Two series feeding an empty pool file (its header alone)."""
+    repo = make_repo(list(series))
     repo.bib("intro", intro)
     repo.bib("intermediate", intermediate)
     repo.bib_rulings(SERIES, rulings)
+    repo.pool("_static").mkdir(parents=True, exist_ok=True)
+    repo.pool("_static/quant-econ.bib").write_text(HEADER, encoding="utf-8")
+    (repo.root / ".gitignore").write_text("/mirror/\n", encoding="utf-8")
     return repo
 
 
-def merged(repo):
+def pool_text(repo):
     return repo.pool("_static/quant-econ.bib").read_text(encoding="utf-8")
 
 
 def body(repo):
-    """The merged file without its header, which records the input digests."""
-    return "".join(line for line in merged(repo).splitlines(keepends=True) if not line.startswith("%"))
+    """The pool's file without its header."""
+    text = pool_text(repo)
+    assert text.startswith(HEADER)
+    return text[len(HEADER):]
+
+
+def record(repo):
+    return yaml.safe_load((repo.root / "sync" / "bib-ledger.yml").read_text(encoding="utf-8"))
+
+
+def night(repo, tmp_path, *args):
+    """The refresh job's run: ``--write --summary``; (result, summary)."""
+    path = tmp_path / "summary.md"
+    path.unlink(missing_ok=True)
+    res = repo.bib_merge("--write", "--summary", str(path), *args)
+    return res, path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def section(summary, title):
+    """The keys a summary lists under ``title``."""
+    m = re.search(rf"\*\*{re.escape(title)}[^*]*\*\*\n\n((?:- .*\n)+)", summary)
+    return [re.match(r"- `([^`]+)`", line).group(1) for line in m.group(1).splitlines()] if m else []
+
+
+def set_pool_entry(repo, key, text):
+    """A merged pull request that replaces ``key``'s entry with ``text`` (None deletes it)."""
+    path = repo.pool("_static/quant-econ.bib")
+    current = path.read_text(encoding="utf-8")
+    new, n = re.subn(rf"\n@\w+\{{{re.escape(key)},\n(?:.*\n)*?\}}\n", "\n" + (text or ""), current)
+    assert n == 1, key
+    path.write_text(new, encoding="utf-8")
 
 
 def stubs(repo):
     """{key: stub} from --propose, read as the YAML it is."""
     out = repo.bib_merge("--propose").stdout
     return yaml.safe_load("rulings:\n" + out)["rulings"] or {}
-
-
-def rule(repo, key, **fields):
-    """A ruling for ``key``, sealed against the current copies."""
-    return {**fields, "because": fields.get("because", "test"), "seal": stubs(repo)[key]["seal"]}
 
 
 def outputs(tmp_path, repo, *args):
@@ -58,18 +104,39 @@ def outputs(tmp_path, repo, *args):
     return res, values
 
 
+def git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo.root), *args], capture_output=True, text=True, check=True).stdout
+
+
+def commit(repo, message="a commit"):
+    if not (repo.root / ".git").exists():
+        git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, *GIT_ID, "commit", "-q", "--allow-empty", "-m", message)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
 # --------------------------------------------------------------------------- #
-# Merging and normalising                                                      #
+# The import: normalising what it takes                                        #
 # --------------------------------------------------------------------------- #
-def test_identical_copies_merge_once_and_the_check_is_clean(make_repo):
+def test_identical_copies_are_added_once_and_the_next_night_is_quiet(make_repo, tmp_path):
     repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH))
-    res = repo.bib_merge("--write")
+    res, summary = night(repo, tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
     assert body(repo).count("@article{Smith2000,") == 1
-    assert repo.bib_merge().returncode == 0
+    assert section(summary, "Added") == ["Smith2000"]
+    assert record(repo)["keys"]["Smith2000"].keys() == {"pool", "intro", "intermediate"}
+    # The next night: nothing to do, nothing to write.
+    before = pool_text(repo), (repo.root / "sync/bib-ledger.yml").read_text(encoding="utf-8")
+    res = repo.bib_merge()
+    assert res.returncode == 0, res.stdout
+    assert "[refresh]" not in res.stdout
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 0 and "In all: nothing." in summary
+    assert (pool_text(repo), (repo.root / "sync/bib-ledger.yml").read_text(encoding="utf-8")) == before
 
 
-def test_normalising_applies_the_mechanical_rules_and_nothing_else(make_repo):
+def test_normalising_applies_the_mechanical_rules_and_nothing_else(make_repo, tmp_path):
     raw = (
         "@Article{Lee1999,\n"
         "  Author = {Lee, Kim and {{World Bank}}},\n"
@@ -86,7 +153,7 @@ def test_normalising_applies_the_mechanical_rules_and_nothing_else(make_repo):
         "@book{Ray2001,\n  author = {Ray, Al},\n  title = {T},\n  publisher = {P},\n  pages = {225\u2013287},\n  year = {2001}\n}\n"
     )
     repo = repo_with(make_repo, raw, "")
-    assert repo.bib_merge("--write").returncode == 0
+    assert night(repo, tmp_path)[0].returncode == 0
     assert body(repo) == (
         "\n@article{Lee1999,\n"
         "  author  = {Lee, Kim and {{World Bank}}},\n"
@@ -118,17 +185,17 @@ def test_normalising_applies_the_mechanical_rules_and_nothing_else(make_repo):
         ("123", "123"),
     ],
 )
-def test_a_page_range_is_rewritten_only_when_it_is_plainly_one(make_repo, pages, expected):
+def test_a_page_range_is_rewritten_only_when_it_is_plainly_one(make_repo, tmp_path, pages, expected):
     repo = repo_with(make_repo, entry("P2000", SMITH + [("pages", f"{{{pages}}}")]), "")
-    assert repo.bib_merge("--write").returncode == 0
-    assert f"pages   = {{{expected}}}" in merged(repo)
+    assert night(repo, tmp_path)[0].returncode == 0
+    assert f"pages   = {{{expected}}}" in body(repo)
 
 
 @pytest.mark.parametrize("doi", ["doi:10.1/x", "https://www.doi.org/10.1/x", "dx.doi.org/10.1/x", "http://dx.doi.org/10.1/x"])
-def test_a_doi_is_reduced_to_the_bare_doi(make_repo, doi):
+def test_a_doi_is_reduced_to_the_bare_doi(make_repo, tmp_path, doi):
     repo = repo_with(make_repo, entry("D2000", SMITH + [("doi", f"{{{doi}}}")]), "")
-    assert repo.bib_merge("--write").returncode == 0
-    assert "doi     = {10.1/x}" in merged(repo)
+    assert night(repo, tmp_path)[0].returncode == 0
+    assert "doi     = {10.1/x}" in body(repo)
 
 
 def test_the_output_does_not_depend_on_locale_or_hash_seed(make_repo):
@@ -136,128 +203,15 @@ def test_the_output_does_not_depend_on_locale_or_hash_seed(make_repo):
     text = "".join(entry(k, SMITH[:1] + [("title", "{Szőke and Borovička}")] + SMITH[2:]) for k in keys)
     repo = repo_with(make_repo, text, "")
     assert repo.bib_merge("--write", env={"LC_ALL": "C", "PYTHONHASHSEED": "1"}).returncode == 0
-    first = merged(repo)
+    first = pool_text(repo), (repo.root / "sync/bib-ledger.yml").read_text(encoding="utf-8")
+    repo.pool("_static/quant-econ.bib").write_text(HEADER, encoding="utf-8")
+    (repo.root / "sync/bib-ledger.yml").unlink()
     assert repo.bib_merge("--write", env={"LC_ALL": "en_US.UTF-8", "PYTHONHASHSEED": "987"}).returncode == 0
-    assert merged(repo) == first
-    order = re.findall(r"^@article\{([^,]+),", first, flags=re.M)
+    assert (pool_text(repo), (repo.root / "sync/bib-ledger.yml").read_text(encoding="utf-8")) == first
+    order = re.findall(r"^@article\{([^,]+),", first[0], flags=re.M)
     assert order == ["Alpha", "beta", "delta:2020/x+y", "Gamma1", "gamma2"]
 
 
-# --------------------------------------------------------------------------- #
-# Conflicts and rulings                                                        #
-# --------------------------------------------------------------------------- #
-def test_a_conflict_without_a_ruling_is_refused_and_keeps_the_committed_entry(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH))
-    assert repo.bib_merge("--write").returncode == 0
-    before = body(repo)
-    repo.bib("intermediate", entry("Smith2000", SMITH[:1] + [("title", "{Another Title}")] + SMITH[2:]))
-    res = repo.bib_merge("--write")
-    assert res.returncode == 2
-    assert "[refused] Smith2000: held by intro, intermediate with differing copies" in res.stdout
-    assert "(the committed entry is kept)" in res.stdout
-    assert body(repo) == before
-
-
-def test_a_ruling_takes_a_copy_and_sets_drops_and_retypes(make_repo):
-    intro = entry("Smith2000", SMITH + [("volume", "{3}")])
-    intermediate = entry("Smith2000", SMITH[:1] + [("title", "{A Better Title}")] + SMITH[2:] + [("number", "{2}")])
-    repo = repo_with(make_repo, intro, intermediate)
-    ruling = rule(repo, "Smith2000", take="intermediate", set={"publisher": "Elsevier"}, drop=["number"], type="book")
-    repo.bib_rulings(SERIES, {"Smith2000": ruling})
-    res = repo.bib_merge("--write")
-    assert res.returncode == 0, res.stdout
-    assert body(repo) == (
-        "\n@book{Smith2000,\n"
-        "  author    = {Smith, Jane},\n"
-        "  title     = {A Better Title},\n"
-        "  journal   = {Econometrica},\n"
-        "  publisher = {Elsevier},\n"
-        "  year      = {2000}\n"
-        "}\n"
-    )
-
-
-def test_a_seal_holds_through_cosmetic_edits_and_reopens_on_a_real_one(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH_DOI))
-    repo.bib_rulings(SERIES, {"Smith2000": rule(repo, "Smith2000", take="intermediate")})
-    assert repo.bib_merge("--write").returncode == 0
-
-    # Re-indented and re-ordered upstream: the bytes moved, the entries did not.
-    repo.bib("intro", "@article{Smith2000,\n    year={2000},\n  author =   {Smith,   Jane},\n title={A Title}, journal={Econometrica}}\n")
-    res = repo.bib_merge()
-    assert res.returncode == 0, res.stdout
-
-    # A copy that catches up with the ruled result holds too (a refresh).
-    repo.bib("intro", entry("Smith2000", SMITH_DOI))
-    res = repo.bib_merge()
-    assert res.returncode == 1 and "[refresh]" in res.stdout and "[refused]" not in res.stdout
-    assert repo.bib_merge("--write").returncode == 0
-
-    # A real edit reopens the ruling.
-    repo.bib("intro", entry("Smith2000", SMITH[:3] + [("year", "{2001}")]))
-    res = repo.bib_merge()
-    assert res.returncode == 2
-    assert "[refused] Smith2000: reopened: the copy in intro changed since the ruling" in res.stdout
-
-
-def test_an_edit_to_the_copy_a_ruling_takes_reopens_it(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH_DOI))
-    repo.bib_rulings(SERIES, {"Smith2000": rule(repo, "Smith2000", take="intermediate")})
-    assert repo.bib_merge("--write").returncode == 0
-    before = body(repo)
-    repo.bib("intermediate", entry("Smith2000", SMITH[:3] + [("year", "{1999}"), ("doi", "{10.1/abc}")]))
-    res = repo.bib_merge("--write")
-    assert res.returncode == 2
-    assert "reopened: the copy it takes, intermediate's, changed since the ruling" in res.stdout
-    assert body(repo) == before
-
-
-def test_a_series_that_starts_holding_a_ruled_key_reopens_it(make_repo):
-    repo = make_repo(["intro", "intermediate", "jax"])
-    repo.bib("intro", entry("Smith2000", SMITH))
-    repo.bib("intermediate", entry("Smith2000", SMITH_DOI))
-    repo.bib("jax", "")
-    repo.bib_rulings(["intro", "intermediate", "jax"])
-    repo.bib_rulings(["intro", "intermediate", "jax"], {"Smith2000": rule(repo, "Smith2000", take="intermediate")})
-    assert repo.bib_merge("--write").returncode == 0
-    repo.bib("jax", entry("Smith2000", SMITH[:3] + [("year", "{2002}")]))
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "jax now holds it, with a copy that differs from the result" in res.stdout
-    repo.bib("jax", entry("Smith2000", SMITH_DOI))
-    assert repo.bib_merge().returncode == 1
-
-
-def test_a_ruling_whose_copy_is_gone_is_refused(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH_DOI))
-    repo.bib_rulings(SERIES, {"Smith2000": rule(repo, "Smith2000", take="intermediate")})
-    repo.bib("intermediate", "")
-    res = repo.bib_merge()
-    assert res.returncode == 2
-    assert "its ruling takes `intermediate`, which no longer holds it" in res.stdout
-
-
-def test_propose_seals_every_held_copy_and_keeps_a_reopened_rulings_fixes(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH_DOI))
-    stub = stubs(repo)["Smith2000"]
-    assert stub["take"] == "intermediate" and "one copy has more fields" in stub["because"]
-    assert set(stub["seal"]) == {"intro", "intermediate"} and all(isinstance(d, str) for d in stub["seal"].values())
-
-    repo.bib_rulings(SERIES, {"Smith2000": rule(repo, "Smith2000", take="intermediate", set={"note": "kept"}, because="the owner")})
-    assert repo.bib_merge("--write").returncode == 0
-    repo.bib("intermediate", entry("Smith2000", SMITH_DOI + [("volume", "{9}")]))
-    stub = stubs(repo)["Smith2000"]
-    assert stub["take"] == "intermediate" and stub["set"] == {"note": "kept"}
-    assert stub["because"].startswith("TODO (re-sealed; it was: the owner)")
-
-    # A stub must be edited before it counts: `because: TODO` is refused.
-    repo.bib_rulings(SERIES, {"Smith2000": stub})
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "`because` must say why" in res.stderr
-
-
-# --------------------------------------------------------------------------- #
-# What it refuses, and what it must read                                       #
-# --------------------------------------------------------------------------- #
 @pytest.mark.parametrize(
     "text, message",
     [
@@ -267,30 +221,28 @@ def test_propose_seals_every_held_copy_and_keeps_a_reopened_rulings_fixes(make_r
         ("@string{jpe = {Journal of Political Economy}}\n" + entry("Smith2000", SMITH), "@string"),
         (entry("Smith2000", SMITH[:2] + [("journal", "jpe")]), "field `journal` is the bare macro 'jpe'"),
         (entry("Smith2000", SMITH[:2] + [("journal", '{Journal of} # " Things"')]), "field `journal` is a concatenation"),
-        (entry("Smith2000", SMITH[:1] + [("title", '"a } { b"')] + SMITH[2:]), "cannot be read"),
         ("@article{Smith2000,\n  title = {T},\n  % year = {1999},\n  journal = {J}\n}\n", "is not a field name"),
         ("@article{Smith2000,\n  title = {unbalanced\n}\n", "cannot be read exactly"),
         (entry("Smith2000", SMITH) + "@comment{@book{Hidden2020, title = {H}, publisher = {P}, year = {2020}}}\n", "find different keys"),
-        (entry("Smith2000", SMITH) + entry("SMITH2000", SMITH), "find different keys"),
     ],
 )
-def test_input_it_cannot_read_exactly_is_refused_and_nothing_is_written(make_repo, text, message):
-    repo = repo_with(make_repo, text, "")
+def test_a_series_file_it_cannot_read_exactly_stops_the_run_and_nothing_is_written(make_repo, text, message):
+    repo = repo_with(make_repo, text, entry("Jones2001", JONES))
     res = repo.bib_merge("--write")
     assert res.returncode == 2
     ours = [line for line in res.stderr.splitlines() if line.startswith("bib-merge: intro")]
     assert ours and message in ours[0], res.stderr
-    assert not repo.pool("_static/quant-econ.bib").exists()
+    assert pool_text(repo) == HEADER and not (repo.root / "sync/bib-ledger.yml").exists()
 
 
-def test_a_file_that_is_not_utf8_is_refused(make_repo):
+def test_a_series_file_that_is_not_utf8_is_refused(make_repo):
     repo = repo_with(make_repo, "", "")
     repo.mirror_file("intro", "_static/quant-econ.bib", "@article{K, title = {Caf\xe9}, journal = {J}}\n".encode("latin-1"))
     res = repo.bib_merge("--write")
     assert res.returncode == 2 and "is not UTF-8" in res.stderr
 
 
-def test_unusual_but_valid_input_survives(make_repo):
+def test_unusual_but_valid_input_survives(make_repo, tmp_path):
     text = (
         "@online{site2020,\n  title = {A Site},\n  url = {https://example.org/a%20b},\n  year = {2020}\n}\n"
         "@misc{bare,\n}\n"
@@ -298,22 +250,13 @@ def test_unusual_but_valid_input_survives(make_repo):
         "@article{odd:key/2002+x,\n  title = {Braces \\{inside\\} and # @ =},\n  journal = {J},\n  year = {2002}\n}\n"
     )
     repo = repo_with(make_repo, text, "")
-    res = repo.bib_merge("--write")
+    res, _ = night(repo, tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
-    out = merged(repo)
+    out = body(repo)
     assert "@online{site2020," in out and "@misc{bare," in out
     assert 'title   = {The {"}Quote{"} Paper}' in out
     assert "@article{odd:key/2002+x," in out
-
-
-def test_an_entry_that_would_not_read_back_is_refused_alone(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Jones2001", SMITH), entry("Smith2000", SMITH_DOI))
-    repo.bib_rulings(SERIES, {"Smith2000": rule(repo, "Smith2000", take="intermediate", set={"title": "Broken {"})})
-    res = repo.bib_merge("--write")
-    assert res.returncode == 2
-    assert "[refused] Smith2000: its merged entry would not read back as written" in res.stdout
-    out = merged(repo)
-    assert "@article{Jones2001," in out and "Smith2000" not in out
+    assert repo.bib_merge("--check-pr").returncode == 0
 
 
 def test_a_month_pybtex_does_not_know_is_read_and_dropped(make_repo):
@@ -331,95 +274,531 @@ def test_the_normalising_is_idempotent(make_repo, field, raw, expected):
     repo = repo_with(make_repo, entry("Smith2000", SMITH + [(field, raw)]), "")
     res = repo.bib_merge("--write")
     assert res.returncode == 0, res.stdout
-    assert f"= {{{expected}}}" in merged(repo)
+    assert f"= {{{expected}}}" in body(repo)
     assert repo.bib_merge().returncode == 0
 
 
-def test_keys_equal_but_for_case_keep_the_committed_one_and_refresh_the_rest(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Jones2001", SMITH), "")
-    assert repo.bib_merge("--write").returncode == 0
-    repo.bib("intermediate", entry("smith2000", SMITH))
-    repo.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", SMITH_DOI))
-    res = repo.bib_merge("--write")
+# --------------------------------------------------------------------------- #
+# The nightly cases (criterion 5)                                              #
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def fed(make_repo, tmp_path):
+    """Smith2000, held by both series alike, and Jones2001, intro's alone,
+    imported once; a pool lecture, lake, cites Smith2000."""
+    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Jones2001", JONES), entry("Smith2000", SMITH))
+    repo.pool("lake.md").write_text("# Lake\n\nSee {cite:t}`Smith2000`.\n", encoding="utf-8")
+    res, _ = night(repo, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    return repo
+
+
+def test_added(fed, tmp_path):
+    fed.bib("intermediate", entry("Smith2000", SMITH) + entry("New2026", JONES[:2] + [("journal", "{J}"), ("year", "{2026}")]))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Added") == ["New2026"]
+    assert "@article{New2026," in body(fed)
+    assert record(fed)["keys"]["New2026"] == {"pool": record(fed)["keys"]["New2026"]["intermediate"],
+                                             "intermediate": record(fed)["keys"]["New2026"]["intermediate"]}
+
+
+def test_updated(fed, tmp_path):
+    # A correction to an entry the pool has not changed and the owner has
+    # not ruled on is taken, though another series holds the key.
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Updated") == ["Smith2000"]
+    assert "doi     = {10.1/abc}" in body(fed)
+    # intermediate's copy, unchanged, differs from the pool's now, and is no change.
+    assert fed.bib_merge().returncode == 0
+
+
+def test_converged(fed, tmp_path):
+    # A pull request corrects the pool's entry; intro then makes the same correction.
+    set_pool_entry(fed, "Smith2000", "@article{Smith2000,\n  author  = {Smith, Jane},\n  title   = {A Title},\n"
+                   "  journal = {Econometrica},\n  year    = {2000},\n  doi     = {10.1/abc}\n}\n")
+    assert fed.bib_merge().returncode == 0
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    before = pool_text(fed)
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Converged (recorded only)") == ["Smith2000"]
+    assert pool_text(fed) == before
+
+
+def test_held_after_a_pool_change(fed, tmp_path):
+    set_pool_entry(fed, "Smith2000", entry("Smith2000", SMITH[:1] + [("title", "{A Title, Corrected}")] + SMITH[2:]))
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    before_record = record(fed)
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2, res.stdout
+    assert section(summary, "Held, for a maintainer") == ["Smith2000"]
+    assert "a pull request changed it since the import last took it, and intro changed its copy" in summary
+    assert "A Title, Corrected" in body(fed) and "10.1/abc" not in body(fed)
+    assert record(fed)["keys"]["Smith2000"] == before_record["keys"]["Smith2000"]
+    # Still held the next night: nothing was taken.
+    assert fed.bib_merge().returncode == 2
+
+
+def test_a_ruled_key_moved_to_an_unsealed_copy_is_held_and_settled_by_a_seal(fed, tmp_path):
+    seal = {s: record(fed)["keys"]["Smith2000"][s] for s in SERIES}
+    fed.bib_rulings(SERIES, {"Smith2000": {"because": "the owner's ruling (test)", "seal": seal}})
+    assert fed.bib_merge().returncode == 0
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    before = pool_text(fed)
+    res, summary = night(fed, tmp_path)
     assert res.returncode == 2
-    assert "[refused] smith2000: equal to `Smith2000` when case is ignored" in res.stdout
-    out = merged(repo)
-    assert "@article{Smith2000," in out and "@article{smith2000," not in out
-    assert "doi     = {10.1/abc}" in out  # Jones2001's update was not held back
+    assert section(summary, "Held, for a maintainer") == ["Smith2000"]
+    assert "ruled in sync/bib.yml, and intro's copy is not one its seal records" in summary
+    assert pool_text(fed) == before
+    # Settled by a seal: the stub --propose prints, with a reason.
+    stub = stubs(fed)["Smith2000"]
+    assert stub["because"].startswith("TODO (re-sealed; it was: the owner's ruling (test))")
+    fed.bib_rulings(SERIES, {"Smith2000": {"because": "re-sealed (test)", "seal": stub["seal"]}})
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Converged (recorded only)") == ["Smith2000"]
+    assert pool_text(fed) == before
+
+
+def test_a_new_key_equal_to_a_pool_key_but_for_case_is_held(fed, tmp_path):
+    # One file cannot hold both either (it is refused whole), so another series adds it.
+    fed.bib("intermediate", entry("SMITH2000", JONES))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2
+    assert section(summary, "Held, for a maintainer") == ["SMITH2000"]
+    assert "the pool holds `Smith2000`, equal but for case" in summary
+    assert "SMITH2000" not in body(fed)
+
+
+def test_two_series_adding_one_key_differently(fed, tmp_path):
+    # The first, in sync/bib.yml's order, is added provisionally and the key
+    # is held, while the lectures' refresh still lands.
+    fed.lecture("intro", "cobweb", "# Cobweb\n\nSee {cite}`Hog1938`.\n")
+    assert fed.promote("cobweb").returncode == 0
+    fed.lecture("intro", "cobweb", "# Cobweb\n\nSee {cite}`Hog1938` and {cite}`Ezekiel1938`.\n")
+    fed.move_pin("intro")
+    hog = [("author", "{Hog, A}"), ("title", "{Hogs}"), ("journal", "{J}"), ("year", "{1938}")]
+    fed.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES) + entry("Hog1938", hog)
+            + entry("Ezekiel1938", hog))
+    fed.bib("intermediate", entry("Smith2000", SMITH) + entry("Ezekiel1938", hog[:3] + [("year", "{1939}")]))
+    assert fed.promote("--refresh").returncode == 0
+    assert "Ezekiel1938" in fed.pool("cobweb.md").read_text(encoding="utf-8")
+
+    res, summary = night(fed, tmp_path)
+
+    assert res.returncode == 2
+    assert section(summary, "Added") == ["Ezekiel1938", "Hog1938"]
+    assert "`Ezekiel1938`: from intro, provisionally" in summary
+    assert section(summary, "Held, for a maintainer") == ["Ezekiel1938"]
+    assert "{1938}" in re.search(r"@article\{Ezekiel1938,(?:.*\n)*?\}", body(fed)).group(0)
+    # The next night, it is held again, and nothing changes.
+    before = pool_text(fed)
+    assert night(fed, tmp_path)[0].returncode == 2
+    assert pool_text(fed) == before
+
+
+def test_two_series_changing_one_key_differently_the_same_night_is_held(fed, tmp_path):
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    fed.bib("intermediate", entry("Smith2000", SMITH[:3] + [("year", "{2001}")]))
+    before = pool_text(fed)
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2
+    assert section(summary, "Held, for a maintainer") == ["Smith2000"]
+    assert "intro, intermediate changed it differently the same night" in summary
+    assert pool_text(fed) == before
+
+
+def test_dropped_and_removed(fed, tmp_path):
+    fed.bib("intro", entry("Smith2000", SMITH))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Removed") == ["Jones2001"]
+    assert "Jones2001" not in body(fed) and "Jones2001" not in record(fed)["keys"]
+
+
+def test_dropped_and_kept_while_a_pool_lecture_cites_it(fed, tmp_path):
+    # What --refresh-follows was for: a series drops a key, and a pool
+    # lecture still cites it. The key stays, the pool's own.
+    fed.pool("lake.md").write_text("# Lake\n\nSee {cite:t}`Smith2000` and {cite}`Jones2001`.\n", encoding="utf-8")
+    fed.bib("intro", entry("Smith2000", SMITH))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Kept as the pool's own") == ["Jones2001"]
+    assert "a pool lecture or site page cites it" in summary
+    assert "@article{Jones2001," in body(fed) and "Jones2001" not in record(fed)["keys"]
+    assert "[closure]" not in res.stdout
+
+
+def test_dropped_and_kept_when_the_pool_changed_it(fed, tmp_path):
+    set_pool_entry(fed, "Jones2001", entry("Jones2001", JONES + [("volume", "{3}")]))
+    fed.bib("intro", entry("Smith2000", SMITH))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0
+    assert section(summary, "Kept as the pool's own") == ["Jones2001"]
+    assert "a pull request changed it" in summary
+
+
+def test_deleted_in_the_pool(fed, tmp_path):
+    set_pool_entry(fed, "Jones2001", None)
+    # The series' copy is unchanged: not added back.
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert "Jones2001" not in body(fed) and "In all: nothing." in summary
+    # The series then changes its copy: held.
+    fed.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES + [("volume", "{3}")]))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2
+    assert "a pull request deleted it since the import last took it" in summary
+    assert "Jones2001" not in body(fed)
+
+
+def test_a_marked_series_is_not_read(fed, tmp_path):
+    fed.write_manifest(marks={"intro": {"date": "2026-12-10", "pin": fed.pin("intro")}})
+    fed.bib("intro", "@article{broken")  # not read at all
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert section(summary, "No longer fed") == ["Jones2001", "Smith2000"]
+    assert "@article{Jones2001," in body(fed)  # not dropped: intro feeds nothing
+    assert set(record(fed)["files"]) == {"intermediate"}
+    assert all("intro" not in r for r in record(fed)["keys"].values())
+    assert "Jones2001" not in record(fed)["keys"]
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0 and "In all: nothing." in summary
 
 
 # --------------------------------------------------------------------------- #
-# The committed file                                                           #
+# The tidy                                                                     #
 # --------------------------------------------------------------------------- #
-def test_the_check_tells_a_refresh_from_a_violation(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), "")
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "is missing" in res.stdout
-    assert repo.bib_merge("--write").returncode == 0
-    assert repo.bib_merge().returncode == 0
+def test_a_hand_edit_is_tidied(fed, tmp_path):
+    text = pool_text(fed).replace(
+        "\n@article{Smith2000,", "\n@Article{Added2026, author = {Ng, Al}, title = {T}, journal = {J},\n"
+        "   year = 2026, month = jan, pages = {1-2}}\n\n@article{Smith2000,")
+    fed.pool("_static/quant-econ.bib").write_text(text, encoding="utf-8")
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Tidied") == ["Added2026"]
+    assert "drops `month`; writes pages `1-2` as `1--2`; the layout" in summary
+    assert ("@article{Added2026,\n  author  = {Ng, Al},\n  title   = {T},\n  journal = {J},\n  pages   = {1--2},\n"
+            "  year    = {2026}\n}\n") in body(fed)
+    # Not a series' key: no record.
+    assert "Added2026" not in record(fed)["keys"]
 
-    path = repo.pool("_static/quant-econ.bib")
+
+def test_a_key_twice_is_collapsed_when_the_same_and_held_when_not(fed, tmp_path):
+    path = fed.pool("_static/quant-econ.bib")
     clean = path.read_text(encoding="utf-8")
-    path.write_text(clean.replace("{A Title}", "{A Title Fixed in the Pool}"), encoding="utf-8")
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "[violation]" in res.stdout and "a hand edit" in res.stdout
-
-    # The same hand edit is still a violation when a series has also moved.
-    repo.bib("intermediate", entry("Jones2001", SMITH))
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "a hand edit" in res.stdout
-    path.write_text(clean, encoding="utf-8")
-    res = repo.bib_merge()
-    assert res.returncode == 1 and "[refresh]" in res.stdout
-    assert repo.bib_merge("--write").returncode == 0
-
-    # A byte change upstream that the normalising removes moves nothing.
-    repo.bib("intermediate", entry("Jones2001", SMITH + [("abstract", "{Never shown.}")]))
-    assert repo.bib_merge().returncode == 0
-
-    # A ruling changed in the repository must be regenerated in the same change,
-    # even when a series has moved too.
-    repo.bib("intermediate", entry("Smith2000", SMITH_DOI))
-    ruling = rule(repo, "Smith2000", take="intermediate")
-    repo.bib_rulings(SERIES, {"Smith2000": ruling})
-    assert repo.bib_merge("--write").returncode == 0
-    repo.bib_rulings(SERIES, {"Smith2000": {**ruling, "set": {"note": "added"}}})
-    repo.bib("intro", entry("Smith2000", SMITH) + entry("New2003", SMITH))
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "sync/bib.yml changed and the file was not regenerated" in res.stdout
+    path.write_text(clean + "\n" + entry("Smith2000", SMITH), encoding="utf-8")
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Collapsed") == ["Smith2000"]
+    assert pool_text(fed) == clean
+    twice = clean + "\n" + entry("Smith2000", SMITH_DOI)
+    path.write_text(twice, encoding="utf-8")
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2
+    assert section(summary, "Held, for a maintainer") == ["Smith2000"]
+    assert "holds it 2 times" in summary
+    assert pool_text(fed).count("@article{Smith2000,") == 2
 
 
-def test_a_hand_edit_to_a_carried_entry_is_a_violation(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH))
-    assert repo.bib_merge("--write").returncode == 0
-    repo.bib("intermediate", entry("Smith2000", SMITH_DOI))
-    assert repo.bib_merge("--write").returncode == 2  # refused, carried
+def test_a_comment_is_not_kept(fed, tmp_path):
+    path = fed.pool("_static/quant-econ.bib")
+    clean = path.read_text(encoding="utf-8")
+    path.write_text(clean + "\n% a note for later\n", encoding="utf-8")
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0
+    assert "`(comment)`: line" in summary and "a comment is not kept" in summary
+    assert pool_text(fed) == clean
+
+
+def test_the_equivalence_check_names_an_entry_pybtex_reads_differently():
+    tool = load_tool()
+    text = entry("Smith2000", SMITH)
+    view = tool.pybtex_view_of("Smith2000", text)
+    normalised = tool.parse_bib_text("t", text)["Smith2000"]
+    assert tool.equivalence_problem("Smith2000", view, normalised) is None
+    tampered = (normalised[0], {**normalised[1], "author": "Smith, J."})
+    assert tool.equivalence_problem("Smith2000", view, tampered) == "pybtex reads the tidied entry differently in author"
+
+
+# --------------------------------------------------------------------------- #
+# The pull request's check (criteria 3 and 4)                                   #
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def pr(fed):
+    """The base, committed: the pool's file after one night, and lake citing Smith2000."""
+    return fed, commit(fed, "base")
+
+
+def check(repo, base=None, env=None):
+    res = repo.bib_merge("--check-pr", *(["--base", base] if base else []), env=env)
+    errors = [line for line in res.stdout.splitlines() if line.startswith("error:")]
+    notices = [line for line in res.stdout.splitlines() if line.startswith("notice:")]
+    return res, errors, notices
+
+
+NEW = entry("Ng2026", [("author", "{Ng, Al}"), ("title", "{New}"), ("journal", "{J}"), ("year", "{2026}")])
+
+
+def add_to_pool(repo, text):
     path = repo.pool("_static/quant-econ.bib")
-    path.write_text(path.read_text(encoding="utf-8").replace("{A Title}", "{Edited}"), encoding="utf-8")
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "a hand edit" in res.stdout
+    path.write_text(path.read_text(encoding="utf-8") + "\n" + text, encoding="utf-8")
 
 
-@pytest.mark.parametrize("damage", ["hand edit", "unreadable", "not utf-8"])
-def test_write_carries_nothing_from_a_committed_file_it_cannot_trust(make_repo, damage):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Jones2001", SMITH), entry("Smith2000", SMITH))
-    assert repo.bib_merge("--write").returncode == 0
-    repo.bib("intermediate", entry("Smith2000", SMITH_DOI))  # Smith2000 is now refused
-    path = repo.pool("_static/quant-econ.bib")
-    text = path.read_text(encoding="utf-8")
-    if damage == "hand edit":
-        path.write_text(text.replace("@article{Jones2001,", "@article{Jones2001,\n  note = {edited},"), encoding="utf-8")
-    elif damage == "unreadable":
-        path.write_text(text.replace("@article{Smith2000,", "<<<<<<< HEAD\n@article{Smith2000,"), encoding="utf-8")
+def test_a_new_entry_with_its_citation_is_green(pr):
+    # On today's main the same head fails: the closure check (the key is in no
+    # series' file) and the violation (a hand edit to a generated file).
+    repo, base = pr
+    add_to_pool(repo, NEW)
+    repo.pool("lake.md").write_text("# Lake\n\nSee {cite:t}`Smith2000` and {cite}`Ng2026`.\n", encoding="utf-8")
+    res, errors, notices = check(repo, base)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert errors == []
+    assert "0 problem(s) the change introduced" in res.stdout
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda r: add_to_pool(r, entry("Smith2000", SMITH_DOI)),
+     "`Smith2000` is in the file 2 times (lines "),
+    (lambda r: add_to_pool(r, entry("JONES2001", JONES)),
+     "`JONES2001` and `Jones2001` are equal but for case, which one file cannot hold (rule 12): rename one"),
+    (lambda r: add_to_pool(r, "% see the publisher's page\n"),
+     "a comment, `% see the publisher's page`: the nightly tidy keeps no comment but the header, so it would be lost"),
+    (lambda r: add_to_pool(r, entry("Ng2026", [("title", "{New}"), ("year", "{2026}")])),
+     "Ng2026: @article needs `journal` (rule 2): add the field"),
+    # A key pybtex, the build's reader, reads as two words: the tidy cannot write it as it reads.
+    (lambda r: add_to_pool(r, entry("Ng 2026", [("title", "{New}"), ("journal", "{J}"), ("year", "{2026}")])),
+     "Ng 2026: the nightly tidy could not rewrite this entry as it reads (pybtex does not find `Ng 2026`)"),
+    (lambda r: set_pool_entry(r, "Smith2000", None),
+     "error: lectures/lake.md:3: `Smith2000` is cited here but is not in lectures/_static/quant-econ.bib: add its entry"),
+])
+def test_what_a_pull_request_introduces_fails_with_its_remedy(pr, change, message):
+    repo, base = pr
+    change(repo)
+    res, errors, notices = check(repo, base)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert any(message in e for e in errors), errors
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda r: add_to_pool(r, entry("Ng2026", [("title", "{New}"), ("journal", "{J}"), ("year", "{2026}"), ("month", "jan")])),
+     "Ng2026: the nightly tidy will rewrite this entry (drops `month`; the layout)"),
+    (lambda r: set_pool_entry(r, "Smith2000", entry("Smith2000", SMITH_DOI)),
+     "Smith2000: intro, intermediate also holds this key; the nightly keeps this change"),
+    (lambda r: add_to_pool(r, entry("Smith2000b", SMITH)),
+     "Smith2000b: its DOI, or its title and year, match `Smith2000`'s: if it is the same work, cite `Smith2000` instead"),
+])
+def test_what_is_a_note_only(pr, change, message):
+    repo, base = pr
+    change(repo)
+    res, errors, notices = check(repo, base)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert errors == []
+    assert any(message in n for n in notices), notices
+
+
+def test_a_problem_elsewhere_or_already_on_main_does_not_fail(pr):
+    repo, _ = pr
+    # On main already: a style problem and a comment.
+    set_pool_entry(repo, "Jones2001", entry("Jones2001", JONES[:2] + [("year", "{2001}")]))
+    add_to_pool(repo, "% an old comment\n")
+    base = commit(repo, "main with problems")
+    # The pull request adds an unrelated, good entry.
+    add_to_pool(repo, NEW)
+    res, errors, notices = check(repo, base)
+    assert res.returncode == 0, res.stdout
+    assert any("already on the base" in n and "Jones2001: @article needs `journal`" in n for n in notices)
+    assert any("already on the base" in n and "a comment" in n for n in notices)
+    # The same file with no base (a push to main) fails on both.
+    res, errors, _ = check(repo)
+    assert res.returncode == 1 and len(errors) == 2
+
+
+def test_findings_are_annotations_under_github_actions(pr):
+    repo, base = pr
+    add_to_pool(repo, entry("Ng2026", [("title", "{New}"), ("year", "{2026}")]))
+    res, _, _ = check(repo, base, env={"GITHUB_ACTIONS": "true"})
+    assert res.returncode == 1
+    assert re.search(r"^::error file=lectures/_static/quant-econ\.bib,line=\d+::Ng2026: @article needs `journal`",
+                     res.stdout, re.M), res.stdout
+
+
+def test_a_ruling_the_validator_refuses_fails_the_pull_request(pr):
+    repo, base = pr
+    repo.bib_rulings(SERIES, {"Smith2000": {"take": "intro", "because": "x", "seal": {"intro": "0" * 16}}})
+    res, errors, _ = check(repo, base)
+    assert res.returncode == 1
+    assert any("sync/bib.yml" in e and "fields a ruling no longer takes: take" in e for e in errors), errors
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_two_pull_requests_that_merge_into_a_duplicate_key(pr, tmp_path, same):
+    # Each is green on its own base; merged, main holds the key twice.
+    repo, base = pr
+    first = NEW
+    second = NEW if same else entry("Ng2026", [("author", "{Ng, Al}"), ("title", "{Newer}"), ("journal", "{J}"), ("year", "{2026}")])
+    add_to_pool(repo, first)
+    assert check(repo, base)[0].returncode == 0
+    git(repo, "checkout", "-q", "--", ".")
+    add_to_pool(repo, second)
+    assert check(repo, base)[0].returncode == 0
+    add_to_pool(repo, first)
+    merged = commit(repo, "both merged")
+    # The run on main fails.
+    res, errors, _ = check(repo)
+    assert res.returncode == 1 and any("`Ng2026` is in the file 2 times" in e for e in errors)
+    # The next author's pull request shows it as a note.
+    add_to_pool(repo, entry("Other2027", JONES[:2] + [("journal", "{J}"), ("year", "{2027}")]))
+    res, errors, notices = check(repo, merged)
+    assert res.returncode == 0 and errors == []
+    assert any("already on the base" in n and "`Ng2026` is in the file 2 times" in n for n in notices)
+    # The nightly collapses the key if the two are the same, and holds it if not.
+    git(repo, "checkout", "-q", "--", ".")
+    res, summary = night(repo, tmp_path)
+    if same:
+        assert res.returncode == 0 and section(summary, "Collapsed") == ["Ng2026"]
+        assert body(repo).count("@article{Ng2026,") == 1
     else:
-        path.write_bytes(text.encode("utf-8") + "% caf\xe9\n".encode("latin-1"))
-    before = path.read_bytes()
+        assert res.returncode == 2 and section(summary, "Held, for a maintainer") == ["Ng2026"]
+        assert body(repo).count("@article{Ng2026,") == 2
+
+
+# --------------------------------------------------------------------------- #
+# The cutover check (criterion 6) and the rulings                              #
+# --------------------------------------------------------------------------- #
+def test_the_cutover_check(fed, tmp_path):
+    res = fed.bib_merge("--cutover-check", "intro")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "no held key, and the record was written from its file" in res.stdout
+    # A change in intro's file the import has not taken.
+    fed.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES + [("volume", "{3}")]))
+    res = fed.bib_merge("--cutover-check", "intro")
+    assert res.returncode == 1
+    assert "its file at the pin being frozen" in res.stdout
+    assert "is not the one sync/bib-ledger.yml was written from" in res.stdout
+    assert night(fed, tmp_path)[0].returncode == 0
+    assert fed.bib_merge("--cutover-check", "intro").returncode == 0
+    # A held key.
+    set_pool_entry(fed, "Smith2000", entry("Smith2000", SMITH[:3] + [("year", "{1999}")]))
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES + [("volume", "{3}")]))
+    assert night(fed, tmp_path)[0].returncode == 2
+    res = fed.bib_merge("--cutover-check", "intro")
+    assert res.returncode == 1
+    assert "`Smith2000` is held for a maintainer" in res.stdout
+    # A series that feeds nothing passes; a check that cannot run is exit 2.
+    assert fed.bib_merge("--cutover-check", "jax").returncode == 0
+    (fed.root / "mirror" / "intermediate" / "lectures" / "_static" / "quant-econ.bib").unlink()
+    res = fed.bib_merge("--cutover-check", "intro")
+    assert res.returncode == 2 and "the check cannot run" in res.stderr
+
+
+def test_a_seal_may_name_a_series_no_longer_listed(make_repo, tmp_path):
+    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH), series=["intro", "intermediate", "jax"])
+    assert night(repo, tmp_path)[0].returncode == 0
+    repo.write_manifest(marks={"jax": {"date": "2026-12-10", "pin": repo.pin("jax")}})
+    seal = {**{s: record(repo)["keys"]["Smith2000"][s] for s in SERIES}, "jax": "fedcba9876543210"}
+    repo.bib_rulings(SERIES, {"Smith2000": {"because": "a ruling of before jax's cutover (test)", "seal": seal}})
+    res, _ = night(repo, tmp_path)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert repo.bib_merge("--check-pr").returncode == 0
+
+
+@pytest.mark.parametrize("ruling, message", [
+    ({"take": "intro", "because": "x", "seal": {"intro": "0" * 16}}, "fields a ruling no longer takes: take"),
+    ({"because": "x", "seal": {"intro": "0" * 16}, "set": {"note": "y"}}, "fields a ruling no longer takes: set"),
+    ({"seal": {"intro": "0" * 16}}, "needs `because`"),
+    ({"because": "TODO", "seal": {"intro": "0" * 16}}, "`because` must say why"),
+    ({"because": "x", "seal": {"intro": "xyz"}}, "16-hex digest"),
+    ({"because": "x", "seal": {"programming": "0" * 16}}, "is not a series of sync/manifest.yml"),
+])
+def test_a_malformed_ruling_stops_the_run(make_repo, tmp_path, ruling, message):
+    repo = repo_with(make_repo, entry("Smith2000", SMITH), "", {"Smith2000": ruling})
+    res, out = outputs(tmp_path, repo)
+    assert res.returncode == 2
+    assert message in res.stderr, res.stderr
+    assert out == {"bib_state": "error", "bib_failed": "true", "bib_refresh": "false"}
+
+
+def test_a_consumer_series_is_never_a_source(make_repo):
+    repo = repo_with(make_repo, entry("Smith2000", SMITH), "", series=["intro", "intermediate", "dp"])
+    repo.write_manifest(consumers=("dp",))
+    repo.bib_rulings(["intro", "dp"])
+    res = repo.bib_merge()
+    assert res.returncode == 2
+    assert "lists consumer series (class: consumer in sync/manifest.yml): dp" in res.stderr
+
+
+# --------------------------------------------------------------------------- #
+# Outputs, reports and failures                                                #
+# --------------------------------------------------------------------------- #
+def test_the_outputs_the_workflow_reads(tmp_path, make_repo):
+    repo = repo_with(make_repo, entry("Smith2000", SMITH), "")
+    res, out = outputs(tmp_path, repo)
+    assert res.returncode == 1 and out == {"bib_state": "refresh", "bib_failed": "false", "bib_refresh": "true"}
+    repo.bib_merge("--write")
+    res, out = outputs(tmp_path, repo)
+    assert res.returncode == 0 and out == {"bib_state": "clean", "bib_failed": "false", "bib_refresh": "false"}
+    # Held, with nothing to write: red, and no refresh.
+    repo.bib("intermediate", entry("Smith2000", SMITH_DOI))
+    res, out = outputs(tmp_path, repo)
+    assert res.returncode == 2 and out == {"bib_state": "failed", "bib_failed": "true", "bib_refresh": "false"}
+    # Held, beside a key to add: red, and a refresh.
+    repo.bib("intro", entry("Smith2000", SMITH) + entry("Jones2001", JONES))
+    res, out = outputs(tmp_path, repo)
+    assert res.returncode == 2 and out == {"bib_state": "refresh", "bib_failed": "true", "bib_refresh": "true"}
+
+
+def test_every_key_a_pool_lecture_or_site_page_cites_must_resolve(fed, tmp_path):
+    fed.pool("lake.md").write_text("See {cite:t}`Smith2000` and {cite}`Smith2000, Gone2001`.\n", encoding="utf-8")
+    page = fed.root / "sites" / "intro" / "about.md"
+    page.parent.mkdir(parents=True)
+    page.write_text("See {cite}`Elsewhere1`.\n", encoding="utf-8")
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2
+    assert f"[closure] Gone2001: cited by lectures/lake.md but not in {BIB}" in res.stdout
+    assert f"[closure] Elsewhere1: cited by sites/intro/about.md but not in {BIB}" in res.stdout
+    assert "**Not settled**" in summary
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        (entry("Ch1", [("author", "{A, B}"), ("title", "{T}"), ("booktitle", "{Book}"), ("year", "{1}")], "incollection"), "@incollection needs `publisher` (rule 2)"),
+        (entry("Amp", [("author", "{Hu, Y. & Guo, Y.}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1}")]), "joins names with `&` or `;`"),
+        (entry("Commas", [("author", "{Hu, Y., Guo, Y.}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1}")]), "separates names with commas"),
+        (entry("Stray", [("author", "{Kydland, Finn E., and Edward C. Prescott}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1}")]), "an empty name or a stray comma"),
+        (entry("Doi", SMITH + [("doi", "{https://example.org/paper}")]), "is not a bare DOI starting `10.`"),
+    ],
+)
+def test_style_rules_the_normalising_cannot_apply_fail_the_nightly(make_repo, text, message):
+    repo = repo_with(make_repo, text, "")
     res = repo.bib_merge("--write")
     assert res.returncode == 2
-    assert "[write-refused]" in res.stdout and "cannot be trusted" in res.stdout, res.stdout
-    assert path.read_bytes() == before
-    check = repo.bib_merge()
-    assert check.returncode == 2 and "[violation]" in check.stdout and "is missing" not in check.stdout
+    assert message in res.stdout, res.stdout
+
+
+def test_what_is_reported_but_not_failed(make_repo):
+    text = (
+        entry("Szoke2022", [("author", "{Sz{\\H{o}}ke, B{\\'a}lint and {{Ernst \\& Young}}}"), ("title", "{\\emph{Robust} Estimation}"), ("journal", "{JET}"), ("year", "{2022}")])
+        + entry("CS1988", [("author", "{John Y. Campbell, Robert J. Shiller}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1988}")])
+    )
+    repo = repo_with(make_repo, text, "")
+    res = repo.bib_merge("--write")
+    assert res.returncode == 0, res.stdout
+    assert "[info:latex-escape] Szoke2022" in res.stdout
+    assert "[info:style-name] CS1988" in res.stdout
+
+
+def test_the_report_goes_to_stdout_and_the_rest_to_stderr(fed):
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    fed.bib("intermediate", entry("Smith2000", SMITH[:3] + [("year", "{2001}")]))
+    res = fed.bib_merge("--report")
+    assert res.stdout.startswith("## Held bibliography keys (1)")
+    assert "### `Smith2000`:" in res.stdout and "| doi | — | `10.1/abc` | — |" in res.stdout
+    assert "| year | `2000` | `2000` | `2001` |" in res.stdout
+    assert "[held] Smith2000" in res.stderr and "[held]" not in res.stdout
 
 
 def test_an_unforeseen_error_fails_and_reports_an_error_state(tmp_path, make_repo):
@@ -432,271 +811,51 @@ def test_an_unforeseen_error_fails_and_reports_an_error_state(tmp_path, make_rep
     assert out == {"bib_state": "error", "bib_failed": "true", "bib_refresh": "false"}
 
 
-def test_a_malformed_header_is_a_violation_not_a_crash(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), "")
-    assert repo.bib_merge("--write").returncode == 0
-    path = repo.pool("_static/quant-econ.bib")
-    path.write_text(re.sub(r"(?m)^% inputs: .*$", "% inputs: garbage", path.read_text(encoding="utf-8")), encoding="utf-8")
-    res = repo.bib_merge()
-    assert res.returncode == 2 and "[violation]" in res.stdout and "Traceback" not in res.stderr
-
-
-def test_the_outputs_the_workflow_reads(tmp_path, make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), "")
-    res, out = outputs(tmp_path, repo)
-    assert res.returncode == 2 and out == {"bib_state": "missing", "bib_failed": "true", "bib_refresh": "false"}
-    repo.bib_merge("--write")
-    res, out = outputs(tmp_path, repo)
-    assert res.returncode == 0 and out == {"bib_state": "clean", "bib_failed": "false", "bib_refresh": "false"}
-    repo.bib("intermediate", entry("Jones2001", SMITH))
-    res, out = outputs(tmp_path, repo)
-    assert res.returncode == 1 and out == {"bib_state": "refresh", "bib_failed": "false", "bib_refresh": "true"}
-    repo.bib("intermediate", entry("Smith2000", SMITH_DOI))
-    res, out = outputs(tmp_path, repo)
-    assert res.returncode == 2 and out == {"bib_state": "refresh", "bib_failed": "true", "bib_refresh": "true"}
-
-
-@pytest.mark.parametrize(
-    "rulings_text, message",
-    [
-        ("series: [intro, intermediate\nrulings: {}\n", "sync/bib.yml cannot be read"),
-        ("- intro\n- intermediate\n", "must be a mapping"),
-        ("series: [intro, intermediate]\nrulings:\n  Smith2000: {take: intro, because: x, seal: {intro: '0000000000000000'}, drop: [1]}\n", "`drop` must be a list of field names"),
-        ("series: [intro, intermediate]\nrulings:\n  Smith2000: {take: intro, because: x, seal: {intro: '0000000000000000'}, set: {1999: x}}\n", "`set` must map field names"),
-        ("series: [intro, intermediate]\nrulings:\n  1999: {take: intro, because: x, seal: {intro: '0000000000000000'}}\n", "the key must be a string"),
-        ("series: [intro, intermediate]\nrulings:\n  Smith2000: {take: intro, because: x, seal: {intro: 1234567890123456}}\n", "16-hex digest"),
-    ],
-)
-def test_a_malformed_rulings_file_fails_and_says_why(tmp_path, make_repo, rulings_text, message):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), "")
-    (repo.root / "sync" / "bib.yml").write_text(rulings_text, encoding="utf-8")
-    res, out = outputs(tmp_path, repo)
-    assert res.returncode == 2 and message in res.stderr, res.stderr
-    assert out["bib_state"] == "error" and out["bib_failed"] == "true"
-
-
-@pytest.mark.parametrize(
-    "ruling, message",
-    [
-        ({"take": "advanced", "because": "x", "seal": {"intro": "0" * 16}}, "takes `advanced`, which is not in `series`"),
-        ({"take": "intro", "because": "x", "seal": {"intro": "0" * 16}, "colour": "red"}, "unknown fields: colour"),
-        ({"take": "intro", "seal": {"intro": "0" * 16}}, "needs `because`"),
-        ({"take": "intro", "because": "x", "seal": {"intro": "xyz"}}, "16-hex digest"),
-        ({"take": "intro", "because": "x", "seal": {"intro": "0" * 16}, "set": {"note": " "}}, "use `drop` to remove a field"),
-    ],
-)
-def test_a_malformed_ruling_stops_the_run(make_repo, ruling, message):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), "", {"Smith2000": ruling})
-    res = repo.bib_merge()
-    assert res.returncode == 2
-    assert message in res.stderr, res.stderr
+def test_a_pool_file_it_cannot_read_stops_the_nightly(fed):
+    add_to_pool(fed, "@article{Broken,\n  title = {unbalanced\n}\n")
+    res = fed.bib_merge("--write")
+    assert res.returncode == 2 and f"{BIB} cannot be read" in res.stderr
 
 
 # --------------------------------------------------------------------------- #
-# Checks and reports                                                           #
+# The workflows                                                                #
 # --------------------------------------------------------------------------- #
-def test_every_key_a_pool_lecture_cites_must_resolve(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Unused1999", SMITH), "")
-    repo.pool("lake.md").write_text("See {cite:t}`Smith2000` and {cite}`Smith2000, Gone2001`.\n", encoding="utf-8")
-    res = repo.bib_merge("--write")
-    assert res.returncode == 2
-    assert "[closure] Gone2001: cited by lake.md but not in the merged file" in res.stdout
-    assert "Unused1999" in res.stdout and "[info:unused]" in res.stdout
-
-    repo.pool("lake.md").write_text("See {cite:t}`Smith2000`.\n", encoding="utf-8")
-    assert repo.bib_merge().returncode == 0
+def workflow(name):
+    data = yaml.safe_load((TOOLS.parent / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+    return data, data.get("on", data.get(True))
 
 
-@pytest.mark.parametrize(
-    "text, message",
-    [
-        (entry("Ch1", [("author", "{A, B}"), ("title", "{T}"), ("booktitle", "{Book}"), ("year", "{1}")], "incollection"), "@incollection needs `publisher` (rule 2)"),
-        (entry("Amp", [("author", "{Hu, Y. & Guo, Y.}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1}")]), "joins names with `&` or `;`"),
-        # pybtex reads this with a warning; the key, not the file, fails.
-        (entry("Commas", [("author", "{Hu, Y., Guo, Y.}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1}")]), "separates names with commas"),
-        (entry("Stray", [("author", "{Kydland, Finn E., and Edward C. Prescott}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1}")]), "an empty name or a stray comma"),
-        (entry("Doi", SMITH + [("doi", "{https://example.org/paper}")]), "is not a bare DOI starting `10.`"),
-    ],
-)
-def test_style_rules_the_normalising_cannot_apply_fail_the_check(make_repo, text, message):
-    repo = repo_with(make_repo, text, "")
-    res = repo.bib_merge("--write")
-    assert res.returncode == 2
-    assert message in res.stdout, res.stdout
+def test_a_pull_request_is_checked_against_its_base_and_main_on_every_push():
+    data, on = workflow("pool-check.yml")
+    assert data["permissions"] == {"contents": "read"}
+    assert on["push"]["branches"] == ["main"]
+    for event in ("pull_request", "push"):
+        for path in ("lectures/**", "sites/**", "tools/bib-merge", "sync/bib.yml", "sync/bib-ledger.yml"):
+            assert path in on[event]["paths"], (event, path)
+    assert data["jobs"]["check"]["if"] == "github.event_name != 'push'"
+    steps = data["jobs"]["bibliography"]["steps"]
+    assert "permissions" not in data["jobs"]["bibliography"]
+    fetch = next(s for s in steps if s.get("name") == "Fetch the pull request's base")
+    assert fetch["env"]["BASE"] == "${{ github.event.pull_request.base.sha }}"
+    run = next(s for s in steps if s.get("name") == "Check the bibliography")
+    assert 'tools/bib-merge --check-pr --base "$BASE"' in run["run"]
+    assert "${{" not in run["run"] and "${{" not in fetch["run"]
 
 
-def test_keys_equal_when_case_is_ignored_fail_the_check(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("SMITH2000", SMITH))
-    res = repo.bib_merge("--write")
-    assert res.returncode == 2
-    assert "[refused] Smith2000: equal to `SMITH2000` when case is ignored" in res.stdout, res.stdout
-    assert "[refused] SMITH2000: equal to `Smith2000` when case is ignored" in res.stdout
-    assert "Traceback" not in res.stderr
-
-
-def test_what_is_reported_but_not_failed(make_repo):
-    text = (
-        entry("Szoke2022", [("author", "{Sz{\\H{o}}ke, B{\\'a}lint and {{Ernst \\& Young}}}"), ("title", "{\\emph{Robust} Estimation}"), ("journal", "{JET}"), ("year", "{2022}")])
-        + entry("CS1988", [("author", "{John Y. Campbell, Robert J. Shiller}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1988}")])
-        + entry("DL1991", [("author", "{De Long, J. Bradford}"), ("title", "{T}"), ("journal", "{J}"), ("year", "{1991}")])
-    )
-    repo = repo_with(make_repo, text, "")
-    res = repo.bib_merge("--write")
-    assert res.returncode == 0, res.stdout
-    assert "[info:latex-escape] Szoke2022" in res.stdout
-    assert "[info:style-name] CS1988" in res.stdout and "DL1991" not in res.stdout.split("[info:unused]")[0]
-
-
-def test_a_series_with_a_bibliography_outside_the_list_is_reported(make_repo):
-    repo = make_repo(["intro", "intermediate", "jax"])
-    repo.bib("intro", entry("Smith2000", SMITH))
-    repo.bib("intermediate", "")
-    repo.bib("jax", entry("Jax2020", SMITH))
-    repo.bib_rulings(SERIES)
-    res = repo.bib_merge("--write")
-    assert res.returncode == 0
-    assert "[info:series-unlisted] jax has a quant-econ.bib" in res.stdout
-
-
-def test_a_consumer_series_is_never_a_source(make_repo):
-    repo = make_repo(["intro", "intermediate", "dp"], consumers=["dp"])
-    repo.bib("intro", entry("Smith2000", SMITH))
-    repo.bib("intermediate", "")
-    repo.bib("dp", entry("Smith2000", SMITH_DOI))  # a consumer's older copy
-    repo.bib_rulings(["intro", "intermediate", "dp"])
-    res = repo.bib_merge("--write")
-    assert res.returncode == 2 and "sync/bib.yml: `series` lists consumer series (class: consumer in sync/manifest.yml): dp;" in res.stderr, res.stderr
-
-    # Left out of the list, its bibliography is ignored, and not reported as unlisted.
-    repo.bib_rulings(SERIES)
-    res = repo.bib_merge("--write")
-    assert res.returncode == 0, res.stdout
-    assert "series-unlisted" not in res.stdout
-    assert "doi" not in body(repo)
-
-
-def test_bib_merge_skips_a_marked_series(make_repo, upstreams, fake_uv):
-    # A cut-over series is no longer synced: --reconstruct leaves its mirror
-    # alone, and what is left of it is not read for unused keys or reported
-    # as an unlisted bibliography.
-    repo = make_repo(["intro", "intermediate", "jax"])
-    bibs = {"intro": entry("Smith2000", SMITH) + entry("Jax2020", SMITH), "intermediate": ""}
-    for series, text in bibs.items():
-        repo.bib(series, text)
-    repo.bib("jax", entry("Jax2020", SMITH))
-    repo.mirror_file("jax", "jax_intro.md", "See {cite}`Jax2020`.\n")
-    repo.bib_rulings(SERIES)
-    repo.pool("lake.md").write_text("See {cite}`Smith2000`.\n", encoding="utf-8")
-    res = repo.bib_merge("--write")
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert "[info:series-unlisted] jax has a quant-econ.bib" in res.stdout
-    assert "[info:unused]" not in res.stdout  # jax's lecture cites Jax2020
-
-    pins = {s: upstreams.commit(s, {"lectures/_static/quant-econ.bib": text}) for s, text in bibs.items()}
-    repo.write_state({**pins, "jax": repo.pin("jax")})
-    repo.write_manifest(marks={"jax": {"date": "2026-12-10", "pin": repo.pin("jax")}})
-    env, log = fake_uv
-
-    res = repo.run("bib-merge", "--reconstruct", env={**upstreams.env, **env})
-
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert log.read_text().split()[-2:] == ["intro", "intermediate"]
-    assert "series-unlisted" not in res.stdout
-    assert "[info:unused]" in res.stdout and "Jax2020" in res.stdout
-
-
-def test_the_report_goes_to_stdout_and_the_check_to_stderr(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), entry("Smith2000", SMITH_DOI))
-    res = repo.bib_merge("--report")
-    assert res.stdout.startswith("## Bibliography conflicts (1)")
-    assert "### `Smith2000`: refused:" in res.stdout and "| doi | — | `10.1/abc` | · |" in res.stdout
-    assert "[refused] Smith2000" in res.stderr and "[refused]" not in res.stdout
-
-
-def test_the_equivalence_check_names_an_entry_pybtex_reads_differently(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Jones2001", SMITH), "")
-    loader = importlib.machinery.SourceFileLoader("bib_merge_under_test", str(repo.root / "tools" / "bib-merge"))
-    spec = importlib.util.spec_from_loader("bib_merge_under_test", loader)
-    tool = importlib.util.module_from_spec(spec)
-    loader.exec_module(tool)
-    series, rulings, rulings_digest = tool.load_rulings()
-    copies, inputs, sources, _ = tool.collect_copies(series)
-    merge = tool.Merge(series, rulings, copies, {})
-    text = tool.render(merge.entries, inputs, rulings_digest)
-    assert tool.equivalence_findings(text, merge, sources) == []
-    tampered = text.replace("{Smith, Jane}", "{Smith, J.}", 1)
-    assert tool.equivalence_findings(tampered, merge, sources) == [
-        "Jones2001: pybtex reads the merged entry differently from intro's copy in author"
-    ]
-
-
-def test_a_citation_the_coming_refresh_removes_is_not_a_failure_of_the_check(make_repo):
-    # A series drops a citation and its entry in one commit. Until the
-    # refresh runs, the pool copy still cites the key (QuantEcon/lectures#41).
-    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Hog1938", SMITH), "")
-    repo.lecture("intro", "cobweb", "# Cobweb\n\nSee {cite}`Hog1938` and {cite:t}`Smith2000`.\n")
-    assert repo.promote("cobweb").returncode == 0
-    assert repo.bib_merge("--write").returncode == 0
-
-    repo.lecture("intro", "cobweb", "# Cobweb\n\nSee {cite:t}`Smith2000`.\n")
-    repo.bib("intro", entry("Smith2000", SMITH))
-    repo.move_pin("intro")
-
-    # Checked on its own, with no refresh to follow, it is a failure.
-    res = repo.bib_merge()
-    assert res.returncode == 2
-    assert "[closure] Hog1938" in res.stdout
-
-    # The nightly check, which a refresh follows: a refresh is needed, and
-    # nothing has failed.
-    res = repo.bib_merge("--refresh-follows")
-    assert res.returncode == 1, res.stdout
-    assert "[closure]" not in res.stdout
-    assert "[info:closure-pending] Hog1938: cited by cobweb.md but not in the merged file" in res.stdout
-    assert "[refresh]" in res.stdout
-
-    # A write before the refresh would leave the pool citing a key it lacks.
-    res = repo.bib_merge("--write", "--refresh-follows")
-    assert res.returncode == 2
-    assert "[closure] Hog1938: cited by cobweb.md but not in the merged file" in res.stdout
-
-    # The refresh, then the write, settle it.
-    assert repo.promote("--refresh").returncode == 0
-    res = repo.bib_merge("--write")
-    assert res.returncode == 0, res.stdout
-    assert "Hog1938" not in merged(repo)
-
-
-def test_a_dropped_entry_a_lecture_still_cites_upstream_fails_the_check(make_repo):
-    repo = repo_with(make_repo, entry("Smith2000", SMITH) + entry("Hog1938", SMITH), "")
-    repo.lecture("intro", "cobweb", "# Cobweb\n\nSee {cite}`Hog1938`.\n")
-    assert repo.promote("cobweb").returncode == 0
-    assert repo.bib_merge("--write").returncode == 0
-
-    repo.bib("intro", entry("Smith2000", SMITH))
-    repo.move_pin("intro")
-
-    res = repo.bib_merge("--refresh-follows")
-    assert res.returncode == 2
-    assert "[closure] Hog1938: cited by cobweb.md but not in the merged file" in res.stdout
-
-    # An unreadable ledger excuses nothing.
-    repo.lecture("intro", "cobweb", "# Cobweb\n")
-    repo.ledger_path.write_text("lectures/cobweb.md: intro\n", encoding="utf-8")
-    res = repo.bib_merge("--refresh-follows")
-    assert res.returncode == 2
-    assert "[closure] Hog1938" in res.stdout and "Traceback" not in res.stderr
-
-
-def test_a_citation_the_pool_alone_dropped_from_the_bibliography_is_not_excused(make_repo):
-    # The canonical copy has not moved, so no refresh is coming for it.
-    repo = repo_with(make_repo, entry("Smith2000", SMITH), "")
-    repo.lecture("intro", "cobweb", "# Cobweb\n\nSee {cite:t}`Smith2000`.\n")
-    assert repo.promote("cobweb").returncode == 0
-    assert repo.bib_merge("--write").returncode == 0
-    repo.pool("cobweb.md").write_text("# Cobweb\n\nSee {cite}`Typo1`.\n", encoding="utf-8")
-
-    res = repo.bib_merge("--refresh-follows")
-
-    assert res.returncode == 2
-    assert "[closure] Typo1: cited by cobweb.md but not in the merged file" in res.stdout
+def test_the_nightly_writes_the_record_and_lists_what_it_did_and_a_pull_request_only_reports():
+    data, _ = workflow("drift-check.yml")
+    check = next(s for s in data["jobs"]["check"]["steps"] if s.get("id") == "bib")
+    assert "uv run --script tools/bib-merge --reconstruct\n" in check["run"]
+    assert "refresh-follows" not in check["run"]
+    assert "github.event_name != 'pull_request'" in data["jobs"]["bibliography"]["if"]
+    steps = data["jobs"]["refresh"]["steps"]
+    names = [s.get("name") for s in steps]
+    bib = names.index("Import into the bibliography and tidy it")
+    assert names.index("Refresh the pool entries whose canonical source moved") < bib
+    assert "tools/bib-merge --write --summary bib-summary.md" in steps[bib]["run"]
+    opened = steps[names.index("Open or update the refresh pull request")]["run"]
+    assert "git add lectures sync/ledger.yml sync/bib-ledger.yml CODEOWNERS" in opened
+    assert "cat bib-summary.md" in opened
+    assert "-- lectures/_static/quant-econ.bib sync/bib-ledger.yml" in opened
+    assert data["jobs"]["refresh"]["environment"] == "lectures-app"
+    assert data["jobs"]["refresh"]["permissions"] == {"contents": "read"}
