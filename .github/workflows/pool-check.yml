@@ -33,11 +33,23 @@ name: pool-check
 # writes it with the pool; after promoting by hand, `tools/promote --switch`
 # included, run `tools/codeowners --write` and commit it.
 #
+# A fourth job checks the bibliography, lectures/_static/quant-econ.bib,
+# which authors edit by pull request (tools/bib-merge --check-pr,
+# QuantEcon/project-monorepo#163): the head against the pull request's base,
+# failing only on a problem the change introduced (a file or entry it cannot
+# read, a key twice or equal to another but for case, a comment, an entry
+# that breaks the house style's substance or that the nightly tidy could not
+# rewrite as it reads, a cited key with no entry, a ruling sync/bib.yml may
+# not hold), each an annotation on its file and line; a problem already on
+# main, and what the nightly tidy will apply, are notes. It needs no mirror.
+# On a push to main it runs on the whole file, as a backstop: two pull
+# requests each green on its own base can merge into a key twice.
+#
 # Names unique across the published sites needs the mirror, so the
 # drift-check runs that check (drift-check.yml).
 #
-# Pull requests and manual runs only, like tests.yml: a push to a branch
-# triggers nothing. tools/promote is listed because the check finds
+# Pull requests and manual runs, like tests.yml, and a push to main for the
+# bibliography job alone: a push to another branch triggers nothing. tools/promote is listed because the check finds
 # references with promote's parser, and sync/manifest.yml and sync/ledger.yml
 # because a {doc} link's prefix is a series key that holds the lecture;
 # sync/history/ and the manifest because each cut-over series' page-history
@@ -55,10 +67,24 @@ on:
       - 'tools/promote'
       - 'tools/stage-site'
       - 'tools/codeowners'
+      - 'tools/bib-merge'
       - 'sync/manifest.yml'
       - 'sync/ledger.yml'
       - 'sync/history/**'
+      - 'sync/bib.yml'
+      - 'sync/bib-ledger.yml'
       - 'CODEOWNERS'
+      - '.github/workflows/pool-check.yml'
+  # The bibliography's backstop: what a key cites or holds, on main.
+  push:
+    branches: [main]
+    paths:
+      - 'lectures/**'
+      - 'sites/**'
+      - 'tools/bib-merge'
+      - 'sync/manifest.yml'
+      - 'sync/bib.yml'
+      - 'sync/bib-ledger.yml'
       - '.github/workflows/pool-check.yml'
   workflow_dispatch:
 
@@ -67,6 +93,8 @@ permissions:
 
 jobs:
   check:
+    # The pull request's checks; the push to main runs the bibliography's alone.
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -85,3 +113,33 @@ jobs:
       - name: Check CODEOWNERS is the one the ledger and the manifest give
         if: success() || failure()
         run: uv run --script tools/codeowners --check
+
+  bibliography:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      # The check compares the head with the base's tree: only the base
+      # commit is fetched, with no history.
+      - name: Fetch the pull request's base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --depth=1 origin "$BASE"
+
+      - name: Check the bibliography
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            uv run --script tools/bib-merge --check-pr --base "$BASE"
+          else
+            uv run --script tools/bib-merge --check-pr
+          fi

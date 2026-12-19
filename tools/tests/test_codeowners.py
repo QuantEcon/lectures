@@ -567,7 +567,7 @@ def test_the_refresh_writes_it_with_the_pool():
     opened = names.index("Open or update the refresh pull request")
     assert i < opened
     script = steps[opened]["run"]
-    assert "git add lectures sync/ledger.yml CODEOWNERS" in script
+    assert "git add lectures sync/ledger.yml sync/bib-ledger.yml CODEOWNERS" in script
     # A refresh whose only change is CODEOWNERS is titled as one, not as the bibliography's.
     assert "owners=$(git diff --cached --name-only -- CODEOWNERS | grep -c . || true)" in script
     assert script.index('elif [ "$bib" -gt 0 ]; then') < script.index(

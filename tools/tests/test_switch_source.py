@@ -1126,27 +1126,111 @@ def test_switch_says_a_divergent_copy_had_changed(make_repo):
             "in jax (programming's copy had changed since it was recorded)\n") in res.stdout
 
 
-def test_switch_refuses_a_bibliography_source(make_repo):
-    # R5 (K4): the merged bibliography is still generated from the files of
-    # the series sync/bib.yml lists; a home for a cut-over series' own comes
-    # first (QuantEcon/project-monorepo#163). Another series listed is no bar.
+ALPHA = "@article{Alpha2000,\n  title = {A},\n  journal = {J},\n  year = {2000}\n}\n"
+BETA = "@book{Beta2001,\n  title = {B},\n  publisher = {P},\n  year = {2001}\n}\n"
+
+
+def test_switch_runs_the_bibliographys_cutover_check(make_repo):
+    # R5 (K4): tools/bib-merge --cutover-check passes the series: no key it
+    # holds is held, and the import's record was written from its file at
+    # the pin being frozen (QuantEcon/project-monorepo#163). It runs for
+    # every series, and fails closed.
     repo = promoted(estate(make_repo))
     repo.bib_rulings(["intro", "programming"])
+    repo.bib("intro", ALPHA)
+    repo.bib("programming", ALPHA + BETA)
+    repo.pool("_static/quant-econ.bib").write_text("", encoding="utf-8")
+    assert repo.bib_merge("--write").returncode == 0
+    recorded = repo.pool("_static/quant-econ.bib").read_text(encoding="utf-8")
     before = files(repo)
 
+    # programming's file moved since the import's record was written.
+    repo.bib("programming", ALPHA + BETA.replace("{B}", "{B, revised}"))
     res = repo.promote("--switch", "programming")
-
     assert res.returncode == 1
-    assert res.stderr == (
+    assert res.stderr.startswith(
         "error: programming cannot be switched yet, so nothing was written:\n"
-        "       [sync/bib.yml] lists programming as a source of the merged bibliography, which is still generated "
-        "from the series' own files: once programming is cut over its file would be frozen in its mirror while its "
-        "authors cite new keys in the pool. A home for a cut-over series' bibliography "
-        "(QuantEcon/project-monorepo#163) lands first, and its cutover check with it\n"
+        "       [sync/bib.yml] the bibliography's cutover check refuses programming: its file at the "
+        "pin being frozen (mirror/programming/lectures/_static/quant-econ.bib, digest "
     )
+    assert ("the nightly import has not taken it, or its refresh pull request has not merged. Do what it says "
+            "(tonight's import and its refresh pull request take a series' file; `tools/bib-merge --propose` prints "
+            "a sealed stub for a held key), then switch again\n") in res.stderr
     assert files(repo) == before
+
+    # A key it holds is held: a pull request changed the pool's entry, and
+    # programming's copy moved too.
+    repo.pool("_static/quant-econ.bib").write_text(recorded.replace("{B}", "{B, the pool's}"), encoding="utf-8")
+    assert repo.bib_merge("--write").returncode == 2
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert "`Beta2001` is held for a maintainer: a pull request changed it since the import last took it" in res.stderr
+
+    # Settled: the pool's entry made equal to programming's copy, and the import run.
+    repo.pool("_static/quant-econ.bib").write_text(recorded.replace("{B}", "{B, revised}"), encoding="utf-8")
+    assert repo.bib_merge("--write").returncode == 0
+
+    # Fails closed: a check that exits with anything but 0 or 1 refuses.
+    tool = repo.root / "tools" / "bib-merge"
+    real = tool.read_text(encoding="utf-8")
+    tool.write_text("import sys\nprint('it broke', file=sys.stderr)\nsys.exit(3)\n", encoding="utf-8")
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert ("[sync/bib.yml] the bibliography's cutover check failed (exit 3: it broke): run "
+            "`tools/bib-merge --cutover-check programming` by hand, after `tools/sync`, to see why\n") in res.stderr
+    tool.write_text(real, encoding="utf-8")
+
+    # A sync/bib.yml the check cannot read refuses too, whatever promote
+    # would make of it: `series` not a list, or the file missing.
+    rulings = repo.root / "sync" / "bib.yml"
+    kept = rulings.read_text(encoding="utf-8")
+    snapshot = files(repo)
+    for broken in ("series: programming\nrulings: {}\n", None):
+        if broken is None:
+            rulings.unlink()
+        else:
+            rulings.write_text(broken, encoding="utf-8")
+        res = repo.promote("--switch", "programming")
+        assert res.returncode == 1, res.stdout
+        assert "[sync/bib.yml] the bibliography's cutover check failed (exit 2: " in res.stderr
+        unchanged = lambda fs: {k: v for k, v in fs.items() if k != "sync/bib.yml"}  # noqa: E731
+        assert unchanged(files(repo)) == unchanged(snapshot)
+    rulings.write_text(kept, encoding="utf-8")
+
+    # A series not listed whose mirror holds a bibliography is refused: the
+    # import never read its file.
     repo.bib_rulings(["intro"])
-    assert repo.promote("--switch", "programming").returncode == 0
+    res = repo.bib_merge("--write")
+    assert res.returncode == 0, res.stdout
+    assert ("[info:series-unlisted] programming: its mirror holds mirror/programming/lectures/_static/quant-econ.bib, "
+            "and sync/bib.yml's `series` does not list it") in res.stdout
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 1
+    assert ("the bibliography's cutover check refuses programming: its mirror holds "
+            "mirror/programming/lectures/_static/quant-econ.bib, and sync/bib.yml's `series` does not list it: add "
+            "it to `series`") in res.stderr
+
+    # Listed again and imported: it passes.
+    repo.bib_rulings(["intro", "programming"])
+    assert repo.bib_merge("--write").returncode == 0
+    res = repo.promote("--switch", "programming")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_the_cutover_check_that_cannot_run_refuses(make_repo, monkeypatch):
+    # R5 fails closed in-process too: a check that cannot be started, and
+    # one with neither pybtex nor uv to run it, are refusals.
+    promote = load_promote(promoted(estate(make_repo)))
+    monkeypatch.setattr(promote.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no such file")))
+    assert promote.bib_cutover_problem("programming") == (
+        "the bibliography's cutover check could not be started (no such file): run `tools/bib-merge --cutover-check "
+        "programming` by hand, after `tools/sync`, to see why"
+    )
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None)
+    monkeypatch.setattr(promote.shutil, "which", lambda name, *a, **k: None)
+    assert promote.bib_cutover_problem("programming").startswith(
+        "the bibliography's cutover check cannot run here (no uv, and no pybtex): run `tools/bib-merge"
+    )
 
 
 TOC_COMMAND = ("`tools/promote --toc programming` with the refresh's exclusions (`--exclude $PROMOTE_EXCLUDE`, from "

@@ -72,7 +72,7 @@ other record, and its toc watch goes; it refuses, writing nothing, while
 ``sync/canonical.yml`` names the series, a lecture or file it holds has a
 change the pool has not taken (or the pool's copy was edited by hand), a
 shared file has no other series at the pool's version, the series feeds
-the merged bibliography, or its toc is not the one ``sync/toc.yml`` records
+the bibliography and fails its cutover check, or its toc is not the one ``sync/toc.yml`` records
 or lists a lecture the pool lacks. No file in ``lectures/`` changes. Run
 again, it changes nothing while the series' pin is the mark's; if the pin
 moved after the switch (a sync before the cutover pull request merged), it
@@ -2902,6 +2902,40 @@ def old_paths_with(meta, series, rows):
     return kept
 
 
+def bib_cutover_problem(series):
+    """None when ``tools/bib-merge --cutover-check SERIES`` passes the series
+    (exit 0); otherwise why not, with what to do next. It fails closed: a
+    check that cannot be started, or that exits with anything but 0 or 1, is
+    a refusal too. bib-merge needs bibtexparser and pybtex: it runs with this
+    interpreter when it has them (the tests), and through ``uv run --script``
+    otherwise, as this tool itself is run."""
+    import importlib.util
+
+    tool = SCRIPT_PATH.parent / "bib-merge"
+    by_hand = f"run `tools/bib-merge --cutover-check {series}` by hand, after `tools/sync`, to see why"
+    if all(importlib.util.find_spec(m) for m in ("bibtexparser", "pybtex")):
+        cmd = [sys.executable, str(tool), "--cutover-check", series]
+    elif shutil.which("uv"):
+        cmd = ["uv", "run", "--quiet", "--script", str(tool), "--cutover-check", series]
+    else:
+        return f"the bibliography's cutover check cannot run here (no uv, and no pybtex): {by_hand}"
+    try:
+        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
+    except OSError as exc:
+        return f"the bibliography's cutover check could not be started ({exc}): {by_hand}"
+    if proc.returncode == 0:
+        return None
+    if proc.returncode == 1:
+        found = [line.strip()[2:] for line in proc.stdout.splitlines() if line.strip().startswith("- ")]
+        return (
+            f"the bibliography's cutover check refuses {series}: {'; '.join(found) or proc.stdout.strip()}. "
+            "Do what it says (tonight's import and its refresh pull request take a series' file; "
+            "`tools/bib-merge --propose` prints a sealed stub for a held key), then switch again"
+        )
+    last = (proc.stderr.strip().splitlines() or proc.stdout.strip().splitlines() or ["no output"])[-1]
+    return f"the bibliography's cutover check failed (exit {proc.returncode}: {last}): {by_hand}"
+
+
 def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_state, canonical_map,
                   order, considered, consumers, dry_run, accept_pin) -> int:
     """``--switch SERIES`` for a series that owns lectures (a source series):
@@ -2923,10 +2957,14 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
     * (R4) each file canonical in it that a lecture from another series
       still uses is held at the pool's version by another series it is
       recorded in: its canonical moves to the first such, in manifest order;
-    * (R5) the series feeds no bibliography (``sync/bib.yml``'s ``series``):
-      the merged bibliography is still generated from the series' files,
-      and a cut-over series' file would be frozen in its mirror
-      (QuantEcon/project-monorepo#163);
+    * (R5) the bibliography's cutover check, ``tools/bib-merge
+      --cutover-check`` (QuantEcon/project-monorepo#163), passes the series:
+      for one that feeds the bibliography (``sync/bib.yml``'s ``series``), no
+      key it holds is held for a maintainer, and ``sync/bib-ledger.yml`` was
+      written from its file at the pin being frozen, so no change in it is
+      left untaken once its mirror stops moving; one not listed must hold no
+      file in its mirror. It runs for every series, and fails closed: if it
+      cannot run, or exits with anything but its pass, the switch refuses;
     * (R6) the series' toc at its pin is the one ``sync/toc.yml`` records
       (no outstanding ``toc-changed``), and every lecture it lists is in the
       pool (no ``toc-unpromoted``) as the series' own: canonical in it, or
@@ -3294,16 +3332,12 @@ def switch_source(series, marks, state, ledger_lectures, ledger_assets, toc_stat
                 "`asset-edited`), and the switch would make the edit the pool's unseen: revert it",
             ))
 
-    # R5: the merged bibliography is still generated from the series' files.
-    bib = load_yaml(BIB_RULINGS_PATH) or {}
-    if isinstance(bib.get("series"), list) and series in bib["series"]:
-        reasons.append((
-            BIB_RULINGS_PATH.relative_to(REPO_ROOT).as_posix(),
-            f"lists {series} as a source of the merged bibliography, which is still generated from the series' "
-            f"own files: once {series} is cut over its file would be frozen in its mirror while its authors cite "
-            "new keys in the pool. A home for a cut-over series' bibliography (QuantEcon/project-monorepo#163) "
-            "lands first, and its cutover check with it",
-        ))
+    # R5: the bibliography's cutover check passes the series. It runs for
+    # every series: it alone reads sync/bib.yml, and passes one that feeds
+    # nothing, so a sync/bib.yml it cannot read refuses the switch.
+    problem = bib_cutover_problem(series)
+    if problem:
+        reasons.append((BIB_RULINGS_PATH.relative_to(REPO_ROOT).as_posix(), problem))
 
     # R6: the series' toc at its pin is the one sync/toc.yml records, and
     # every lecture it lists is in the pool as its own (canonical in it, or
