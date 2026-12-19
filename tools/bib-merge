@@ -73,9 +73,10 @@ For each key whose copies in the live series are not the ones recorded:
   record stay as they are, and the run is red until a maintainer settles it
   (a ruling that seals the copy, or a pull request that makes the pool's
   entry equal to it);
-* **removed**: a key no live series holds any more, whose pool entry the
-  import wrote and the pool has not changed, and that no pool lecture or
-  site page cites, leaves the pool. Otherwise it is **kept**, the pool's own.
+* **removed**: a key no live series holds any more, whose pool entry is
+  still the copy the series that dropped it fed (no pull request, ruling or
+  other series has changed it since), and that no pool lecture or site page
+  cites, leaves the pool. Otherwise it is **kept**, the pool's own.
 
 A ruling (``sync/bib.yml``) is ``because`` (why, with its source) and
 ``seal`` (each series' copy, by digest, when the owner ruled). It settles a
@@ -1089,6 +1090,9 @@ class Nightly:
                     reasons.append("a pool lecture or site page cites it")
                 if pool_entry is not None and pool_now != pool_rec:
                     reasons.append("a pull request changed it")
+                elif pool_entry is not None and not any(before.get(s) == pool_rec for s in dropped):
+                    reasons.append(f"its entry is not the copy {shown(dropped)} fed it (a pull request, a ruling or "
+                                   "another series had changed it)")
                 if pool_entry is None:
                     self.event("removed", key, f"dropped by {shown(dropped)}; a pull request had removed it already")
                 elif reasons:
@@ -1495,13 +1499,16 @@ def run_cutover_check(series_key):
             print(f"  - {UNLISTED.format(path=series_bib(series_key).relative_to(ROOT))}, and cut over once its refresh "
                   "pull request has merged")
             return 1
-        if series_key not in series:
-            print(f"bib-merge --cutover-check {series_key}: it feeds no bibliography (sync/bib.yml's `series`, and no "
-                  "file in its mirror)")
+        if series_key in manifest_consumers():
+            print(f"bib-merge --cutover-check {series_key}: it is a consumer series (class: consumer in "
+                  "sync/manifest.yml), never a bibliography source")
             return 0
-        fed = fed_series(series)
-        if series_key not in fed:
+        if series_key in manifest_marked():
             print(f"bib-merge --cutover-check {series_key}: it is marked cut over and feeds nothing")
+            return 0
+        if series_key not in series:
+            print(f"bib-merge --cutover-check {series_key}: sync/bib.yml's `series` does not list it, and its mirror "
+                  "holds no bibliography")
             return 0
         run = nightly(series, rulings)
     except (Refused, ConfigError) as exc:

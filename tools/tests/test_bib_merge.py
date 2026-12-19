@@ -418,6 +418,44 @@ def test_dropped_and_removed(fed, tmp_path):
     assert "Jones2001" not in body(fed) and "Jones2001" not in record(fed)["keys"]
 
 
+def test_a_drop_removes_an_entry_only_while_it_is_what_the_series_fed(make_repo, tmp_path):
+    # Both hold K; a pull request changes it; intermediate drops it, then
+    # intro: kept, the pool's own, as the entry is not the copy intro fed.
+    repo = repo_with(make_repo, entry("K", SMITH), entry("K", SMITH))
+    assert night(repo, tmp_path)[0].returncode == 0
+    set_pool_entry(repo, "K", entry("K", SMITH[:1] + [("title", "{A Title, Corrected}")] + SMITH[2:]))
+    repo.bib("intermediate", "")
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 0, res.stdout
+    repo.bib("intro", "")
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Kept as the pool's own") == ["K"]
+    assert "its entry is not the copy intro fed it" in summary
+    assert "A Title, Corrected" in body(repo)
+    # No edit: dropped by one, then the other, it is removed.
+    repo = repo_with(make_repo, entry("K", SMITH), entry("K", SMITH))
+    assert night(repo, tmp_path)[0].returncode == 0
+    repo.bib("intermediate", "")
+    assert night(repo, tmp_path)[0].returncode == 0
+    repo.bib("intro", "")
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Removed") == ["K"] and "@article{K," not in body(repo)
+    # intro corrects K and drops it; intermediate, whose copy is older than
+    # the entry, drops it later: kept.
+    repo = repo_with(make_repo, entry("K", SMITH), entry("K", SMITH))
+    assert night(repo, tmp_path)[0].returncode == 0
+    repo.bib("intro", entry("K", SMITH_DOI))
+    assert night(repo, tmp_path)[0].returncode == 0
+    repo.bib("intro", "")
+    assert night(repo, tmp_path)[0].returncode == 0
+    repo.bib("intermediate", "")
+    res, summary = night(repo, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Kept as the pool's own") == ["K"] and "10.1/abc" in body(repo)
+
+
 def test_dropped_and_kept_while_a_pool_lecture_cites_it(fed, tmp_path):
     # What --refresh-follows was for: a series drops a key, and a pool
     # lecture still cites it. The key stays, the pool's own.
@@ -548,6 +586,19 @@ def test_a_series_corrects_an_entry_twice_while_another_lags(fed, tmp_path):
     assert section(summary, "Updated") == ["Smith2000"] and "volume  = {68}" in body(fed)
 
 
+def test_two_series_making_one_correction_is_taken_if_one_fed_the_entry(fed, tmp_path):
+    # After intro's correction, intro's copy is the pool's entry and
+    # intermediate's is not; both then make the same change: taken.
+    intro_adds_a_doi(fed)
+    assert night(fed, tmp_path)[0].returncode == 0
+    both = entry("Smith2000", SMITH_DOI + [("volume", "{68}")])
+    fed.bib("intro", both + entry("Jones2001", JONES))
+    fed.bib("intermediate", both)
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    assert section(summary, "Updated") == ["Smith2000"] and "volume  = {68}" in body(fed)
+
+
 def test_two_series_disagreeing_on_different_nights_is_held(fed, tmp_path):
     intro_adds_a_doi(fed)
     res, _ = night(fed, tmp_path)
@@ -612,6 +663,29 @@ def test_a_copy_that_breaks_the_house_style_is_held_not_added(fed, tmp_path):
     assert section(summary, "Held, for a maintainer") == ["Bad2001"]
     assert "intro's copy cannot be taken: it breaks the house style (@article needs `journal` (rule 2))" in summary
     assert "Bad2001" not in body(fed) and "[style]" not in res.stdout
+
+
+def test_a_consumer_or_a_cut_over_series_is_never_unlisted(make_repo, tmp_path):
+    # dp (a consumer) and jax (cut over) hold files and are not listed: no
+    # notice, and their cutover checks pass. programming, listed nowhere and
+    # holding a file, is noted and refused until its file goes.
+    repo = make_repo(["intro", "intermediate", "programming", "dp", "jax"], consumers=("dp",))
+    repo.write_manifest(consumers=("dp",), marks={"jax": {"date": "2026-12-10", "pin": repo.pin("jax")}})
+    for series in ("intro", "intermediate", "programming", "dp", "jax"):
+        repo.bib(series, entry("Smith2000", SMITH))
+    repo.bib_rulings(SERIES)
+    repo.pool("_static").mkdir(parents=True, exist_ok=True)
+    repo.pool("_static/quant-econ.bib").write_text(HEADER, encoding="utf-8")
+    res = repo.bib_merge()
+    assert re.findall(r"^\[info:series-unlisted\] (\w+):", res.stdout, re.M) == ["programming"], res.stdout
+    res = repo.bib_merge("--cutover-check", "dp")
+    assert res.returncode == 0 and "it is a consumer series" in res.stdout, res.stdout
+    res = repo.bib_merge("--cutover-check", "jax")
+    assert res.returncode == 0 and "it is marked cut over" in res.stdout, res.stdout
+    assert repo.bib_merge("--cutover-check", "programming").returncode == 1
+    (repo.root / "mirror" / "programming" / "lectures" / "_static" / "quant-econ.bib").unlink()
+    res = repo.bib_merge("--cutover-check", "programming")
+    assert res.returncode == 0 and "its mirror holds no bibliography" in res.stdout, res.stdout
 
 
 @pytest.mark.parametrize("ledger", ["- a\n- b\n", "keys: [1]\n", "files: {intro: zz}\n", "{{{"])
