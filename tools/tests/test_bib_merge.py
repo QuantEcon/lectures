@@ -431,6 +431,22 @@ def test_dropped_and_kept_while_a_pool_lecture_cites_it(fed, tmp_path):
     assert "[closure]" not in res.stdout
 
 
+def test_a_drop_does_not_settle_a_pull_requests_change(fed, tmp_path):
+    # A pull request changes Smith2000 and intermediate drops it; intro, which
+    # still holds it, corrects its copy a night later: held, not taken over
+    # the pull request's change. A drop is not agreement.
+    corrected = entry("Smith2000", SMITH[:1] + [("title", "{A Title, Corrected}")] + SMITH[2:])
+    set_pool_entry(fed, "Smith2000", corrected)
+    fed.bib("intermediate", "")
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 0, res.stdout
+    fed.bib("intro", entry("Smith2000", SMITH_DOI) + entry("Jones2001", JONES))
+    res, summary = night(fed, tmp_path)
+    assert res.returncode == 2, res.stdout
+    assert section(summary, "Held, for a maintainer") == ["Smith2000"]
+    assert "A Title, Corrected" in body(fed) and "10.1/abc" not in body(fed)
+
+
 def test_dropped_and_kept_when_the_pool_changed_it(fed, tmp_path):
     set_pool_entry(fed, "Jones2001", entry("Jones2001", JONES + [("volume", "{3}")]))
     fed.bib("intro", entry("Smith2000", SMITH))

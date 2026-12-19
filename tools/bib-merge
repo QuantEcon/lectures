@@ -1043,7 +1043,10 @@ class Nightly:
                     continue
                 for s in incoming:
                     self.event("converged", key, f"{s}'s copy now equals the pool's entry")
-                take(pool_now)
+                # The import takes account of the pull request's change only
+                # once every copy equals it: while one differs (a drop is not
+                # agreement), a later change to that copy is held.
+                take(pool_now if all(now[s] == pool_now for s in self.fed if s in now) else pool_rec)
             if dropped and not now:
                 self.record["keys"].pop(key, None)
                 reasons = []
