@@ -386,6 +386,44 @@ def fake_uv(tmp_path):
 
 
 @pytest.fixture
+def run_script(tmp_path):
+    """``run_script(script, cwd, env)`` -> ``(result, outputs)``: a workflow
+    step's ``run:`` as GitHub runs it (``bash -eo pipefail``) in ``cwd``,
+    with a ``uv`` first on PATH that runs ``uv run --script TOOL ARGS`` as
+    ``python TOOL ARGS``, offline, and its own ``RUNNER_TEMP``,
+    ``GITHUB_OUTPUT`` and ``GITHUB_STEP_SUMMARY``. No ``GITHUB_*`` of the
+    tests job's own reaches it; ``result.stdout`` holds stderr too."""
+    bin_dir = tmp_path / "step-bin"
+    bin_dir.mkdir()
+    (bin_dir / "uv").write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "assert args[:2] == ['run', '--script'], args\n"
+        "os.execv(sys.executable, [sys.executable, *args[2:]])\n", encoding="utf-8")
+    (bin_dir / "uv").chmod(0o755)
+    count = {"n": 0}
+
+    def run(script, cwd, env=None):
+        count["n"] += 1
+        where = tmp_path / f"step-{count['n']}"
+        (where / "temp").mkdir(parents=True)
+        (where / "output").write_text("", encoding="utf-8")
+        (where / "step.sh").write_text(script, encoding="utf-8")
+        full = {**{k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GIT_CONFIG_"))},
+                **(env or {}), "RUNNER_TEMP": str(where / "temp"), "GITHUB_OUTPUT": str(where / "output"),
+                "GITHUB_STEP_SUMMARY": str(where / "summary.md"),
+                "PATH": os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])}
+        res = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", str(where / "step.sh")], env=full,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(cwd))
+        outputs = dict(line.split("=", 1) for line in (where / "output").read_text(encoding="utf-8").splitlines()
+                       if "=" in line)
+        return res, outputs
+
+    return run
+
+
+@pytest.fixture
 def make_repo(tmp_path):
     """``make_repo(series, consumers=())`` -> a ScratchRepo; ``series`` is the
     manifest order (= dedup priority)."""
