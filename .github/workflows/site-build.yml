@@ -392,9 +392,14 @@ jobs:
       # request is compared with its base, a push with the build found
       # above. A pull request's base is the merge commit's first parent,
       # which the checkout holds (fetch-depth: 2): main as this run merged
-      # the head with it, not the event's pull_request.base.sha, which
-      # GitHub does not move as main moves, so that what landed on main
-      # since would be read as the pull request's change. The schedule and a
+      # the head with it, so the base of the tree under test by
+      # construction. Not the event's pull_request.base.sha, which is not
+      # guaranteed to be the merge's base: against a base behind it, what
+      # landed on main since would be read as the pull request's change.
+      # The checkout must be that merge commit, its second parent the pull
+      # request's head (were it the head itself, its first parent would be
+      # the pull request's commit before, and the last commit alone would
+      # be read): if it is not, every site is built. The schedule and a
       # manual run take every site, and so does a base that cannot be found
       # or fetched. The diff is of two trees, so a push's base is fetched
       # alone, with no history. --no-renames lists a renamed
@@ -405,6 +410,7 @@ jobs:
         id: affected
         env:
           EVENT: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           LAST_GOOD: ${{ steps.last.outputs.sha }}
           CALLED_SITES: ${{ inputs.sites }}
           PURPOSE: ${{ inputs.purpose }}
@@ -422,8 +428,12 @@ jobs:
               why="the sites the caller names (purpose: ${PURPOSE:-publish})" ;;
             pull_request)
               base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}') || base=""
+              merged=$(git rev-parse --verify --quiet 'HEAD^2^{commit}') || merged=""
+              if [ -z "$merged" ] || [ "$merged" != "$PR_HEAD" ]; then
+                base=""
+              fi
               held=1
-              why="every site: the pull request's base, the merge commit's first parent, is not in the checkout" ;;
+              why="every site: the checkout is not the pull request's merge commit (main first, then its head), so its base cannot be told" ;;
             push)
               base=$LAST_GOOD
               why="every site: no build on main that succeeded can be read" ;;

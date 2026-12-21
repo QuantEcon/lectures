@@ -1124,7 +1124,8 @@ def test_a_pull_request_is_checked_against_its_base_and_main_on_every_push():
     assert "base.sha" not in str(data["jobs"]["bibliography"])
     assert not any("git fetch" in s.get("run", "") for s in steps)
     run = bibliography_step()
-    assert run["env"] == {"EVENT": "${{ github.event_name }}"}
+    assert run["env"] == {"EVENT": "${{ github.event_name }}", "PR_HEAD": "${{ github.event.pull_request.head.sha }}"}
+    assert "merged=$(git rev-parse --verify --quiet 'HEAD^2^{commit}')" in run["run"]
     assert "base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}')" in run["run"]
     assert 'tools/bib-merge --check-pr --base "$base"' in run["run"]
     assert "${{" not in run["run"]
@@ -1141,7 +1142,8 @@ def merged(pr):
     main when the pull request was opened (what the event's base.sha still
     names); main has since gained Ng2026 twice, a problem of its own; the
     pull request adds an unrelated, good entry; and HEAD is the merge of
-    the two, main first. Returns (repo, opened, main)."""
+    the two, main first. Returns (repo, opened, main, head), ``head`` the
+    pull request's (the event's head.sha)."""
     repo, opened = pr
     add_to_pool(repo, NEW + "\n" + NEW)
     main = commit(repo, "main, since: a key twice")
@@ -1149,20 +1151,20 @@ def merged(pr):
     path = repo.pool("_static/quant-econ.bib")
     path.write_text(path.read_text(encoding="utf-8").replace(
         HEADER, HEADER + "\n" + entry("Other2027", JONES[:2] + [("journal", "{J}"), ("year", "{2027}")]), 1), encoding="utf-8")
-    commit(repo, "the pull request")
+    head = commit(repo, "the pull request")
     git(repo, "checkout", "-q", "main")
     git(repo, *GIT_ID, "merge", "-q", "--no-ff", "-m", "the merge commit", "change")
-    assert git(repo, "rev-parse", "HEAD^1").strip() == main
-    return repo, opened, main
+    assert git(repo, "rev-parse", "HEAD^1", "HEAD^2").split() == [main, head]
+    return repo, opened, main, head
 
 
 def test_a_problem_that_landed_on_main_since_the_pull_request_opened_is_not_its_own(merged, run_script):
-    repo, opened, main = merged
-    # Against the base the event names, the check blames the pull request ...
+    repo, opened, main, head = merged
+    # Against a base behind the merge's, the check blames the pull request ...
     res, errors, _ = check(repo, opened)
     assert res.returncode == 1 and any("`Ng2026` is in the file 2 times" in e for e in errors)
     # ... so the step reads the merge commit's first parent, whatever the event holds.
-    env = {"EVENT": "pull_request", "BASE": opened, "GITHUB_ACTIONS": "false"}
+    env = {"EVENT": "pull_request", "BASE": opened, "PR_HEAD": head, "GITHUB_ACTIONS": "false"}
     res, _ = run_script(bibliography_step()["run"], repo.root, env)
     assert res.returncode == 0, res.stdout
     assert f"bib-merge --check-pr against {main[:12]}: 0 problem(s) the change introduced" in res.stdout
@@ -1170,8 +1172,8 @@ def test_a_problem_that_landed_on_main_since_the_pull_request_opened_is_not_its_
 
 
 def test_the_step_still_fails_what_the_pull_request_introduces_and_a_checkout_without_the_base(merged, run_script, tmp_path):
-    repo, opened, _ = merged
-    env = {"EVENT": "pull_request", "BASE": opened, "GITHUB_ACTIONS": "false"}
+    repo, opened, _, head = merged
+    env = {"EVENT": "pull_request", "BASE": opened, "PR_HEAD": head, "GITHUB_ACTIONS": "false"}
     add_to_pool(repo, entry("Bad2028", [("title", "{New}"), ("year", "{2028}")]))
     res, _ = run_script(bibliography_step()["run"], repo.root, env)
     assert res.returncode == 1 and "error: " in res.stdout and "Bad2028: @article needs `journal`" in res.stdout
@@ -1180,13 +1182,37 @@ def test_the_step_still_fails_what_the_pull_request_introduces_and_a_checkout_wi
     git(repo, "checkout", "-q", "--orphan", "alone")
     commit(repo, "no parent")
     res, _ = run_script(bibliography_step()["run"], repo.root, env)
-    assert res.returncode == 2 and "::error::the pull request's base" in res.stdout
+    assert res.returncode == 2 and "::error::the checkout is not the pull request's merge commit" in res.stdout
     assert "bib-merge --check-pr" not in res.stdout
 
 
+def test_a_checkout_of_the_pull_request_s_head_is_an_error_not_a_check_of_its_last_commit(merged, run_script):
+    """Were the checkout given ``ref:`` the pull request's head, HEAD^1 would
+    exist: the pull request's commit before, so that a second commit would be
+    checked against the first, and what the first introduced never."""
+    repo, opened, _, _ = merged
+    git(repo, "checkout", "-q", "change")
+    add_to_pool(repo, entry("Bad2028", [("title", "{New}"), ("year", "{2028}")]))
+    first = commit(repo, "the pull request's second commit: a problem of its own")
+    add_to_pool(repo, entry("Fine2029", JONES[:2] + [("journal", "{J}"), ("year", "{2029}")]))
+    head = commit(repo, "its third: fine")
+    # Read against its first parent, the head is green: the problem is "already on the base".
+    res, errors, _ = check(repo, first)
+    assert res.returncode == 0 and errors == []
+    for event_head in (head, ""):
+        env = {"EVENT": "pull_request", "BASE": opened, "PR_HEAD": event_head, "GITHUB_ACTIONS": "false"}
+        res, _ = run_script(bibliography_step()["run"], repo.root, env)
+        assert res.returncode == 2 and "::error::the checkout is not the pull request's merge commit" in res.stdout
+        assert "bib-merge --check-pr" not in res.stdout
+    # Nor a merge commit of some other head.
+    git(repo, "checkout", "-q", "main")
+    env = {"EVENT": "pull_request", "BASE": opened, "PR_HEAD": head, "GITHUB_ACTIONS": "false"}
+    assert run_script(bibliography_step()["run"], repo.root, env)[0].returncode == 2
+
+
 def test_a_push_to_main_still_checks_the_whole_file(merged, run_script):
-    repo, _, _ = merged
-    res, _ = run_script(bibliography_step()["run"], repo.root, {"EVENT": "push", "GITHUB_ACTIONS": "false"})
+    repo, _, _, _ = merged
+    res, _ = run_script(bibliography_step()["run"], repo.root, {"EVENT": "push", "PR_HEAD": "", "GITHUB_ACTIONS": "false"})
     assert res.returncode == 1, res.stdout
     assert "bib-merge --check-pr (the whole file): 1 problem(s)" in res.stdout
 

@@ -130,17 +130,25 @@ jobs:
         uses: astral-sh/setup-uv@v6
 
       # A pull request's base is the merge commit's first parent, which the
-      # checkout holds: main as this run merged the head with it. Not the
-      # event's pull_request.base.sha, which GitHub does not move as main
-      # moves: against that, a problem that landed on main since would be
-      # read as the pull request's own (edition-check.yml does the same).
+      # checkout holds: main as this run merged the head with it, so the
+      # base of the tree under test by construction. Not the event's
+      # pull_request.base.sha, which is not guaranteed to be the merge's
+      # base: against a base behind it, a problem that landed on main since
+      # would be read as the pull request's own (edition-check.yml reads
+      # the first parent too). The checkout must be that merge commit, its
+      # second parent the pull request's head: were it the head itself, its
+      # first parent would be the pull request's commit before, and the
+      # check would silently read the last commit alone.
       - name: Check the bibliography
         env:
           EVENT: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           if [ "$EVENT" = "pull_request" ]; then
-            if ! base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}'); then
-              echo "::error::the pull request's base, the merge commit's first parent, is not in the checkout"
+            base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}') || base=""
+            merged=$(git rev-parse --verify --quiet 'HEAD^2^{commit}') || merged=""
+            if [ -z "$base" ] || [ -z "$merged" ] || [ "$merged" != "$PR_HEAD" ]; then
+              echo "::error::the checkout is not the pull request's merge commit (main first, then its head), so its base cannot be told"
               exit 2
             fi
             uv run --script tools/bib-merge --check-pr --base "$base"
