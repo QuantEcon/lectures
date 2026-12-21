@@ -1118,11 +1118,77 @@ def test_a_pull_request_is_checked_against_its_base_and_main_on_every_push():
     assert data["jobs"]["check"]["if"] == "github.event_name != 'push'"
     steps = data["jobs"]["bibliography"]["steps"]
     assert "permissions" not in data["jobs"]["bibliography"]
-    fetch = next(s for s in steps if s.get("name") == "Fetch the pull request's base")
-    assert fetch["env"]["BASE"] == "${{ github.event.pull_request.base.sha }}"
-    run = next(s for s in steps if s.get("name") == "Check the bibliography")
-    assert 'tools/bib-merge --check-pr --base "$BASE"' in run["run"]
-    assert "${{" not in run["run"] and "${{" not in fetch["run"]
+    # The base is the merge commit's first parent, which the checkout holds:
+    # never the event's base.sha, which lags main, and so nothing is fetched.
+    assert steps[0]["with"] == {"fetch-depth": 2, "persist-credentials": False}
+    assert "base.sha" not in str(data["jobs"]["bibliography"])
+    assert not any("git fetch" in s.get("run", "") for s in steps)
+    run = bibliography_step()
+    assert run["env"] == {"EVENT": "${{ github.event_name }}"}
+    assert "base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}')" in run["run"]
+    assert 'tools/bib-merge --check-pr --base "$base"' in run["run"]
+    assert "${{" not in run["run"]
+
+
+def bibliography_step():
+    steps = workflow("pool-check.yml")[0]["jobs"]["bibliography"]["steps"]
+    return next(s for s in steps if s.get("name") == "Check the bibliography")
+
+
+@pytest.fixture
+def merged(pr):
+    """A pull request's checkout, as pool-check.yml's has it: ``opened`` is
+    main when the pull request was opened (what the event's base.sha still
+    names); main has since gained Ng2026 twice, a problem of its own; the
+    pull request adds an unrelated, good entry; and HEAD is the merge of
+    the two, main first. Returns (repo, opened, main)."""
+    repo, opened = pr
+    add_to_pool(repo, NEW + "\n" + NEW)
+    main = commit(repo, "main, since: a key twice")
+    git(repo, "checkout", "-q", "-b", "change", opened)
+    path = repo.pool("_static/quant-econ.bib")
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        HEADER, HEADER + "\n" + entry("Other2027", JONES[:2] + [("journal", "{J}"), ("year", "{2027}")]), 1), encoding="utf-8")
+    commit(repo, "the pull request")
+    git(repo, "checkout", "-q", "main")
+    git(repo, *GIT_ID, "merge", "-q", "--no-ff", "-m", "the merge commit", "change")
+    assert git(repo, "rev-parse", "HEAD^1").strip() == main
+    return repo, opened, main
+
+
+def test_a_problem_that_landed_on_main_since_the_pull_request_opened_is_not_its_own(merged, run_script):
+    repo, opened, main = merged
+    # Against the base the event names, the check blames the pull request ...
+    res, errors, _ = check(repo, opened)
+    assert res.returncode == 1 and any("`Ng2026` is in the file 2 times" in e for e in errors)
+    # ... so the step reads the merge commit's first parent, whatever the event holds.
+    env = {"EVENT": "pull_request", "BASE": opened, "GITHUB_ACTIONS": "false"}
+    res, _ = run_script(bibliography_step()["run"], repo.root, env)
+    assert res.returncode == 0, res.stdout
+    assert f"bib-merge --check-pr against {main[:12]}: 0 problem(s) the change introduced" in res.stdout
+    assert re.search(r"^notice: .*already on the base.*`Ng2026` is in the file 2 times", res.stdout, re.M), res.stdout
+
+
+def test_the_step_still_fails_what_the_pull_request_introduces_and_a_checkout_without_the_base(merged, run_script, tmp_path):
+    repo, opened, _ = merged
+    env = {"EVENT": "pull_request", "BASE": opened, "GITHUB_ACTIONS": "false"}
+    add_to_pool(repo, entry("Bad2028", [("title", "{New}"), ("year", "{2028}")]))
+    res, _ = run_script(bibliography_step()["run"], repo.root, env)
+    assert res.returncode == 1 and "error: " in res.stdout and "Bad2028: @article needs `journal`" in res.stdout
+    # A checkout whose head has no parent cannot tell the base: an error, not a whole-file check.
+    git(repo, "checkout", "-q", "--", ".")
+    git(repo, "checkout", "-q", "--orphan", "alone")
+    commit(repo, "no parent")
+    res, _ = run_script(bibliography_step()["run"], repo.root, env)
+    assert res.returncode == 2 and "::error::the pull request's base" in res.stdout
+    assert "bib-merge --check-pr" not in res.stdout
+
+
+def test_a_push_to_main_still_checks_the_whole_file(merged, run_script):
+    repo, _, _ = merged
+    res, _ = run_script(bibliography_step()["run"], repo.root, {"EVENT": "push", "GITHUB_ACTIONS": "false"})
+    assert res.returncode == 1, res.stdout
+    assert "bib-merge --check-pr (the whole file): 1 problem(s)" in res.stdout
 
 
 def test_the_nightly_writes_the_record_and_lists_what_it_did_and_a_pull_request_only_reports():

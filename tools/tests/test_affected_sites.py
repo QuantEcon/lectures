@@ -296,6 +296,83 @@ def test_the_workflow_builds_every_site_for_a_change_to_the_rule_itself():
     assert "grep -qzxF -e tools/affected-sites -e .github/workflows/site-build.yml" in run
 
 
+@pytest.fixture
+def merged(repo):
+    """A pull request's checkout, as the workflow's has it: ``opened`` is
+    main when the pull request was opened (what the event's base.sha still
+    names); main has since changed intro_only; the pull request changes
+    dp_only; and HEAD is the merge of the two, main first. The repository is
+    its own ``origin``, serving any commit. Returns (repo, opened, main)."""
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    git(repo, "remote", "add", "origin", repo.root.as_uri())
+    opened = commit(repo, "main, when the pull request opened")
+    write(repo.root / "lectures/intro_only.md", "# intro_only\n\nSince.\n")
+    main = commit(repo, "main, since")
+    git(repo, "checkout", "-q", "-b", "change", opened)
+    write(repo.root / "lectures/dp_only.md", "# dp_only\n\nThe pull request's.\n")
+    commit(repo, "the pull request")
+    git(repo, "checkout", "-q", "main")
+    git(repo, *EMAIL, "merge", "-q", "--no-ff", "-m", "the merge commit", "change")
+    assert git(repo, "rev-parse", "HEAD^1").stdout.strip() == main
+    return repo, opened, main
+
+
+def test_a_pull_request_is_compared_with_the_merge_commit_s_first_parent(merged, run_script):
+    repo, opened, main = merged
+    # What the event's base.sha would give: main's own change since, as the pull request's.
+    stale = subprocess.run(["git", "-C", str(repo.root), "diff", "--no-renames", "--name-only", opened, "HEAD"],
+                           capture_output=True, text=True, check=True).stdout.split()
+    assert sites(repo, *stale, base=opened) == ["dp", "intro"]
+    # The step reads the first parent, whatever the event holds, and fetches nothing.
+    git(repo, "remote", "remove", "origin")
+    env = {"SITES": " ".join(KEYS), "EVENT": "pull_request", "PR_BASE": opened, "LAST_GOOD": "", "CALLED_SITES": "",
+           "PURPOSE": ""}
+    res, outputs = run_script(choose_step()["run"], repo.root, env)
+    assert res.returncode == 0, res.stdout
+    assert outputs["keys"] == "dp"
+    assert f"dp: the sites the change reaches, from 1 changed path(s) against {main[:7]}" in res.stdout
+
+
+def test_the_checkout_holds_a_pull_request_s_base_and_the_event_s_is_not_read():
+    steps = workflow()["jobs"]["sites"]["steps"]
+    assert steps[0]["with"] == {"fetch-depth": 2, "persist-credentials": False}
+    assert "base.sha" not in str(choose_step())
+    assert "base=$(git rev-parse --verify --quiet 'HEAD^1^{commit}')" in choose_step()["run"]
+
+
+def test_a_pull_request_whose_base_is_not_in_the_checkout_builds_every_site(merged, run_script):
+    repo, opened, _ = merged
+    git(repo, "checkout", "-q", "--orphan", "alone")
+    commit(repo, "no parent")
+    env = {"SITES": " ".join(KEYS), "EVENT": "pull_request", "PR_BASE": opened, "LAST_GOOD": "", "CALLED_SITES": "",
+           "PURPOSE": ""}
+    res, outputs = run_script(choose_step()["run"], repo.root, env)
+    assert res.returncode == 0, res.stdout
+    assert outputs["keys"] == " ".join(KEYS)
+    assert "every site: the pull request's base, the merge commit's first parent, is not in the checkout" in res.stdout
+
+
+def test_a_push_still_fetches_the_last_green_build_and_a_call_or_a_manual_run_takes_what_it_did(merged, run_script):
+    repo, opened, main = merged
+    env = {"SITES": " ".join(KEYS), "PR_BASE": "", "LAST_GOOD": "", "CALLED_SITES": "", "PURPOSE": ""}
+    # A push: against the last build that succeeded, fetched from origin.
+    res, outputs = run_script(choose_step()["run"], repo.root, {**env, "EVENT": "push", "LAST_GOOD": opened})
+    assert res.returncode == 0, res.stdout
+    assert outputs["keys"] == "dp intro" and f"from 2 changed path(s) against {opened[:7]}" in res.stdout
+    # One that cannot be fetched, or none: every site.
+    res, outputs = run_script(choose_step()["run"], repo.root, {**env, "EVENT": "push", "LAST_GOOD": "0" * 40})
+    assert outputs["keys"] == " ".join(KEYS) and "every site: the base 0000000 cannot be fetched" in res.stdout
+    res, outputs = run_script(choose_step()["run"], repo.root, {**env, "EVENT": "push"})
+    assert outputs["keys"] == " ".join(KEYS) and "no build on main that succeeded can be read" in res.stdout
+    # A call builds the sites it names, even from a pull request's event; a manual run, every site.
+    res, outputs = run_script(choose_step()["run"], repo.root, {**env, "EVENT": "pull_request", "CALLED_SITES": "intro",
+                                                                "PURPOSE": "shadow"})
+    assert outputs["keys"] == "intro" and "the sites the caller names (purpose: shadow)" in res.stdout
+    res, outputs = run_script(choose_step()["run"], repo.root, {**env, "EVENT": "workflow_dispatch"})
+    assert outputs["keys"] == " ".join(KEYS) and "every site (workflow_dispatch)" in res.stdout
+
+
 def test_a_push_is_compared_with_the_last_build_on_main_that_succeeded():
     steps = workflow()["jobs"]["sites"]["steps"]
     last = next(s for s in steps if s.get("id") == "last")
