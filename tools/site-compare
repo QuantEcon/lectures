@@ -37,7 +37,10 @@ The checks:
 ``code``         a page's code blocks, line by line with their indentation;
 ``structure``    counts of exercises, proofs, maths, tables and other blocks;
 ``links``        a page's links (internal and external as one list), with
-                 hashed asset paths set aside;
+                 hashed asset paths set aside. The toolbar's "On this page"
+                 menu (quantecon-book-theme 0.24.0) writes the page's section
+                 list a second time, so nothing in it is read; the list in
+                 the right-hand pane still is;
 ``canonical``    a page's canonical link (its address on the live site), which
                  the site's configuration sets: never lag (a lecture that
                  became a redirect stub loses it, and that blocks too);
@@ -254,6 +257,10 @@ SOURCE_REPO = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?P<kind>blob|edit|t
 # full SHA, where the page's own history link names a branch.
 EARLIER_REF = re.compile(r"[0-9a-f]{40}")
 LAUNCH = re.compile(r"colab\.research\.google\.com|(^|/)_notebooks/|(^|/)_pdf/|\.ipynb(\?|#|$)|\.pdf(\?|#|$)")
+# The toolbar menu that repeats the right-hand pane's section list
+# (quantecon-book-theme 0.24.0). A build on an older theme has the pane alone,
+# so reading both would report every section's link on every page.
+REPEATED_MENU = "on-this-page__menu"
 # Files every build writes differently or that the checks above read in
 # place: compared by neither inventory nor bytes.
 IGNORED = ("_sources/*", ".buildinfo", ".doctrees/*", "searchindex.js", "_static/*", "reports/*",
@@ -293,12 +300,18 @@ class Page(HTMLParser):
                 f.add("h1")
             if attrs.get("role") == "main" or tag in ("main", "article"):
                 f.add("main")
+            if REPEATED_MENU in cls:
+                f.add("repeated")
         return f
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         cls = set((a.get("class") or "").split())
         f = self.flags()
+        if "repeated" in f:
+            if tag not in VOID:
+                self.stack.append((tag, cls, a))
+            return
         for c in cls & KINDS:
             self.counts[c] += 1
         if "output" in cls and ("traceback" in cls or "stderr" in cls):
