@@ -31,8 +31,8 @@
 #     `!pip install`), so its publish-2026dec15 has no banner there, and the
 #     shadow reported the pool's as a defect (QuantEcon/lectures#173; the
 #     owner's decision of 2026-12-18);
-#   - a pin raised since by Dependabot's monthly pull request (below): polars,
-#     2.2.0 (QuantEcon/lectures#133, 2026-12-03).
+#   - a pin raised since by Dependabot's monthly pull request (below), as
+#     polars was to 2.2.0 on 2026-12-03 (QuantEcon/lectures#133).
 # Where it moves the full image: quantecon-book-theme goes to 0.23.1 from the
 # image's 0.22.2; sphinx-proof and sphinx-exercise stay at the image's
 # versions; kaleido goes to 1.5.2 from the
