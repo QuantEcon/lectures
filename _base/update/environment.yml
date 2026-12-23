@@ -1,13 +1,12 @@
-# The one environment the sites are to build in (QuantEcon/project-monorepo#77):
+# The one environment the sites build in (QuantEcon/project-monorepo#77):
 # what a build applies over the full image, ghcr.io/quantecon/quantecon
 # (Python 3.13 and the anaconda=2026.07 metapackage, the base every series'
 # environment.yml names), with QuantEcon/actions' setup-environment
 # (`environment-update:`), which runs `conda env update` on the environment
 # the build runs in. The site-build workflow builds with it every site whose
-# site.yml sets `environment: base`, every site but dp: intro, advanced,
+# site.yml sets `environment: base`, which is all six: intro, advanced,
 # programming, intermediate and jax (QuantEcon/lectures#84, #86, #87, #99 and
-# #105); dp moves after its first shadow comparison
-# (QuantEcon/project-monorepo#26, QuantEcon/project-monorepo#80).
+# #105), then dp for its cutover (QuantEcon/lectures#150, 2026-12-04).
 # Each such site's execution cache is keyed on this file's entries, not on
 # its comments or blank lines: a change to an entry executes every page of
 # those sites again, and a change to a comment executes none.
@@ -31,7 +30,9 @@
 #     ..."). Advanced's own build installs the newest highspy (repeat_mh's
 #     `!pip install`), so its publish-2026dec15 has no banner there, and the
 #     shadow reported the pool's as a defect (QuantEcon/lectures#173; the
-#     owner's decision of 2026-12-18).
+#     owner's decision of 2026-12-18);
+#   - a pin raised since by Dependabot's monthly pull request (below), as
+#     polars was to 2.2.0 on 2026-12-03 (QuantEcon/lectures#133).
 # Where it moves the full image: quantecon-book-theme goes to 0.23.1 from the
 # image's 0.22.2; sphinx-proof and sphinx-exercise stay at the image's
 # versions; kaleido goes to 1.5.2 from the

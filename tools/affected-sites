@@ -29,7 +29,8 @@ order given, or an empty line when none is. Each path is placed by the first rul
   ``sites/compare-expected.yml``) reaches none;
 * ``tools/sync`` and ``sync/state.yml`` (``SERIES_INPUTS``): the sites
   whose ``site.yml`` sets ``environment: series`` (the default), here or
-  at the base, since only those run tools/sync; today, dp alone;
+  at the base, since only those run tools/sync; today, none, since dp's
+  cutover build (QuantEcon/lectures#150);
 * ``sync/history/<key>.json`` (``HISTORY_INPUTS``): site ``<key>``, a
   cut-over series' page-history snapshot, which tools/stage-site reads for
   that site alone;
