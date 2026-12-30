@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["pyyaml", "myst-parser==3.0.1", "linkify-it-py"]
+# dependencies = ["pyyaml", "myst-parser==3.0.1", "linkify-it-py==2.2.3"]
 # ///
 """tools/relay — the pool's state for one series, put back into the series' layout.
 
