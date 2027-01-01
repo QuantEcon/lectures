@@ -3,7 +3,7 @@
 # series' copy and of the pool's entry (pool) when the import last took
 # account of them; and the digest of each live series' file it was written
 # from (files). It goes when the last source series has cut over.
-files: {intro: 2d87534b066785c6, intermediate: fc02fedd473505d0, advanced: b166e0e19570e960, jax: fe60e66dcb1379a0}
+files: {intro: 2d87534b066785c6, intermediate: 41dfc544bba2bd0c, advanced: b166e0e19570e960, jax: fe60e66dcb1379a0}
 keys:
   abel1990asset: {pool: b1bbe74cabc8b3dd, intermediate: b1bbe74cabc8b3dd}
   Abreu: {pool: 4d9d6e165901b3a6, intro: 4d9d6e165901b3a6, intermediate: 4d9d6e165901b3a6, advanced: 4d9d6e165901b3a6, jax: 4d9d6e165901b3a6}
@@ -168,6 +168,7 @@ keys:
   Blume_Easley1992: {pool: 562ea582e71ee789, intermediate: 562ea582e71ee789}
   Blume_Easley2006: {pool: 005b30418c23dc98, intermediate: 005b30418c23dc98}
   BlumeEasley1982: {pool: d540712405e6cfd5, intermediate: d540712405e6cfd5}
+  Bodkin1969: {pool: d316a945806d3ab1, intermediate: d316a945806d3ab1}
   boerma2023composite: {pool: dae34021340e7976, advanced: dae34021340e7976}
   BollerslevWooldridge1992: {pool: a67f21d4ab1a471b, intermediate: a67f21d4ab1a471b}
   BoltonHarris1999: {pool: 4d88d7221b603663, intermediate: 4d88d7221b603663}
@@ -204,6 +205,7 @@ keys:
   BulowRogoff1989b: {pool: 573142fd80916154, advanced: 573142fd80916154}
   buraczewski2016stochastic: {pool: 4f5910a93e5bc467, intro: 4f5910a93e5bc467, intermediate: 4f5910a93e5bc467, advanced: 4f5910a93e5bc467, jax: 4f5910a93e5bc467}
   Burns_2023: {pool: e06dc8515c49f078, intro: e06dc8515c49f078, intermediate: e06dc8515c49f078}
+  BurnsideEichenbaumRebelo1993: {pool: f69ff63da1b9dfaa, intermediate: f69ff63da1b9dfaa}
   Cagan: {pool: b585b2bf6bd33bea, intro: b585b2bf6bd33bea, intermediate: b585b2bf6bd33bea, advanced: b585b2bf6bd33bea, jax: b585b2bf6bd33bea}
   Calvo1978: {pool: 072b79e99b921c45, intro: 072b79e99b921c45, intermediate: 072b79e99b921c45, advanced: 072b79e99b921c45, jax: 072b79e99b921c45}
   Campbell1987: {pool: deb0a1b906c3e4bf, intermediate: deb0a1b906c3e4bf}
@@ -451,6 +453,7 @@ keys:
   hall1971dynamic: {pool: 3bc4b4bc291c752b, intermediate: 3bc4b4bc291c752b}
   Hall1978: {pool: 3eb9d98e45b3ca2c, intro: 3eb9d98e45b3ca2c, intermediate: 3eb9d98e45b3ca2c, advanced: 3eb9d98e45b3ca2c, jax: 3eb9d98e45b3ca2c}
   hall1987relationship: {pool: 1bda891664fbc027, intro: 1bda891664fbc027, intermediate: 1bda891664fbc027, advanced: 1bda891664fbc027, jax: 1bda891664fbc027}
+  Hall1996: {pool: a5a680feaf188e9c, intermediate: a5a680feaf188e9c}
   HallMishkin1982: {pool: 19112a1c34fdb4fb, intro: 19112a1c34fdb4fb, intermediate: 19112a1c34fdb4fb, advanced: 19112a1c34fdb4fb, jax: 19112a1c34fdb4fb}
   hamburger1967computation: {pool: 41e739dc6614068b, intro: 41e739dc6614068b, intermediate: 41e739dc6614068b, advanced: 41e739dc6614068b, jax: 41e739dc6614068b}
   Hamilton1989: {pool: a1275c4e15d038e4, advanced: a1275c4e15d038e4}
@@ -464,6 +467,7 @@ keys:
   Hansen1982: {pool: f01373d51f80ca83, intermediate: f01373d51f80ca83}
   hansen1982generalized: {pool: 35bad159f3aca5b4, intermediate: 35bad159f3aca5b4, advanced: 35bad159f3aca5b4}
   hansen1983stochastic: {pool: 5191f1ab4eace27b, intermediate: 5191f1ab4eace27b, advanced: 5191f1ab4eace27b}
+  Hansen1985: {pool: a8f3349082418193, intermediate: a8f3349082418193}
   Hansen1992: {pool: ea7809114eb6cc88, intermediate: ea7809114eb6cc88}
   hansen1993cyclical: {pool: 1831c01d93388369, intermediate: 1831c01d93388369}
   hansen1995discounted: {pool: d704144efd75e109, intermediate: ca1f2a81828ec3c7, advanced: d704144efd75e109}
@@ -481,6 +485,7 @@ keys:
   HansenEppleRoberds1985: {pool: 20fc2fc953583cf3, intro: 20fc2fc953583cf3, intermediate: 20fc2fc953583cf3, advanced: 20fc2fc953583cf3, jax: 20fc2fc953583cf3}
   HansenRichard1987: {pool: dff11e9d6d462585, intro: dff11e9d6d462585, intermediate: dff11e9d6d462585, advanced: dff11e9d6d462585, jax: dff11e9d6d462585}
   HansenSargent1983: {pool: c3a5fb2dd4b65527, intermediate: c3a5fb2dd4b65527}
+  HansenSargent1988: {pool: f91c734d3d59d435, intermediate: f91c734d3d59d435}
   HansenSargent1993: {pool: f796d248fc2853bc, intermediate: f796d248fc2853bc}
   HansenSargent2000: {pool: 9e954808a44025cd, intro: 9e954808a44025cd, intermediate: 9e954808a44025cd, advanced: 9e954808a44025cd, jax: 9e954808a44025cd}
   HansenSargent2001: {pool: 3e99c8de29a62308, intro: 3e99c8de29a62308, intermediate: 3e99c8de29a62308, advanced: 3e99c8de29a62308, jax: 3e99c8de29a62308}
@@ -648,7 +653,8 @@ keys:
   kuznets1939incomes: {pool: ad7f3f10be494200, intro: ad7f3f10be494200}
   kydland1980dynamic: {pool: 4b3eb8646997a3dc, intro: 4b3eb8646997a3dc, intermediate: 4b3eb8646997a3dc, advanced: 4b3eb8646997a3dc, jax: 4b3eb8646997a3dc}
   KydlandPrescott1977: {pool: d08a8db87906f418, intro: d08a8db87906f418, intermediate: d08a8db87906f418, advanced: d08a8db87906f418, jax: d08a8db87906f418}
-  KydlandPrescott1980: {pool: 165981c92bd66f3a, intro: 165981c92bd66f3a, intermediate: 165981c92bd66f3a, advanced: 165981c92bd66f3a, jax: 165981c92bd66f3a}
+  KydlandPrescott1980: {pool: 165981c92bd66f3a, intro: 165981c92bd66f3a, advanced: 165981c92bd66f3a, jax: 165981c92bd66f3a}
+  KydlandPrescott1982: {pool: e7cc750214f8ffe9, intermediate: e7cc750214f8ffe9}
   Lagos2006: {pool: ed1baffe365fa625, intermediate: ed1baffe365fa625}
   Laibson1997: {pool: f411f1ce2225d018, advanced: f411f1ce2225d018}
   LancasterRodman1995: {pool: c57d53461ebe283e, intermediate: c57d53461ebe283e}
@@ -685,6 +691,7 @@ keys:
   Lohmann1992: {pool: 603e9e01c30a67d1, advanced: 603e9e01c30a67d1}
   LubikSchorfheide2004: {pool: e2ddb3cc2021c9c9, intermediate: e2ddb3cc2021c9c9, advanced: e2ddb3cc2021c9c9}
   lucas1967adjustment: {pool: f89d427b99c700b2, intermediate: f89d427b99c700b2}
+  Lucas1970: {pool: f22e98621e00d25e, intermediate: f22e98621e00d25e}
   Lucas1972: {pool: 52acc37501628371, intermediate: 52acc37501628371}
   Lucas1975: {pool: f5b435cb56a573e4, intermediate: f5b435cb56a573e4}
   Lucas1976: {pool: 6cef00b4e4512a48, advanced: 6cef00b4e4512a48}
@@ -722,6 +729,7 @@ keys:
   MarcetSargent1989jet: {pool: bcf8e21468d84d7f, intermediate: bcf8e21468d84d7f}
   MarimonMcGrattanSargent1990: {pool: 5a602e459411effc, intermediate: 5a602e459411effc}
   MarimonSunder1993: {pool: 1817b8affe5a8880, intermediate: 1817b8affe5a8880}
+  Marris1964: {pool: 9390d2b7ce91fee5, intermediate: 9390d2b7ce91fee5}
   MarschakMiyasawa1968: {pool: dada15673d6ae8fa, intermediate: dada15673d6ae8fa}
   MatejkaMcKay2015: {pool: ee1ef3db31ff89d9, intermediate: ee1ef3db31ff89d9}
   MattssonWeibull2002: {pool: 4076a9eb41f1b0d5, intermediate: 4076a9eb41f1b0d5}
@@ -849,6 +857,7 @@ keys:
   RobbinsMonro1951: {pool: ec16cd2ca9c3a235, intermediate: ec16cd2ca9c3a235}
   roed1997hysteresis: {pool: f4131f358a0d5eaf, intermediate: f4131f358a0d5eaf}
   Rogerson1985: {pool: 95f155e12b6b92f3, advanced: 95f155e12b6b92f3}
+  Rogerson1988: {pool: a056ccf1ab9dee8e, intermediate: a056ccf1ab9dee8e}
   Rogoff1985: {pool: b0693df1f1554419, intermediate: b0693df1f1554419, advanced: b0693df1f1554419}
   Roman2005: {pool: 6098bf7c580181c6, intro: 6098bf7c580181c6, intermediate: 6098bf7c580181c6, advanced: 6098bf7c580181c6, jax: 6098bf7c580181c6}
   RomerRomer2004: {pool: 0e2eb3b03bc5b01b, advanced: 0e2eb3b03bc5b01b}
@@ -908,9 +917,11 @@ keys:
   Sargent_Stachurski_2025: {pool: 5fa2bdaf273684ad, intermediate: 5fa2bdaf273684ad, advanced: 5fa2bdaf273684ad}
   sargent_velde1995: {pool: a4a83ec68d9299a5, intro: a4a83ec68d9299a5}
   SargentShi2026: {pool: 1ee66740fe008a7f, intermediate: 1ee66740fe008a7f}
+  SargentSims1977: {pool: 3d8504b236b616dd, intermediate: 3d8504b236b616dd}
   SargentSurico2008: {pool: a64b0febb83d0d7b, intermediate: a64b0febb83d0d7b}
   SargentSurico2011: {pool: a2123d8839a5f4ff, intermediate: a2123d8839a5f4ff}
   SargentVelde1995: {pool: 6fb9810e109a7e32, intermediate: 6fb9810e109a7e32}
+  SargentWallace1974: {pool: bd809e6ccdef06e4, intermediate: bd809e6ccdef06e4}
   SargentWallace1975: {pool: 39cca2ccf968134b, advanced: 39cca2ccf968134b}
   SargentWallace1976: {pool: c01a38c9637cb1d6, advanced: c01a38c9637cb1d6}
   SargentWallace1981: {pool: 376f9248610e683d, advanced: 376f9248610e683d}
