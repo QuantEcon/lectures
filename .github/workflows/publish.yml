@@ -10,17 +10,20 @@ name: publish
 # back by dispatching that workflow at an earlier tag.
 #
 # WHERE A SITE IS RELEASED: TARGETS below. Until a site's cutover its target is
-# a test double, never the live series, and from its cutover the series' own
-# repository. dp's is QuantEcon/lecture-dp, from its cutover
+# a test double, if it has one, never the live series, and from its cutover
+# the series' own repository. dp's is QuantEcon/lecture-dp, from its cutover
 # (QuantEcon/project-monorepo#85); before it, QuantEcon/test-lecture-dp, for
-# the publishing rehearsal (QuantEcon/project-monorepo#27). A site with no
-# entry is refused before anything is built. Nothing here runs on its own: a
-# person dispatches it, from main, and a run on any other branch is refused
-# before anything is built too. That guards against a mistake; against a branch
-# that edits it out, the App's two secrets are in the lectures-app environment,
-# which admits main alone, and the release job declares it (from 2026-12-03,
-# QuantEcon/project-monorepo#82). Until main has branch protection, anyone who
-# can push to main can still reach them. A test double is sent the site as its
+# the publishing rehearsal (QuantEcon/project-monorepo#27). programming's is
+# QuantEcon/lecture-python-programming, from its cutover on 4 January 2027
+# (QuantEcon/project-monorepo#86); it had no test double, and joined the list
+# on that day. A site with no entry is refused before anything is built.
+# Nothing here runs on its own: a person dispatches it, from main, and a run
+# on any other branch is refused before anything is built too. That guards
+# against a mistake; against a branch that edits it out, the App's two secrets
+# are in the lectures-app environment, which admits main alone, and the
+# release job declares it (from 2026-12-03, QuantEcon/project-monorepo#82).
+# Until main has branch protection, anyone who can push to main can still
+# reach them. A test double is sent the site as its
 # cutover will publish it, built from the site's own _config.yml, so its pages
 # keep the live site's addresses: their canonical links (html.baseurl), their
 # Download Notebook links (download_nb_path), the addresses in the notebooks
@@ -51,7 +54,7 @@ on:
         description: 'The site to publish'
         required: true
         type: choice
-        options: [dp]
+        options: [dp, programming]
 
 permissions:
   contents: read
@@ -70,7 +73,7 @@ concurrency:
 env:
   # site -> owner/repository its releases go to: a test double until the
   # site's cutover, then its series' repository.
-  TARGETS: dp=QuantEcon/lecture-dp
+  TARGETS: dp=QuantEcon/lecture-dp programming=QuantEcon/lecture-python-programming
 
 jobs:
   target:
