@@ -1,5 +1,7 @@
 """.github/workflows/relay.yml (QuantEcon/project-monorepo#81): the relay's
-delivery, on each push to main and by hand, to the test double alone.
+delivery, on each push to main and by hand, to the test double (dp) and,
+from the relay's turn-on at its cutover (the checklist's D12), programming's
+own repository.
 
 The workflow is read as YAML and checked: its trigger, its allow-list of
 targets, its permissions job by job, where the App's secrets and token are,
@@ -109,13 +111,29 @@ def test_it_runs_on_each_push_to_main_and_by_dispatch_never_for_a_pull_request()
         assert inputs[k] == {**inputs[k], "required": False, "type": "boolean", "default": False}, k
 
 
-def targets():
-    return dict(pair.split("=", 1) for pair in workflow()["env"]["TARGETS"].split())
+def pairs():
+    """TARGETS as the plan job's target step reads it: its pairs, in order."""
+    return workflow()["env"]["TARGETS"].split()
 
 
-def test_the_only_target_is_the_test_double():
-    assert targets() == {"dp": "QuantEcon/test-lecture-dp"}
-    assert workflow()[True]["workflow_dispatch"]["inputs"]["site"]["options"] == sorted(targets())
+def keys():
+    return [pair.split("=", 1)[0] for pair in pairs()]
+
+
+def test_the_targets_are_the_test_double_and_programming_from_the_relay_on():
+    """The exact list, one pair per site: dp's is the test double, and
+    programming, the first live series, joins when the relay is turned on
+    for it (the cutover checklist's D12, QuantEcon/project-monorepo#86). The
+    loop accepts a site and target that match any pair, so a second pair for
+    a site would be a second repository it may be delivered to. Each site
+    offered is one TARGETS pairs, offered once, and one site.yml builds."""
+    assert pairs() == ["dp=QuantEcon/test-lecture-dp", "programming=QuantEcon/lecture-python-programming"]
+    assert len(keys()) == len(set(keys())), keys()
+    options = workflow()[True]["workflow_dispatch"]["inputs"]["site"]["options"]
+    assert len(options) == len(set(options)), options
+    assert set(options) == set(keys())
+    for site in keys():
+        assert (ROOT / "sites" / site / "site.yml").is_file(), site
 
 
 def check(env, tmp_path):
@@ -125,10 +143,16 @@ def check(env, tmp_path):
     return run_script(script, {**base, **env}, tmp_path)
 
 
-def test_the_listed_pair_passes_and_names_the_target(tmp_path):
-    res, outputs = check({}, tmp_path)
+@pytest.mark.parametrize("env, pair", [
+    ({}, "dp=QuantEcon/test-lecture-dp"),
+    ({"SITE": "programming", "TARGET": "QuantEcon/lecture-python-programming"},
+     "programming=QuantEcon/lecture-python-programming"),
+])
+def test_the_listed_pair_passes_and_names_the_target(tmp_path, env, pair):
+    """A dispatch names one pair, which alone is planned."""
+    res, outputs = check(env, tmp_path)
     assert res.returncode == 0, res.stdout + res.stderr
-    assert outputs == {"pairs": "dp=QuantEcon/test-lecture-dp"}
+    assert outputs == {"pairs": pair}
 
 
 def test_a_push_reaches_every_target_and_no_input_is_read(tmp_path):
@@ -144,6 +168,12 @@ def test_a_push_reaches_every_target_and_no_input_is_read(tmp_path):
     ({"TARGET": "QuantEcon/lecture-dp"}, "dp=QuantEcon/lecture-dp is not in TARGETS"),
     ({"TARGET": "QuantEcon/lecture-python.myst"}, "is not in TARGETS"),
     ({"SITE": "intro"}, "intro=QuantEcon/test-lecture-dp is not in TARGETS"),
+    # A pair is the site and its target together: neither site reaches the other's repository.
+    ({"TARGET": "QuantEcon/lecture-python-programming"}, "dp=QuantEcon/lecture-python-programming is not in TARGETS"),
+    ({"SITE": "programming"}, "programming=QuantEcon/test-lecture-dp is not in TARGETS"),
+    ({"SITE": "programming", "TARGET": "QuantEcon/lecture-dp"}, "programming=QuantEcon/lecture-dp is not in TARGETS"),
+    ({"SITE": "programming", "TARGET": "QuantEcon/lecture-python-programming.notebooks"},
+     "programming=QuantEcon/lecture-python-programming.notebooks is not in TARGETS"),
     ({"TARGET": "QuantEcon/test-lecture-dp extra"}, "target must be a repository, as owner/name"),
     ({"TARGET": "QuantEcon/test-lecture-dp\n::warning::x"}, "target must be a repository, as owner/name"),
     ({"TARGET": "dp=QuantEcon/test-lecture-dp"}, "target must be a repository, as owner/name"),
@@ -912,7 +942,8 @@ def test_the_commit_step_records_the_monorepo_commits_author_and_the_trailer(mak
     bin_dir, log, env = fake_gh(tmp_path)
     plan = plan_of(repo)
 
-    env["NOTICE_POOL_PRS"] = "QuantEcon/test-lecture-dp" if live else ""
+    # Not live: the workflow's own list, which never names the test double.
+    env["NOTICE_POOL_PRS"] = "QuantEcon/test-lecture-dp" if live else workflow()["env"]["NOTICE_POOL_PRS"]
     res, outputs = commit_step(repo, at, made_on, tmp_path, bin_dir, env)
 
     assert res.returncode == 0, res.stdout + res.stderr
@@ -1190,8 +1221,29 @@ def test_a_delivery_names_the_overrides_it_was_made_with_in_its_notice(tmp_path)
                     "--override release-hold: it writes 12 pages --override fold-earlier: folded")
 
 
-def test_no_target_is_live_yet():
-    assert workflow()["env"]["NOTICE_POOL_PRS"] == ""
+def test_programming_alone_is_live():
+    """NOTICE_POOL_PRS names programming's target alone: the first live
+    series, from the relay's turn-on at its cutover (the checklist's D12).
+    Each name is a target TARGETS pairs with a site, written as the loops
+    compare it with the slot's target (owner/name, whitespace-separated);
+    the test double is never named, so a test delivery never reaches a pool
+    pull request."""
+    live = workflow()["env"]["NOTICE_POOL_PRS"].split()
+    assert live == ["QuantEcon/lecture-python-programming"]
+    assert set(live) <= {pair.split("=", 1)[1] for pair in pairs()}
+    assert "QuantEcon/test-lecture-dp" not in live
+
+
+@pytest.mark.parametrize("site, target, pool_pr", [
+    ("dp", "QuantEcon/test-lecture-dp", False),
+    ("programming", "QuantEcon/lecture-python-programming", True),
+])
+def test_with_the_workflows_own_list_programming_notifies_the_pool_pull_request(tmp_path, site, target, pool_pr):
+    """The notice step as the workflow sets it: programming's notices go to
+    the merged pool pull request too; the test double's to its issue alone."""
+    _, made = notice_step(tmp_path, {"kind": "hold", "why": "x"}, SITE=site, REPOSITORY=target)
+    assert made == (f"run --script tools/relay-check notice {site} {target} --commit {SHA}"
+                    + (" --pool-pr" if pool_pr else "") + " --kind hold --why x")
 
 
 def test_a_notice_that_cannot_be_posted_is_a_warning(tmp_path):
