@@ -449,6 +449,41 @@ def test_the_toolbars_launch_links_are_compared(tmp_path):
     assert res.returncode == 1 and ("page.html", "launch-links", "defect") in classes(report)
 
 
+def sections(pane, menu=None):
+    """A page with the theme's right-hand section list (``pane``) and, on
+    quantecon-book-theme 0.24.0, the toolbar menu that repeats it."""
+    def toc(hrefs):
+        return "<ul>" + "".join(f'<li><a class="reference internal nav-link" href="{h}">'
+                                f'<span class="math notranslate">x</span></a></li>' for h in hrefs) + "</ul>"
+    html = page().replace("<main>", f'<nav class="qe-page__toc-nav">{toc(pane)}</nav><main>')
+    if menu is None:
+        return html
+    return html.replace("</main>", '</main><div class="qe-toolbar"><ul><li class="btn__on-this-page" hidden>'
+                        '<button type="button"><i data-feather="list"></i><span>On this page</span></button>'
+                        f'<nav class="on-this-page__menu">{toc(menu)}</nav></li></ul></div>')
+
+
+@pytest.mark.parametrize("menu_in", ["cand", "ref"])
+def test_the_toolbar_menu_that_repeats_the_section_list_is_not_read(tmp_path, menu_in):
+    # One build on quantecon-book-theme 0.24.0, the other on an older theme:
+    # the menu's links and the maths in its titles are the pane's, again.
+    without, with_menu = sections(["#a", "#b"]), sections(["#a", "#b"], ["#a", "#b"])
+    ref, cand = (without, with_menu) if menu_in == "cand" else (with_menu, without)
+    res, report = run(build(tmp_path / "a", pages={"page.html": ref, "other.html": page(figures=0)}),
+                      build(tmp_path / "b", pages={"page.html": cand, "other.html": page(figures=0)}), tmp_path)
+    assert res.returncode == 0, res.stderr
+    assert report["differences"] == []
+
+
+def test_a_section_link_the_pane_lost_is_a_defect_though_the_menu_has_it(tmp_path):
+    ref, cand = sections(["#a", "#b"]), sections(["#a"], ["#a", "#b"])
+    res, report = run(build(tmp_path / "a", pages={"page.html": ref, "other.html": page(figures=0)}),
+                      build(tmp_path / "b", pages={"page.html": cand, "other.html": page(figures=0)}), tmp_path)
+    assert res.returncode == 1
+    assert [(d["page"], d["check"], d["lines"]) for d in report["differences"] if d["check"] == "links"] == [
+        ("page.html", "links", ["-#b"])]
+
+
 def test_a_github_link_in_the_prose_is_compared_in_full(tmp_path):
     link = '<a class="reference external" href="https://github.com/{}/blob/main/quantecon/lss.py">lss.py</a>'
     ref, cand = two(tmp_path, raw_page(link.format("QuantEcon/QuantEcon.py")), raw_page(link.format("someone/fork")))
@@ -1972,3 +2007,41 @@ def test_a_static_figure_at_the_sites_own_address_is_compared(tmp_path):
     add_file(cand, "_images/fig0.png", PNG + b"x")
     res, report = run(ref, cand, tmp_path)
     assert res.returncode == 1 and classes(report) == [("page.html", "static-figures", "defect")], classes(report)
+
+
+# A cut-over series' page shows its history from two repositories
+# (QuantEcon/project-monorepo#84): its own history link, and its earlier
+# history in the series' repository at the frozen pin.
+OWN = "https://github.com/QuantEcon/lecture-dp/commits/main/lectures/page.md"
+BUILD = "https://github.com/QuantEcon/lectures/commits/main/lectures/page.md"
+EARLIER = "https://github.com/QuantEcon/lecture-dp/commits/7bc75d37c8acf2a014cd6bb99a937ce0f5e20e88/lectures/page.md"
+SHARED_LIST = TOOLS_DIR.parent / "sites" / "compare-expected.yml"
+
+
+def history(*links):
+    return raw_page("<p>A paragraph.</p>", toolbar="".join(f'<h4><a href="{h}">history</a></h4>' for h in links))
+
+
+@pytest.mark.parametrize("links, found, left", [
+    # Both histories: the earlier link alone is new, and the shared list expects it.
+    ((BUILD, EARLIER), ["+earlier: lectures/page.md"], []),
+    # The page's own history link lost, or at another path: still a defect.
+    ((EARLIER,), ["+earlier: lectures/page.md", "-lectures/page.md"], ["-lectures/page.md"]),
+    (("https://github.com/QuantEcon/lectures/commits/main/page.md", EARLIER),
+     ["+earlier: lectures/page.md", "+page.md", "-lectures/page.md"], ["+page.md", "-lectures/page.md"]),
+    # An earlier link that is not at a lecture's path in the series' repository.
+    ((BUILD, EARLIER.replace("lectures/page.md", "page.md")), ["+earlier: page.md"], ["+earlier: page.md"]),
+])
+def test_an_earlier_history_link_is_compared_apart_and_expected(tmp_path, links, found, left):
+    ref, cand = two(tmp_path, history(OWN), history(*links))
+
+    res, report = run(ref, cand, tmp_path)
+
+    assert res.returncode == 1
+    assert sorted(line for d in report["differences"] for line in d["lines"]) == sorted(found)
+    assert {d["check"] for d in report["differences"]} == {"source-link"}
+
+    res, report = run(ref, cand, tmp_path, "--expected", str(SHARED_LIST))
+
+    assert sorted(line for d in report["differences"] if d["class"] == "defect" for line in d["lines"]) == sorted(left)
+    assert res.returncode == (1 if left else 0)

@@ -37,7 +37,10 @@ The checks:
 ``code``         a page's code blocks, line by line with their indentation;
 ``structure``    counts of exercises, proofs, maths, tables and other blocks;
 ``links``        a page's links (internal and external as one list), with
-                 hashed asset paths set aside;
+                 hashed asset paths set aside. The toolbar's "On this page"
+                 menu (quantecon-book-theme 0.24.0) writes the page's section
+                 list a second time, so nothing in it is read; the list in
+                 the right-hand pane still is;
 ``canonical``    a page's canonical link (its address on the live site), which
                  the site's configuration sets: never lag (a lecture that
                  became a redirect stub loses it, and that blocks too);
@@ -52,7 +55,12 @@ The checks:
                  ``lectures/`` shows (QuantEcon/quantecon-book-theme#452; on
                  today's theme the per-page View Source link is in an HTML
                  comment, which no reader sees, so the history link is what
-                 is compared);
+                 is compared). A cut-over series' page also links its
+                 earlier history, in the series' repository at the frozen
+                 pin (a ``commits/<full SHA>/`` link; tools/stage-site's
+                 ``history_snapshot``, QuantEcon/project-monorepo#84): that
+                 one is compared as ``earlier: <path>``, apart from the
+                 page's own history link;
 ``redirects``    a redirect stub page's target, and ``_rediraffe_redirected.json``;
 ``warnings``     warnings, errors and tracebacks in cell outputs: traceback
                  and stderr output blocks, and ``…Warning:``, ``…Error:``,
@@ -243,8 +251,16 @@ ASSET = re.compile(r"(_images/|_downloads/)[0-9a-f]{16,}")
 # An image a cell outputs: myst-nb names each after its content's SHA-256,
 # where Sphinx keeps a figure directive's file name.
 EXECUTED_IMAGE = re.compile(r"_images/[0-9a-f]{64}\.\w+")
-SOURCE_REPO = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?:blob|edit|tree|raw|commits)/[^/]+/(?P<path>.*)$")
+SOURCE_REPO = re.compile(r"^https://github\.com/[^/]+/[^/]+/(?P<kind>blob|edit|tree|raw|commits)/(?P<ref>[^/]+)/(?P<path>.*)$")
+# A page's earlier history, in the repository it came from, read up to a
+# fixed commit (quantecon-book-theme's history_snapshot): a history link at a
+# full SHA, where the page's own history link names a branch.
+EARLIER_REF = re.compile(r"[0-9a-f]{40}")
 LAUNCH = re.compile(r"colab\.research\.google\.com|(^|/)_notebooks/|(^|/)_pdf/|\.ipynb(\?|#|$)|\.pdf(\?|#|$)")
+# The toolbar menu that repeats the right-hand pane's section list
+# (quantecon-book-theme 0.24.0). A build on an older theme has the pane alone,
+# so reading both would report every section's link on every page.
+REPEATED_MENU = "on-this-page__menu"
 # Files every build writes differently or that the checks above read in
 # place: compared by neither inventory nor bytes.
 IGNORED = ("_sources/*", ".buildinfo", ".doctrees/*", "searchindex.js", "_static/*", "reports/*",
@@ -284,12 +300,18 @@ class Page(HTMLParser):
                 f.add("h1")
             if attrs.get("role") == "main" or tag in ("main", "article"):
                 f.add("main")
+            if REPEATED_MENU in cls:
+                f.add("repeated")
         return f
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         cls = set((a.get("class") or "").split())
         f = self.flags()
+        if "repeated" in f:
+            if tag not in VOID:
+                self.stack.append((tag, cls, a))
+            return
         for c in cls & KINDS:
             self.counts[c] += 1
         if "output" in cls and ("traceback" in cls or "stderr" in cls):
@@ -304,7 +326,9 @@ class Page(HTMLParser):
             if "reference" in cls:
                 self.links.append(href)
             elif SOURCE_REPO.match(href):
-                self.sources.append(SOURCE_REPO.match(href).group("path"))
+                m = SOURCE_REPO.match(href)
+                earlier = m.group("kind") == "commits" and EARLIER_REF.fullmatch(m.group("ref"))
+                self.sources.append(("earlier: " if earlier else "") + m.group("path"))
             elif LAUNCH.search(href):
                 self.launch.append(href)
         if tag == "img":

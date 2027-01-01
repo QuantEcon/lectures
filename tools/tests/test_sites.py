@@ -1265,3 +1265,142 @@ def test_a_folder_that_is_no_series_is_not_compared(make_repo):
     res = repo.drift_check()
 
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+REFERENCES = "# References\n\n```{bibliography} _static/quant-econ.bib\n```\n"
+
+
+def citing_site(make_repo, cfg=None, references=True, lecture="As {cite:t}`Solow1956` shows."):
+    """A pool whose solow lecture cites a key, and intro's site listing it
+    (with a references page, zreferences, unless ``references`` is False)."""
+    repo = pool_repo(make_repo)
+    write(repo.pool("solow.md"), lecture_text("Solow", lecture))
+    toc = ("intro", "solow", "zreferences") if references else ("intro", "solow")
+    site = make_site(repo, toc=toc, pages=("intro",), cfg=cfg)
+    if references:
+        write(site / "zreferences.md", REFERENCES)
+    return repo, site
+
+
+def with_bib(**top):
+    return config("intro", bibtex_bibfiles=["_static/quant-econ.bib"], **top)
+
+
+def test_a_site_that_cites_a_key_names_the_bibliography_and_lists_a_references_page(make_repo):
+    repo, site = citing_site(make_repo, references=False)
+    write(repo.pool("cobweb.md"), lecture_text("Cobweb", "{cite}`Ezekiel1938, Solow1956` and {cite:p}`Nerlove1958`"))
+    make_site(repo, toc=("intro", "solow", "cobweb"))
+
+    res = repo.pool_check()
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    shown = "its pages cite 3 key(s) (lectures/cobweb.md cites `Ezekiel1938`, and 2 more)"
+    assert problems(res) == [
+        f"[site-bib] sites/intro: {shown}, and sites/intro/_config.yml does not name the pool's bibliography "
+        "(`bibtex_bibfiles` is None): add `bibtex_bibfiles: [_static/quant-econ.bib]` at the top level of "
+        "sites/intro/_config.yml (staging resolves it to lectures/_static/quant-econ.bib)",
+        f"[site-bib] sites/intro: {shown}, and no page sites/intro/_toc.yml lists has a `{{bibliography}}` directive "
+        "for the citations to resolve to: add a references page, sites/intro/zreferences.md, with a `# References` "
+        "heading and the directive ```{bibliography} _static/quant-econ.bib``` (closed by ``` on the next line), "
+        "and list it last in sites/intro/_toc.yml (`- file: zreferences`)",
+    ]
+
+    # Named, and with a references page: clean.
+    write(site / "_config.yml", with_bib())
+    write(site / "zreferences.md", REFERENCES)
+    make_site(repo, toc=("intro", "solow", "cobweb", "zreferences"), cfg=with_bib())
+    res = repo.pool_check()
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+@pytest.mark.parametrize("cfg, shown", [
+    # Another file, or the file as a string, not a list.
+    (config("intro", bibtex_bibfiles=["refs.bib"]), "(`bibtex_bibfiles` is ['refs.bib'])"),
+    (config("intro", bibtex_bibfiles="_static/quant-econ.bib"), "(`bibtex_bibfiles` is '_static/quant-econ.bib')"),
+])
+def test_the_bibliography_named_is_the_pools_in_a_list(make_repo, cfg, shown):
+    repo, _ = citing_site(make_repo, cfg=cfg)
+
+    res = repo.pool_check()
+
+    assert [p for p in problems(res) if p.startswith("[site-bib]")] == [
+        "[site-bib] sites/intro: its pages cite 1 key(s) (lectures/solow.md cites `Solow1956`), and "
+        f"sites/intro/_config.yml does not name the pool's bibliography {shown}: add `bibtex_bibfiles: "
+        "[_static/quant-econ.bib]` at the top level of sites/intro/_config.yml (staging resolves it to "
+        "lectures/_static/quant-econ.bib)",
+    ]
+
+
+def test_an_override_under_sphinx_config_is_the_one_read(make_repo):
+    # Jupyter Book 1 applies sphinx.config after the top-level keys.
+    data = yaml.safe_load(with_bib())
+    data["sphinx"]["config"]["bibtex_bibfiles"] = ["other.bib"]
+    repo, site = citing_site(make_repo, cfg=yaml.safe_dump(data))
+
+    res = repo.pool_check()
+
+    assert [p for p in problems(res) if p.startswith("[site-bib]")] == [
+        "[site-bib] sites/intro: its pages cite 1 key(s) (lectures/solow.md cites `Solow1956`), and "
+        "sites/intro/_config.yml does not name the pool's bibliography (`sphinx.config.bibtex_bibfiles` is "
+        "['other.bib']): add `bibtex_bibfiles: [_static/quant-econ.bib]` at the top level of "
+        "sites/intro/_config.yml, and remove the override under sphinx.config (staging resolves it to "
+        "lectures/_static/quant-econ.bib)",
+    ]
+    data["sphinx"]["config"]["bibtex_bibfiles"] = ["_static/quant-econ.bib"]
+    del data["bibtex_bibfiles"]
+    write(site / "_config.yml", yaml.safe_dump(data))
+    assert repo.pool_check().returncode == 0
+
+
+def test_the_bibliography_a_site_names_is_in_the_pool(make_repo):
+    repo, _ = citing_site(make_repo, cfg=with_bib())
+    repo.pool("_static/quant-econ.bib").unlink()
+
+    res = repo.pool_check()
+
+    assert problems(res) == [
+        "[site-bib] sites/intro: its pages cite 1 key(s) (lectures/solow.md cites `Solow1956`), and "
+        "lectures/_static/quant-econ.bib is missing",
+    ]
+
+
+@pytest.mark.parametrize("references, ok", [
+    (REFERENCES, True),
+    ("# References\n\n```{bibliography}\n```\n", True),  # every file the site names
+    (":::{bibliography} _static/quant-econ.bib\n:::\n", True),
+    ("```{bibliography} _static/other.bib\n```\n", False),
+    # In a code block, it is text, not a directive.
+    ("````markdown\n```{bibliography} _static/quant-econ.bib\n```\n````\n", False),
+    ("```{code-cell} ipython3\n```{bibliography}\n```\n", False),
+])
+def test_a_references_page_holds_a_bibliography_directive_myst_reads(make_repo, references, ok):
+    repo, site = citing_site(make_repo, cfg=with_bib())
+    write(site / "zreferences.md", references)
+
+    res = repo.pool_check()
+
+    assert (res.returncode == 0) is ok, res.stdout + res.stderr
+    assert any("has a `{bibliography}` directive" in p for p in problems(res)) is not ok
+
+
+def test_a_footnote_citation_needs_the_bibliography_not_a_references_page(make_repo):
+    # A {footcite} resolves to its page's {footbibliography}.
+    repo, site = citing_site(make_repo, references=False, lecture="{footcite}`Solow1956`\n\n```{footbibliography}\n```")
+    assert problems(repo.pool_check()) == [
+        "[site-bib] sites/intro: its pages cite 1 key(s) (lectures/solow.md cites `Solow1956`), and "
+        "sites/intro/_config.yml does not name the pool's bibliography (`bibtex_bibfiles` is None): add "
+        "`bibtex_bibfiles: [_static/quant-econ.bib]` at the top level of sites/intro/_config.yml (staging resolves "
+        "it to lectures/_static/quant-econ.bib)",
+    ]
+    write(site / "_config.yml", with_bib())
+    assert repo.pool_check().returncode == 0
+
+
+def test_a_site_that_cites_nothing_needs_neither(make_repo):
+    # A citation in code is no citation; nor is one in a page the site does not list.
+    repo, _ = citing_site(make_repo, references=False, lecture="```{code-cell} python3\nx = '{cite}`Solow1956`'\n```")
+    write(repo.pool("cobweb.md"), lecture_text("Cobweb", "{cite}`Ezekiel1938`"))
+
+    res = repo.pool_check()
+
+    assert res.returncode == 0, res.stdout + res.stderr

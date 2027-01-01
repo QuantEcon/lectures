@@ -1,0 +1,708 @@
+{
+ "version": 1,
+ "repository_url": "https://github.com/QuantEcon/lecture-dp",
+ "pin": "7bc75d37c8acf2a014cd6bb99a937ce0f5e20e88",
+ "max_entries": 50,
+ "paths": {
+  "lectures/_admonition/gpu.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/amss.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "5d0773a2206a52d7298ebb9508ff34c834caacf6",
+    "author": "Matt McKay",
+    "timestamp": 1779939444,
+    "subject": "SYNC: update amss.md from lecture-python-advanced.myst (#8)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/amss2.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "1059b900784e95fc5769e8f3185f6bb3ae2e1042",
+    "author": "Matt McKay",
+    "timestamp": 1779939511,
+    "subject": "SYNC: update amss2.md from lecture-python-advanced.myst (#9)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/amss3.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "aec1b7c570deb373632ae3e72ff9a99f5b2af951",
+    "author": "Matt McKay",
+    "timestamp": 1779939562,
+    "subject": "SYNC: update amss3.md from lecture-python-advanced.myst (#10)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/calvo.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "0b24ed38481c084713c148ffca228d7f528db2b8",
+    "author": "Matt McKay",
+    "timestamp": 1779940504,
+    "subject": "SYNC: update calvo.md from lecture-python-advanced.myst (#11)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/calvo_abreu.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "82cccc2b6724c25d7c42f368c32fe7577e4a1c99",
+    "author": "Matt McKay",
+    "timestamp": 1779940516,
+    "subject": "SYNC: update calvo_abreu.md from lecture-python-advanced.myst (#12)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/calvo_machine_learn.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "4dded8ac028492ad14adc237dee7ac0a0ea11d8d",
+    "author": "Matt McKay",
+    "timestamp": 1779940528,
+    "subject": "SYNC: update calvo_machine_learn.md from lecture-python-advanced.myst (#13)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/career.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/chang_credible.md": [
+   {
+    "hash": "e9b47eb3693cb13e21234dde45f0f6f093503e0e",
+    "author": "Matt McKay",
+    "timestamp": 1795391632,
+    "subject": "chang_credible: pass scatter's size, colour and marker by keyword (#76)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/chang_ramsey.md": [
+   {
+    "hash": "db3032f18a4f99de6cb595d92258fbe2880b0ba1",
+    "author": "Matt McKay",
+    "timestamp": 1782084856,
+    "subject": "SYNC: update chang_ramsey.md from lecture-python-advanced.myst (#27)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/cons_news.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "f0e3018ab36560e96b0cbc1a4e24ac61e41890ee",
+    "author": "Matt McKay",
+    "timestamp": 1768365434,
+    "subject": "Fix cross-references using intersphinx links"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/cross_product_trick.md": [
+   {
+    "hash": "4020323ac77d4df36c0c7ad8c19337087feb50a7",
+    "author": "Matt McKay",
+    "timestamp": 1795393338,
+    "subject": "Repair the eq:Kalman102 reference in cross_product_trick (#80)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/discrete_dp.md": [
+   {
+    "hash": "8c3d02a0d36c0d754cd7623295947b9805e8e34e",
+    "author": "Matt McKay",
+    "timestamp": 1795393465,
+    "subject": "Point discrete_dp's optimal growth links at os_stochastic (#79)"
+   },
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/dyn_stack.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/ifp_advanced.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/ifp_discrete.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/ifp_egm.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/ifp_egm_transient_shocks.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/ifp_opi.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/intro.md": [
+   {
+    "hash": "e41c64a25790e917ad4efa547fd3884607d9482d",
+    "author": "Matt McKay",
+    "timestamp": 1768433863,
+    "subject": "minor update to intro"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/inventory_q.md": [
+   {
+    "hash": "6a7bc1c467d7472e008607a3e12bb177dd2fb0c5",
+    "author": "Matt McKay",
+    "timestamp": 1779953297,
+    "subject": "SYNC: add inventory_q.md from lecture-python.myst (#19)"
+   }
+  ],
+  "lectures/jv.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/lagrangian_lqdp.md": [
+   {
+    "hash": "025a79b278e5675122e732455b26266a9a8f0bb3",
+    "author": "Matt McKay",
+    "timestamp": 1779939391,
+    "subject": "SYNC: update lagrangian_lqdp.md from lecture-python.myst (#6)"
+   },
+   {
+    "hash": "8db948b01a2f256fa03ddcb807ae645765c5b3f7",
+    "author": "Matt McKay",
+    "timestamp": 1768365714,
+    "subject": "Fix lagrangian_lqdp.md singular matrix error"
+   },
+   {
+    "hash": "f0e3018ab36560e96b0cbc1a4e24ac61e41890ee",
+    "author": "Matt McKay",
+    "timestamp": 1768365434,
+    "subject": "Fix cross-references using intersphinx links"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/lq_inventories.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/lqcontrol.md": [
+   {
+    "hash": "5af3bcd54304afe57f9351c65fb52e2895c80017",
+    "author": "Matt McKay",
+    "timestamp": 1779940551,
+    "subject": "FIX: resolve short_path cross-references locally in lqcontrol.md (#15)"
+   },
+   {
+    "hash": "f0e3018ab36560e96b0cbc1a4e24ac61e41890ee",
+    "author": "Matt McKay",
+    "timestamp": 1768365434,
+    "subject": "Fix cross-references using intersphinx links"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/lqramsey.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/markov_jump_lq.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/mccall_fitted_vfi.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/mccall_model.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/mccall_model_with_sep_markov.md": [
+   {
+    "hash": "f0e3018ab36560e96b0cbc1a4e24ac61e41890ee",
+    "author": "Matt McKay",
+    "timestamp": 1768365434,
+    "subject": "Fix cross-references using intersphinx links"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/mccall_model_with_separation.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/mccall_persist_trans.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/mccall_q.md": [
+   {
+    "hash": "bfb1d7b529b0d11e058be27233b069908f816502",
+    "author": "Matt McKay",
+    "timestamp": 1795395298,
+    "subject": "mccall_q: match intermediate's copy, apart from the title's number (#83)"
+   },
+   {
+    "hash": "915400da5481164131b7dcad3f64f4521e27b34a",
+    "author": "Matt McKay",
+    "timestamp": 1795391444,
+    "subject": "mccall_q: draw from a seeded Generator, as intermediate's copy does (#78)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/odu.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/opt_tax_recur.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "624a917e823fe39cac8ab022f1558e4c64e1a7d4",
+    "author": "Matt McKay",
+    "timestamp": 1779940538,
+    "subject": "SYNC: update opt_tax_recur.md from lecture-python-advanced.myst (#14)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/os.md": [
+   {
+    "hash": "99a5a214edb2cd29f02161af54391ca95e0bf95b",
+    "author": "Matt McKay",
+    "timestamp": 1779940567,
+    "subject": "FIX: resolve short_path cross-reference locally in os.md (#16)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/os_egm.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/os_egm_jax.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/os_numerical.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/os_stochastic.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/os_time_iter.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/perm_income.md": [
+   {
+    "hash": "f0e3018ab36560e96b0cbc1a4e24ac61e41890ee",
+    "author": "Matt McKay",
+    "timestamp": 1768365434,
+    "subject": "Fix cross-references using intersphinx links"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/perm_income_cons.md": [
+   {
+    "hash": "f0e3018ab36560e96b0cbc1a4e24ac61e41890ee",
+    "author": "Matt McKay",
+    "timestamp": 1768365434,
+    "subject": "Fix cross-references using intersphinx links"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/rs_inventory_q.md": [
+   {
+    "hash": "564ca3fe74881346f600c799ab8a92237828c9ce",
+    "author": "Matt McKay",
+    "timestamp": 1779953278,
+    "subject": "SYNC: add rs_inventory_q.md from lecture-python.myst (#20)"
+   }
+  ],
+  "lectures/short_path.md": [
+   {
+    "hash": "545575f8850938c2907c5340eadd3d8dd9cf9cf6",
+    "author": "Matt McKay",
+    "timestamp": 1782084839,
+    "subject": "SYNC: update short_path.md from lecture-python-intro (#28)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/smoothing.md": [
+   {
+    "hash": "c7f9905636a9665496319aa4d75e9ef210b257ba",
+    "author": "Matt McKay",
+    "timestamp": 1795598074,
+    "subject": "smoothing, smoothing_tax: take advanced's copies, linking perm_income_cons with {doc} (#84)"
+   },
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/smoothing_tax.md": [
+   {
+    "hash": "c7f9905636a9665496319aa4d75e9ef210b257ba",
+    "author": "Matt McKay",
+    "timestamp": 1795598074,
+    "subject": "smoothing, smoothing_tax: take advanced's copies, linking perm_income_cons with {doc} (#84)"
+   },
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/status.md": [
+   {
+    "hash": "b6c9b1fd50aac248515aa178e860d5349a6101e2",
+    "author": "Matt McKay",
+    "timestamp": 1768433245,
+    "subject": "Add execution statistics status page"
+   }
+  ],
+  "lectures/tax_smoothing_1.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/tax_smoothing_2.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/tax_smoothing_3.md": [
+   {
+    "hash": "5aaa71249a5593c4bf923cbfc52b9b0dc82ebfe9",
+    "author": "Matt McKay",
+    "timestamp": 1795133958,
+    "subject": "Raise the build stack to the shared baseline, drop --upgrade from install lines (#75)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/un_insure.md": [
+   {
+    "hash": "ef965d84a5d6b1c869aaf1c015c96be9fec4a6c7",
+    "author": "Matt McKay",
+    "timestamp": 1779952198,
+    "subject": "SYNC: update un_insure.md from lecture-python-advanced.myst (#18)"
+   },
+   {
+    "hash": "1367629693834a8ac142029c8c0eea362996e9f7",
+    "author": "Matt McKay",
+    "timestamp": 1779934045,
+    "subject": "FIX: index fsolve result in un_insure r_error so brentq gets a scalar (#17)"
+   },
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ],
+  "lectures/zreferences.md": [
+   {
+    "hash": "b7e75df4905cc8cb1a111e37f4cd0a341572304d",
+    "author": "Matt McKay",
+    "timestamp": 1768365231,
+    "subject": "Initial setup of lecture-dp Dynamic Programming series"
+   }
+  ]
+ }
+}
